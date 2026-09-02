@@ -50,7 +50,6 @@ func Routes(o Options) http.Handler {
 	// the privileged direction.
 	mux.HandleFunc("POST /v1/encrypt", s.encrypt)
 	mux.HandleFunc("POST /v1/decrypt", s.restricted(s.decrypt))
-	mux.HandleFunc("POST /v1/keys", s.keys)
 	mux.HandleFunc("GET /v1/subject", s.subject)
 	mux.HandleFunc("POST /v1/link", s.restricted(s.link))
 	mux.HandleFunc("POST /v1/erase", s.erase)
@@ -78,116 +77,6 @@ func (s *server) restricted(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-type keysRequest struct {
-	Dataset        string   `json:"dataset"`
-	Subjects       []string `json:"subjects"`
-	RetentionClass string   `json:"retention_class,omitempty"`
-}
-
-type keysResponse struct {
-	Keys   []string       `json:"keys"`
-	KeyIDs []string       `json:"key_ids"`
-	Stats  map[string]int `json:"stats"`
-}
-
-// keys resolves or mints a data encryption key per subject, positionally.
-//
-// DEPRECATED. This is the endpoint that hands a DEK out of the vault, and
-// /v1/encrypt and /v1/decrypt exist so that it does not have to: the data comes
-// to the key instead, and the key is unwrapped, used and zeroed inside one
-// request. It remains only until the pipeline is migrated onto those, and it
-// should be deleted rather than gated, because a key that leaves is a key that
-// lives in another process's heap however the request was authorised.
-//
-// Positional because the caller is tokenising a column and needs key[i] for
-// row[i]; returning a map would make the caller rebuild the correspondence and
-// get it wrong under duplicate subjects.
-func (s *server) keys(w http.ResponseWriter, r *http.Request) {
-	var req keysRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "malformed request")
-		return
-	}
-	if len(req.Subjects) == 0 {
-		writeJSON(w, http.StatusOK, keysResponse{
-			Keys: []string{}, KeyIDs: []string{}, Stats: map[string]int{},
-		})
-		return
-	}
-
-	keys, err := s.store.KeysWithRetention(
-		r.Context(), req.Dataset, req.RetentionClass, req.Subjects)
-	if err != nil {
-		var shredded *pgstore.ErrShredded
-		if errors.As(err, &shredded) {
-			// 410 and not 404: the subject existed, and what is being reported
-			// is that it was deliberately destroyed. A caller retrying past a
-			// 404 would be right; retrying past this one never will be.
-			writeJSON(w, http.StatusGone, map[string]any{
-				"error":       "subject has been erased",
-				"subject":     shredded.Subject,
-				"erased_at":   shredded.ShreddedAt.Format(time.RFC3339),
-				"remediation": "remove this subject from the source, or the load will keep stopping here",
-			})
-			return
-		}
-		if errors.Is(err, pgstore.ErrReadOnly) {
-			// 403 rather than 500: the vault is working, and is declining
-			// authority it was deliberately not given.
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error": err.Error(),
-				"note": "This vault serves a standby and resolves keys that already " +
-					"exist. Minting belongs where encryption happens.",
-			})
-			return
-		}
-		if errors.Is(err, pgstore.ErrUnknownClass) {
-			// Refused rather than defaulted: guessing how long to keep
-			// someone's key is not a decision this software gets to make.
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if errors.Is(err, pgstore.ErrReplicationNotEnforced) {
-			// 503 with a Retry-After: this is a transient operational state,
-			// and the correct client behaviour is to wait rather than to fail
-			// the batch or, worse, to proceed unprotected.
-			w.Header().Set("retry-after", "30")
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-				"error":  "minting is paused: synchronous replication is not being enforced",
-				"detail": err.Error(),
-				"note":   "keys that already exist are still being served; only new subjects are refused",
-			})
-			return
-		}
-		s.log.Printf("keys: %v", err)
-		writeErr(w, http.StatusInternalServerError, "key request failed")
-		return
-	}
-
-	out := keysResponse{
-		Keys:   make([]string, len(keys)),
-		KeyIDs: make([]string, len(keys)),
-		Stats:  map[string]int{"subjects": len(keys)},
-	}
-	minted, unique := 0, map[string]struct{}{}
-	for i, k := range keys {
-		out.Keys[i] = base64.StdEncoding.EncodeToString(k.DEK)
-		out.KeyIDs[i] = k.KeyID
-		unique[k.Subject] = struct{}{}
-		if k.Minted {
-			minted++
-		}
-	}
-	out.Stats["unique"] = len(unique)
-	out.Stats["minted"] = minted
-	out.Stats["resolved"] = len(keys) - minted
-
-	s.log.Printf("keys subjects=%d unique=%d minted=%d dataset=%q",
-		len(keys), len(unique), minted, req.Dataset)
-	writeJSON(w, http.StatusOK, out)
-}
-
-// subject reports what is known about a person and changes nothing.
 func (s *server) subject(w http.ResponseWriter, r *http.Request) {
 	subject := strings.TrimSpace(r.URL.Query().Get("subject"))
 	if subject == "" {

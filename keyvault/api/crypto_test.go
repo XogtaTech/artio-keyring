@@ -2,11 +2,15 @@ package api
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/xogtatech/keyring/keyvault/pgstore"
 )
 
 func callRaw(t *testing.T, h http.Handler, method, path, body, cap string) (int, string) {
@@ -67,20 +71,27 @@ func TestEncryptAndDecryptRoundTripThroughTheVault(t *testing.T) {
 }
 
 // The property the whole design turns on: no response from either endpoint
-// carries key material. Checked against the real key rather than by pattern,
-// by asking the legacy endpoint for it and searching the bodies for it.
+// carries key material.
+//
+// Checked against the real DEK rather than by pattern. There is no longer an
+// endpoint that would hand one over — which is the point — so the key comes
+// from the store the handler is using, and the response bodies are searched for
+// it.
 func TestNoResponseCarriesKeyMaterial(t *testing.T) {
-	h := testService(t)
-	_, keyBody := call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["cust:9"]}`, "")
-	keys := strs(t, keyBody, "keys")
-	if len(keys) != 1 || keys[0] == "" {
-		t.Fatalf("could not obtain the subject's key to test against: %v", keyBody)
-	}
-	dek := keys[0]
+	h, store := testServiceWithStore(t)
 
 	_, encBody := callRaw(t, h, "POST", "/v1/encrypt",
 		`{"dataset":"d","subjects":["cust:9"],"values":["SMITH"]}`, "")
-	if strings.Contains(encBody, dek) {
+
+	keys, err := store.Resolve(context.Background(), []string{"cust:9"})
+	if err != nil {
+		t.Fatalf("resolving the subject's key to test against: %v", err)
+	}
+	dek := base64.StdEncoding.EncodeToString(keys[0].DEK)
+	raw := string(keys[0].DEK)
+	pgstore.Zero(keys)
+
+	if strings.Contains(encBody, dek) || strings.Contains(encBody, raw) {
 		t.Error("the encrypt response carries the subject's key")
 	}
 	var parsed map[string]any
@@ -91,7 +102,7 @@ func TestNoResponseCarriesKeyMaterial(t *testing.T) {
 		"subjects": []string{"cust:9"}, "values": sealed,
 	})
 	_, decBody := callRaw(t, h, "POST", "/v1/decrypt", string(payload), "test-cap")
-	if strings.Contains(decBody, dek) {
+	if strings.Contains(decBody, dek) || strings.Contains(decBody, raw) {
 		t.Error("the decrypt response carries the subject's key")
 	}
 }

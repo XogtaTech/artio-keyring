@@ -21,7 +21,7 @@ import (
 	"github.com/xogtatech/keyring/keyvault/pgstore"
 )
 
-func testService(t *testing.T) http.Handler {
+func testServiceWithStore(t *testing.T) (http.Handler, *pgstore.Store) {
 	t.Helper()
 	dsn := os.Getenv("KEYRING_TEST_DSN")
 	if dsn == "" {
@@ -88,7 +88,14 @@ func testService(t *testing.T) http.Handler {
 	return Routes(Options{
 		Store: store, RestrictedCapability: "test-cap",
 		Logger: log.New(io.Discard, "", 0),
-	})
+	}), store
+}
+
+// testService is testServiceWithStore for the tests that only drive the API.
+func testService(t *testing.T) http.Handler {
+	t.Helper()
+	h, _ := testServiceWithStore(t)
+	return h
 }
 
 func call(t *testing.T, h http.Handler, method, path, body, cap string) (int, map[string]any) {
@@ -109,27 +116,30 @@ func call(t *testing.T, h http.Handler, method, path, body, cap string) (int, ma
 	return w.Code, out
 }
 
-func TestKeysArePositional(t *testing.T) {
+// Positional, and expressed through the endpoint that replaced the key path:
+// under determinism "subject" the same subject sealing the same value must give
+// the same ciphertext in both positions, and two different subjects must not.
+func TestEncryptIsPositionalAcrossSubjects(t *testing.T) {
 	h := testService(t)
-	code, body := call(t, h, "POST", "/v1/keys",
-		`{"dataset":"d","subjects":["a:1","b:2","a:1"]}`, "")
+	code, body := call(t, h, "POST", "/v1/encrypt",
+		`{"dataset":"d","subjects":["a:1","b:2","a:1"],`+
+			`"values":["same","same","same"],"determinism":"subject"}`, "")
 	if code != 200 {
 		t.Fatalf("got %d: %v", code, body)
 	}
-	ids, _ := body["key_ids"].([]any)
-	if len(ids) != 3 {
-		t.Fatalf("key_ids = %v, want three", ids)
+	vals, _ := body["values"].([]any)
+	if len(vals) != 3 {
+		t.Fatalf("values = %v, want three", vals)
 	}
-	// The same subject twice must return the same key in both positions.
-	if ids[0] != ids[2] {
-		t.Errorf("a:1 got two different keys: %v and %v", ids[0], ids[2])
+	if vals[0] != vals[2] {
+		t.Errorf("a:1 sealed the same value two different ways: %v and %v", vals[0], vals[2])
 	}
-	if ids[0] == ids[1] {
-		t.Error("two different subjects share a key")
+	if vals[0] == vals[1] {
+		t.Error("two different subjects produced the same ciphertext for one value")
 	}
 	stats, _ := body["stats"].(map[string]any)
-	if stats["unique"] != float64(2) {
-		t.Errorf("unique = %v, want 2", stats["unique"])
+	if stats["values"] != float64(3) {
+		t.Errorf("values stat = %v, want 3", stats["values"])
 	}
 }
 
@@ -137,8 +147,8 @@ func TestKeysArePositional(t *testing.T) {
 func TestErasureCoversEveryIdentityAndDataset(t *testing.T) {
 	h := testService(t)
 
-	call(t, h, "POST", "/v1/keys", `{"dataset":"hard_txn","subjects":["mainframe:400"]}`, "")
-	call(t, h, "POST", "/v1/keys", `{"dataset":"claim_10m","subjects":["patient:1234"]}`, "")
+	call(t, h, "POST", "/v1/encrypt", `{"dataset":"hard_txn","subjects":["mainframe:400"],"values":["v0"]}`, "")
+	call(t, h, "POST", "/v1/encrypt", `{"dataset":"claim_10m","subjects":["patient:1234"],"values":["v0"]}`, "")
 
 	for _, sub := range []string{"mainframe:400", "patient:1234"} {
 		code, body := call(t, h, "POST", "/v1/link", fmt.Sprintf(
@@ -162,8 +172,8 @@ func TestErasureCoversEveryIdentityAndDataset(t *testing.T) {
 
 	// MC:70400 never held a key of its own. Every identifier must still refuse.
 	for _, sub := range []string{"MC:70400", "mainframe:400", "patient:1234"} {
-		code, body := call(t, h, "POST", "/v1/keys",
-			fmt.Sprintf(`{"dataset":"hard_txn","subjects":[%q]}`, sub), "")
+		code, body := call(t, h, "POST", "/v1/encrypt",
+			fmt.Sprintf(`{"dataset":"hard_txn","subjects":[%q],"values":["v0"]}`, sub), "")
 		if code != http.StatusGone {
 			t.Errorf("re-mint %s: got %d (%v), want 410", sub, code, body)
 		}
@@ -182,7 +192,7 @@ func TestSubjectProbeIsReadOnly(t *testing.T) {
 	}
 
 	// If the probe had minted, this would report the subject as already known.
-	_, keys := call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["customer:999"]}`, "")
+	_, keys := call(t, h, "POST", "/v1/encrypt", `{"dataset":"d","subjects":["customer:999"],"values":["v0"]}`, "")
 	stats, _ := keys["stats"].(map[string]any)
 	if stats["minted"] != float64(1) {
 		t.Errorf("minted = %v after a probe, want 1 — the probe created the subject", stats["minted"])
@@ -191,7 +201,7 @@ func TestSubjectProbeIsReadOnly(t *testing.T) {
 
 func TestLinkRequiresTheCapability(t *testing.T) {
 	h := testService(t)
-	call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["a:1"]}`, "")
+	call(t, h, "POST", "/v1/encrypt", `{"dataset":"d","subjects":["a:1"],"values":["v0"]}`, "")
 
 	if code, _ := call(t, h, "POST", "/v1/link",
 		`{"subject":"a:1","master":"MC:1","authority":"MDM","reference":"M-1"}`, ""); code != 403 {
@@ -207,10 +217,10 @@ func TestLinkRequiresTheCapability(t *testing.T) {
 // the same subject is an operational problem, not a mystery.
 func TestErasedSubjectRefusalIsActionable(t *testing.T) {
 	h := testService(t)
-	call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["a:1"]}`, "")
+	call(t, h, "POST", "/v1/encrypt", `{"dataset":"d","subjects":["a:1"],"values":["v0"]}`, "")
 	call(t, h, "POST", "/v1/erase", `{"subject":"a:1","reason":"DSR-1"}`, "")
 
-	code, body := call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["a:1"]}`, "")
+	code, body := call(t, h, "POST", "/v1/encrypt", `{"dataset":"d","subjects":["a:1"],"values":["v0"]}`, "")
 	if code != http.StatusGone {
 		t.Fatalf("got %d", code)
 	}
@@ -223,7 +233,7 @@ func TestErasedSubjectRefusalIsActionable(t *testing.T) {
 
 func TestEraseRequiresAReason(t *testing.T) {
 	h := testService(t)
-	call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["a:1"]}`, "")
+	call(t, h, "POST", "/v1/encrypt", `{"dataset":"d","subjects":["a:1"],"values":["v0"]}`, "")
 	if code, _ := call(t, h, "POST", "/v1/erase", `{"subject":"a:1","reason":"  "}`, ""); code != 400 {
 		t.Errorf("got %d, want 400", code)
 	}
@@ -235,7 +245,7 @@ func TestEraseRequiresAReason(t *testing.T) {
 func TestMalformedRequests(t *testing.T) {
 	h := testService(t)
 	for _, tc := range []struct{ method, path, body, cap string }{
-		{"POST", "/v1/keys", `{`, ""},
+		{"POST", "/v1/encrypt", `{`, ""},
 		{"POST", "/v1/erase", `not json`, ""},
 		{"POST", "/v1/link", `{`, "test-cap"},
 		{"GET", "/v1/subject", "", ""},
@@ -253,8 +263,8 @@ func TestMalformedRequests(t *testing.T) {
 func TestErasureUnderHoldIsReportedHonestly(t *testing.T) {
 	h := testService(t)
 
-	call(t, h, "POST", "/v1/keys",
-		`{"dataset":"aml_txn","subjects":["customer:1"],"retention_class":"aml"}`, "")
+	call(t, h, "POST", "/v1/encrypt",
+		`{"dataset":"aml_txn","subjects":["customer:1"],"values":["v0"],"retention_class":"aml"}`, "")
 
 	code, att := call(t, h, "POST", "/v1/erase",
 		`{"subject":"customer:1","reason":"GDPR Art.17 DSR-1"}`, "")
@@ -270,8 +280,8 @@ func TestErasureUnderHoldIsReportedHonestly(t *testing.T) {
 	}
 
 	// Operational access is gone.
-	if code, _ := call(t, h, "POST", "/v1/keys",
-		`{"dataset":"aml_txn","subjects":["customer:1"]}`, ""); code != http.StatusGone {
+	if code, _ := call(t, h, "POST", "/v1/encrypt",
+		`{"dataset":"aml_txn","subjects":["customer:1"],"values":["v0"]}`, ""); code != http.StatusGone {
 		t.Errorf("operational key survived: got %d", code)
 	}
 
@@ -299,8 +309,8 @@ func TestErasureUnderHoldIsReportedHonestly(t *testing.T) {
 // A class the deployment does not recognise is refused rather than defaulted.
 func TestUnknownRetentionClassIsRefusedOverTheWire(t *testing.T) {
 	h := testService(t)
-	code, body := call(t, h, "POST", "/v1/keys",
-		`{"dataset":"d","subjects":["a:1"],"retention_class":"sox"}`, "")
+	code, body := call(t, h, "POST", "/v1/encrypt",
+		`{"dataset":"d","subjects":["a:1"],"values":["v0"],"retention_class":"sox"}`, "")
 	if code != 400 {
 		t.Errorf("got %d, want 400: %v", code, body)
 	}

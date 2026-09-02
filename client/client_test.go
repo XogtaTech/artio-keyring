@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,11 +13,17 @@ import (
 	"time"
 )
 
-// keyFor is a deterministic stand-in so a test can check which key came back.
-func keyFor(subject string) string {
-	b := make([]byte, 32)
-	copy(b, subject)
-	return base64.StdEncoding.EncodeToString(b)
+// sealed is a deterministic stand-in so a test can check which subject sealed
+// which value.
+func sealed(subject, value string) string { return "enc:" + subject + ":" + value }
+
+// vals builds a value per subject, since the two are positional.
+func vals(subjects []string) []string {
+	out := make([]string, len(subjects))
+	for i, s := range subjects {
+		out[i] = "v-" + s
+	}
+	return out
 }
 
 func vault(t *testing.T, h http.HandlerFunc) *Client {
@@ -37,43 +42,53 @@ func okVault(t *testing.T, seen *atomic.Int64) *Client {
 	return vault(t, func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Subjects []string `json:"subjects"`
+			Values   []string `json:"values"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if seen != nil {
 			seen.Add(int64(len(req.Subjects)))
 		}
 		out := struct {
-			Keys   []string `json:"keys"`
-			KeyIDs []string `json:"key_ids"`
+			Values []string `json:"values"`
 		}{}
-		for _, s := range req.Subjects {
-			out.Keys = append(out.Keys, keyFor(s))
-			out.KeyIDs = append(out.KeyIDs, "id-"+s)
+		for i, s := range req.Subjects {
+			v := ""
+			if i < len(req.Values) {
+				v = req.Values[i]
+			}
+			out.Values = append(out.Values, sealed(s, v))
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	})
 }
 
-func TestKeysArePositionalAndDuplicatesCollapse(t *testing.T) {
+// Every value is sent, even when its subject repeats. This is the one place
+// the encrypt path is deliberately less efficient than the key path it
+// replaced: a key was per subject, so one fetch served every row of that
+// subject, but a ciphertext is per value. Collapsing identical (subject, value)
+// pairs would be correct only under determinism "subject"; under "none" each
+// occurrence takes a fresh nonce, and collapsing them would make equal values
+// visibly equal — the property that mode exists to deny.
+func TestEncryptSendsEveryValueEvenWhenSubjectsRepeat(t *testing.T) {
 	var seen atomic.Int64
 	c := okVault(t, &seen)
-
 	subjects := []string{"a:1", "b:2", "a:1", "c:3", "b:2"}
-	got, err := c.Keys(context.Background(), subjects)
+
+	got, err := c.Encrypt(context.Background(), subjects, vals(subjects), "none")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != len(subjects) {
-		t.Fatalf("got %d keys for %d subjects", len(got), len(subjects))
+		t.Fatalf("got %d values for %d subjects", len(got), len(subjects))
+	}
+	if seen.Load() != int64(len(subjects)) {
+		t.Errorf("vault saw %d subjects, want %d — every value must be sent",
+			seen.Load(), len(subjects))
 	}
 	for i, s := range subjects {
-		if got[i].ID != "id-"+s {
-			t.Errorf("position %d: key for %q, want %q", i, got[i].ID, "id-"+s)
+		if got[i] != sealed(s, "v-"+s) {
+			t.Errorf("position %d: got %q, want %q", i, got[i], sealed(s, "v-"+s))
 		}
-	}
-	// Three distinct people, so the vault should have been asked for three.
-	if n := seen.Load(); n != 3 {
-		t.Errorf("vault saw %d subjects, want 3 — duplicates were not collapsed", n)
 	}
 }
 
@@ -83,15 +98,14 @@ func TestWindowSplitsLargeBatches(t *testing.T) {
 		requests.Add(1)
 		var req struct {
 			Subjects []string `json:"subjects"`
+			Values   []string `json:"values"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		out := struct {
-			Keys   []string `json:"keys"`
-			KeyIDs []string `json:"key_ids"`
+			Values []string `json:"values"`
 		}{}
 		for _, s := range req.Subjects {
-			out.Keys = append(out.Keys, keyFor(s))
-			out.KeyIDs = append(out.KeyIDs, "id-"+s)
+			out.Values = append(out.Values, sealed(s, "v-"+s))
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	}))
@@ -105,13 +119,13 @@ func TestWindowSplitsLargeBatches(t *testing.T) {
 	for i := range subjects {
 		subjects[i] = fmt.Sprintf("s:%d", i)
 	}
-	got, err := c.Keys(context.Background(), subjects)
+	got, err := c.Encrypt(context.Background(), subjects, vals(subjects), "none")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, s := range subjects {
-		if got[i].ID != "id-"+s {
-			t.Fatalf("position %d out of order: %s", i, got[i].ID)
+		if got[i] != sealed(s, "v-"+s) {
+			t.Fatalf("position %d out of order: %s", i, got[i])
 		}
 	}
 	if n := requests.Load(); n != 10 {
@@ -124,10 +138,10 @@ func TestWindowSplitsLargeBatches(t *testing.T) {
 func TestShortResponseIsRefused(t *testing.T) {
 	c := vault(t, func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"keys": []string{keyFor("a:1")}, "key_ids": []string{"id-a:1"},
+			"values": []string{sealed("a:1", "v-a:1")},
 		})
 	})
-	_, err := c.Keys(context.Background(), []string{"a:1", "b:2"})
+	_, err := c.Encrypt(context.Background(), []string{"a:1", "b:2"}, vals([]string{"a:1", "b:2"}), "none")
 	if err == nil {
 		t.Fatal("a short response was accepted")
 	}
@@ -150,7 +164,7 @@ func TestErasedIsNotRetried(t *testing.T) {
 		})
 	})
 
-	_, err := c.Keys(context.Background(), []string{"a:1"})
+	_, err := c.Encrypt(context.Background(), []string{"a:1"}, vals([]string{"a:1"}), "none")
 	var erased *ErrErased
 	if !errors.As(err, &erased) {
 		t.Fatalf("err = %v, want ErrErased", err)
@@ -179,16 +193,16 @@ func TestMintingPausedIsRetried(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"keys": []string{keyFor("a:1")}, "key_ids": []string{"id-a:1"},
+			"values": []string{sealed("a:1", "v-a:1")},
 		})
 	})
 
-	got, err := c.Keys(context.Background(), []string{"a:1"})
+	got, err := c.Encrypt(context.Background(), []string{"a:1"}, vals([]string{"a:1"}), "none")
 	if err != nil {
 		t.Fatalf("gave up on a transient failure: %v", err)
 	}
-	if got[0].ID != "id-a:1" {
-		t.Errorf("key = %q", got[0].ID)
+	if got[0] != sealed("a:1", "v-a:1") {
+		t.Errorf("value = %q", got[0])
 	}
 	if n := attempts.Load(); n != 3 {
 		t.Errorf("attempts = %d, want 3", n)
@@ -203,7 +217,7 @@ func TestClientErrorsAreNotRetried(t *testing.T) {
 		attempts.Add(1)
 		w.WriteHeader(http.StatusBadRequest)
 	})
-	if _, err := c.Keys(context.Background(), []string{"a:1"}); err == nil {
+	if _, err := c.Encrypt(context.Background(), []string{"a:1"}, vals([]string{"a:1"}), "none"); err == nil {
 		t.Fatal("expected an error")
 	}
 	if n := attempts.Load(); n != 1 {
@@ -222,7 +236,7 @@ func TestServerErrorsAreRetriedThenGiveUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Keys(context.Background(), []string{"a:1"}); err == nil {
+	if _, err := c.Encrypt(context.Background(), []string{"a:1"}, vals([]string{"a:1"}), "none"); err == nil {
 		t.Fatal("expected an error")
 	}
 	if n := attempts.Load(); n != 3 {
@@ -238,7 +252,7 @@ func TestContextCancellationStopsRetries(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := c.Keys(ctx, []string{"a:1"}); err == nil {
+	if _, err := c.Encrypt(ctx, []string{"a:1"}, vals([]string{"a:1"}), "none"); err == nil {
 		t.Fatal("expected an error")
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
@@ -264,7 +278,7 @@ func TestNewValidates(t *testing.T) {
 
 func TestEmptyInput(t *testing.T) {
 	c := okVault(t, nil)
-	got, err := c.Keys(context.Background(), nil)
+	got, err := c.Encrypt(context.Background(), nil, nil, "none")
 	if err != nil || got != nil {
 		t.Errorf("got %v, %v", got, err)
 	}
@@ -303,15 +317,14 @@ func TestOneWindowStillOverlaps(t *testing.T) {
 
 		var req struct {
 			Subjects []string `json:"subjects"`
+			Values   []string `json:"values"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		out := struct {
-			Keys   []string `json:"keys"`
-			KeyIDs []string `json:"key_ids"`
+			Values []string `json:"values"`
 		}{}
 		for _, s := range req.Subjects {
-			out.Keys = append(out.Keys, keyFor(s))
-			out.KeyIDs = append(out.KeyIDs, "id-"+s)
+			out.Values = append(out.Values, sealed(s, "v-"+s))
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	})
@@ -321,12 +334,12 @@ func TestOneWindowStillOverlaps(t *testing.T) {
 	for i := range subjects {
 		subjects[i] = fmt.Sprintf("s:%d", i)
 	}
-	got, err := c.Keys(context.Background(), subjects)
+	got, err := c.Encrypt(context.Background(), subjects, vals(subjects), "none")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, s := range subjects {
-		if got[i].ID != "id-"+s {
+		if got[i] != sealed(s, "v-"+s) {
 			t.Fatalf("position %d out of order", i)
 		}
 	}
