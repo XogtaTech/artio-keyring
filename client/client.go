@@ -76,7 +76,14 @@ type Options struct {
 	// observed rather than from what someone reconstructed afterwards.
 	Dataset string
 
-	Auth        string
+	Auth string
+
+	// RestrictedCapability authorises the read direction. Decrypting is gated
+	// the way Custody gates detokenize, so a client that only protects data
+	// needs no capability and a client that reads it back must be given one
+	// deliberately.
+	RestrictedCapability string
+
 	Window      int
 	Concurrency int
 	Attempts    int
@@ -88,6 +95,7 @@ type Client struct {
 	endpoint    string
 	dataset     string
 	auth        string
+	capability  string
 	window      int
 	concurrency int
 	attempts    int
@@ -104,7 +112,7 @@ func New(o Options) (*Client, error) {
 		return nil, fmt.Errorf("keyring: endpoint: %w", err)
 	}
 	c := &Client{
-		endpoint: ep, dataset: o.Dataset, auth: o.Auth,
+		endpoint: ep, dataset: o.Dataset, auth: o.Auth, capability: o.RestrictedCapability,
 		window: o.Window, concurrency: o.Concurrency, attempts: o.Attempts,
 		http: o.HTTPClient,
 	}
