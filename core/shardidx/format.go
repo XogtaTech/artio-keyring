@@ -3,10 +3,19 @@
 //
 // The structure is Custody's, adapted for a variable-length record. Custody's
 // shards hold a fixed 20 bytes per row and can address them arithmetically;
-// a subject carries a subject id, a canonical id, a key id and a wrapped DEK,
-// none of them fixed width. So the layout splits in two: a sorted array of
-// fixed-width entries that can be binary searched, and a blob region the
-// entries point into.
+// a subject id and the canonical id of its group are both variable. So the
+// layout splits in two: a sorted array of fixed-width entries that can be
+// binary searched, and a blob region the entries point into.
+//
+// # It holds identifiers, not keys
+//
+// The index answers two questions — does this subject exist, and whose key
+// opens its data — and nothing else. The wrapped DEK is not here. Nobody looks
+// a subject up by its key: a caller sends a subject id and the data, and the
+// key is fetched by that id in the same batched query that reads the row.
+// Keeping key material out means the file is not a secret. It needs no
+// locking, no special handling on backup, and a copy of it discloses which
+// identifiers a vault has seen and nothing more.
 //
 //	header      64 bytes
 //	entries     count × EntryLen, sorted by subject hash

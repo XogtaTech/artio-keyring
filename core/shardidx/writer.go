@@ -10,12 +10,18 @@ import (
 	"sort"
 )
 
-// Entry is one subject's row in the index.
+// Entry is one subject's row in the index: who it is, and which group's key
+// opens its data.
+//
+// Deliberately not the key. Nobody looks a subject up by its wrapped DEK —
+// a caller sends a subject id and the data, and the key is fetched by that id
+// — so caching key material here would buy a round trip and cost the property
+// that makes this file ordinary: it holds identifiers only. A stolen index
+// yields no key material, wrapped or otherwise, which is why it needs neither
+// locking nor the handling a secret does.
 type Entry struct {
 	Subject   string
 	Canonical string
-	KeyID     string
-	Wrapped   []byte
 }
 
 // hashOf is the sort key. SHA-256 truncated, so the order is arbitrary but
@@ -91,9 +97,7 @@ func (w *Writer) Add(e Entry) error {
 		return err
 	}
 	start := w.offset
-	for _, field := range [][]byte{
-		[]byte(e.Subject), []byte(e.Canonical), []byte(e.KeyID), e.Wrapped,
-	} {
+	for _, field := range [][]byte{[]byte(e.Subject), []byte(e.Canonical)} {
 		if err := put(field); err != nil {
 			return fmt.Errorf("shardidx: writing %q: %w", e.Subject, err)
 		}

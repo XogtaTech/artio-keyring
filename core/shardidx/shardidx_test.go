@@ -1,9 +1,11 @@
 package shardidx
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -22,8 +24,6 @@ func build(t *testing.T, n int) (*Reader, []Entry) {
 		e := Entry{
 			Subject:   fmt.Sprintf("cust:%d", i),
 			Canonical: fmt.Sprintf("MC:%d", i/3),
-			KeyID:     fmt.Sprintf("dek-%08d", i),
-			Wrapped:   []byte(fmt.Sprintf("wrapped-key-material-for-%d", i)),
 		}
 		if err := w.Add(e); err != nil {
 			t.Fatal(err)
@@ -54,8 +54,7 @@ func TestEverySubjectIsFoundAcrossStrides(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s not found", e.Subject)
 		}
-		if got.Canonical != e.Canonical || got.KeyID != e.KeyID ||
-			string(got.Wrapped) != string(e.Wrapped) {
+		if got.Canonical != e.Canonical {
 			t.Fatalf("%s = %+v, want %+v", e.Subject, got, e)
 		}
 	}
@@ -104,7 +103,7 @@ func TestADuplicateSubjectIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := Entry{Subject: "cust:1", Wrapped: []byte("k")}
+	e := Entry{Subject: "cust:1", Canonical: "MC:1"}
 	if err := w.Add(e); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +127,7 @@ func TestAForeignOrTruncatedFileIsRefused(t *testing.T) {
 	path := filepath.Join(dir, "index")
 	w, _ := Create(path, [16]byte{})
 	for i := 0; i < 10; i++ {
-		_ = w.Add(Entry{Subject: fmt.Sprintf("cust:%d", i), Wrapped: []byte("k")})
+		_ = w.Add(Entry{Subject: fmt.Sprintf("cust:%d", i), Canonical: "MC:0"})
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
@@ -154,5 +153,66 @@ func TestTheIndexNamesItsVault(t *testing.T) {
 	copy(want[:], "vault-0000000001")
 	if r.VaultID() != want {
 		t.Errorf("vault id = %q, want %q", r.VaultID(), want)
+	}
+}
+
+// The index holds identifiers, and the guard is structural because the cost of
+// losing this is not a failing test somewhere else — it is key material sitting
+// in a file that is backed up, copied between environments, and handled as
+// ordinary data because it holds none.
+//
+// If a future change adds a field that could carry a key, this fails and says
+// why rather than letting the file quietly become a secret.
+func TestTheEntryCannotCarryKeyMaterial(t *testing.T) {
+	ty := reflect.TypeOf(Entry{})
+	allowed := map[string]reflect.Kind{"Subject": reflect.String, "Canonical": reflect.String}
+	for i := 0; i < ty.NumField(); i++ {
+		f := ty.Field(i)
+		want, ok := allowed[f.Name]
+		if !ok {
+			t.Errorf("Entry gained field %q (%s). The index holds identifiers; "+
+				"a key belongs in the row fetched by id, not in a mapped file",
+				f.Name, f.Type)
+			continue
+		}
+		if f.Type.Kind() != want {
+			t.Errorf("Entry.%s is %s, want %s", f.Name, f.Type.Kind(), want)
+		}
+	}
+	if ty.NumField() != len(allowed) {
+		t.Errorf("Entry has %d fields, want %d", ty.NumField(), len(allowed))
+	}
+}
+
+// And the file itself: nothing a caller supplied as a key can appear in it,
+// because there is no way to supply one.
+func TestTheFileHoldsNoSecretTheCallerSupplied(t *testing.T) {
+	const secret = "THIS-WOULD-BE-A-WRAPPED-DEK"
+	path := filepath.Join(t.TempDir(), "index")
+	w, err := Create(path, [16]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		if err := w.Add(Entry{
+			Subject:   fmt.Sprintf("cust:%d", i),
+			Canonical: fmt.Sprintf("MC:%d", i/3),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(secret)) {
+		t.Error("the index file carries caller-supplied key material")
+	}
+	// It should carry the identifiers, or it is not doing its job.
+	if !bytes.Contains(raw, []byte("cust:42")) {
+		t.Error("the index file does not carry the subject ids it is for")
 	}
 }

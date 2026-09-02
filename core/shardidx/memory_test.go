@@ -7,8 +7,10 @@ import (
 	"testing"
 )
 
-// heapEntry is the map version this package replaced: a subject to its
-// canonical id, key id and wrapped DEK, all resident.
+// heapEntry is the map version this package replaced, as it actually was: a
+// subject to its canonical id, key id and wrapped DEK, all resident. The
+// mapped index keeps only the first two fields, and the comparison is fair
+// because that is the change — the key material stopped being cached at all.
 type heapEntry struct {
 	canonical string
 	keyID     string
@@ -39,8 +41,6 @@ func TestMappedIndexHoldsFarLessHeapThanTheMap(t *testing.T) {
 		return Entry{
 			Subject:   fmt.Sprintf("cust:%09d", i),
 			Canonical: fmt.Sprintf("MC:%09d", i/3),
-			KeyID:     fmt.Sprintf("dek-%012d", i),
-			Wrapped:   make([]byte, 60), // a wrapped 32-byte DEK with nonce and tag
 		}
 	}
 
@@ -49,7 +49,11 @@ func TestMappedIndexHoldsFarLessHeapThanTheMap(t *testing.T) {
 	m := make(map[string]heapEntry, n)
 	for i := 0; i < n; i++ {
 		e := entry(i)
-		m[e.Subject] = heapEntry{canonical: e.Canonical, keyID: e.KeyID, wrapped: e.Wrapped}
+		m[e.Subject] = heapEntry{
+			canonical: e.Canonical,
+			keyID:     fmt.Sprintf("dek-%012d", i),
+			wrapped:   make([]byte, 60), // a wrapped 32-byte DEK with nonce and tag
+		}
 	}
 	mapHeap := heapUsed() - before
 	if len(m) != n {
@@ -82,7 +86,7 @@ func TestMappedIndexHoldsFarLessHeapThanTheMap(t *testing.T) {
 	mappedHeap := heapUsed() - before
 
 	// It must still answer, or the comparison is meaningless.
-	if got, ok := r.Lookup("cust:000000042"); !ok || got.KeyID != "dek-000000000042" {
+	if got, ok := r.Lookup("cust:000000042"); !ok || got.Canonical != "MC:000000014" {
 		t.Fatalf("lookup after mapping: %+v ok=%v", got, ok)
 	}
 

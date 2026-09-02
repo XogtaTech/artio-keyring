@@ -168,23 +168,10 @@ func (r *Reader) blobAt(off uint64) (Entry, bool) {
 	if !ok {
 		return Entry{}, false
 	}
-	keyID, ok := field()
-	if !ok {
-		return Entry{}, false
-	}
-	wrapped, ok := field()
-	if !ok {
-		return Entry{}, false
-	}
-	// The wrapped key is a view into the mapping, so it is copied: a caller
-	// that held it would keep a page resident and, worse, would see whatever
-	// the file said if the index were ever rebuilt underneath it.
-	w := make([]byte, len(wrapped))
-	copy(w, wrapped)
-	return Entry{
-		Subject: string(subject), Canonical: string(canonical),
-		KeyID: string(keyID), Wrapped: w,
-	}, true
+	// Copied out of the mapping rather than returned as views into it: a caller
+	// holding one would keep a page resident, and would see whatever the file
+	// said if the index were rebuilt underneath it.
+	return Entry{Subject: string(subject), Canonical: string(canonical)}, true
 }
 
 // Close unmaps and closes.
