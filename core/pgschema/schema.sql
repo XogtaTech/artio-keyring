@@ -1,0 +1,278 @@
+-- Keyring: per-subject data encryption keys, and their destruction.
+--
+-- This schema is the opposite of Custody's in the one way that matters. There,
+-- a token-to-PAN mapping must never be lost: a PAN whose mapping is gone cannot
+-- be recovered by backfill, because the mapping never existed anywhere else.
+-- Here, a key must be destroyable on request and must stay destroyed, because
+-- that destruction is what an erasure attestation asserts.
+--
+-- Two products, because one table cannot be under both rules. Every constraint
+-- below exists to make the second rule structural rather than remembered.
+
+CREATE TABLE subject (
+    -- Namespaced: "<subject_type>:<identifier>", e.g. "mainframe:400". The
+    -- namespace is not decoration. Without it, patient 7 and customer 7 share
+    -- one key, and erasing either reports having erased both.
+    subject_id   text        NOT NULL,
+
+    -- The identity this subject resolves to. Its own id until MDM says
+    -- otherwise, never null, so every join through this column is total and
+    -- an unmerged subject needs no special case.
+    canonical_id text        NOT NULL,
+
+    -- The public name of the key. Survives a shred when a restricted copy
+    -- does, because an investigation has to be able to name the key it is
+    -- authorised to reach.
+    key_id       text,
+
+    -- The DEK, wrapped under the operational KEK. NULL once erased: this
+    -- column holding nothing is what erasure means.
+    dek_ct       bytea,
+    dek_version  int,   -- NULL exactly when dek_ct is
+
+    shredded_at  timestamptz,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+
+    -- True when this key was minted while synchronous replication was not
+    -- being enforced. Such a key may not have survived a failover, and every
+    -- row encrypted under it would then be unreadable — so the fact travels
+    -- with the key rather than living in whatever log was rotated away.
+    minted_unreplicated boolean NOT NULL DEFAULT false,
+
+    CONSTRAINT subject_pkey PRIMARY KEY (subject_id),
+
+    -- An erased subject holds no operational key.
+    --
+    -- Stated here because the alternative is remembering to clear the key
+    -- everywhere a shred is written, and the first implementation of this
+    -- product did not: it tombstoned the identifiers that held keys and left
+    -- the canonical unmarked, so the attestation said erased while the next
+    -- load minted a fresh key.
+    --
+    -- The converse is deliberately NOT asserted. A live subject may hold no
+    -- key of its own, and two ordinary cases do: an identifier that resolves
+    -- to another identity and mints under it, and an MDM master that exists
+    -- only because a link named it and has never appeared in a load. Requiring
+    -- a key here would forbid exactly the shape the bug hid behind.
+    CONSTRAINT subject_erased_holds_no_key
+        CHECK (shredded_at IS NULL OR dek_ct IS NULL)
+);
+
+CREATE INDEX subject_canonical_idx ON subject (canonical_id);
+
+-- Erasure is not reversible, and the database is where that is enforced.
+--
+-- Every re-mint path, present and future, has to pass through an UPDATE that
+-- clears shredded_at, and this refuses it. A bug in the service becomes an
+-- error instead of a person's data quietly becoming readable again.
+CREATE FUNCTION subject_no_resurrection() RETURNS trigger AS $$
+BEGIN
+    IF OLD.shredded_at IS NOT NULL AND NEW.shredded_at IS NULL THEN
+        RAISE EXCEPTION
+            'subject % was erased at %; erasure is not reversible',
+            OLD.subject_id, OLD.shredded_at
+            USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF OLD.shredded_at IS NOT NULL AND NEW.dek_ct IS NOT NULL THEN
+        RAISE EXCEPTION
+            'subject % was erased at %; it cannot be issued another key',
+            OLD.subject_id, OLD.shredded_at
+            USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE TRIGGER subject_no_resurrection_trg
+    BEFORE UPDATE ON subject
+    FOR EACH ROW EXECUTE FUNCTION subject_no_resurrection();
+
+-- No foreign keys anywhere, deliberately, and this is where Keyring follows
+-- Custody rather than ordinary application-schema habit.
+--
+-- Postgres implements a foreign key as a per-row after-trigger: every inserted
+-- row runs its own SELECT ... FOR KEY SHARE against the parent. Measured here
+-- on 8192 rows against a twelve-million-row parent, that is 97us per row
+-- against 5.9us for the same lookups done set-based in one statement — 13x the
+-- wall clock, for only 31% more WAL. The constraint reads as declarative and
+-- executes as a cursor, which is what makes it easy to put on a hot path
+-- without noticing.
+--
+-- Custody carries none for the same reason at its own scale, and gets its
+-- integrity from a global uniqueness backstop plus writing both sides of a
+-- relationship in one transaction. Keyring does the same:
+--
+--   * every row below is written in the same transaction as the subject row it
+--     refers to, so it cannot be written for a subject that does not exist;
+--   * every read joins through subject, so a row orphaned by some future bug
+--     is unreachable rather than merely invalid.
+--
+-- The integrity is therefore structural rather than declared. That is a weaker
+-- guarantee against a careless future writer, and it is the trade Custody made
+-- knowingly at 500M rows.
+
+-- The identity graph, as an audit trail rather than a cache.
+--
+-- MDM resolves two source-local identifiers to one person after both loads
+-- have landed, which is the normal case and not an exception. Recording the
+-- authority and reference is the point: a merge changes whose data an erasure
+-- destroys, so someone has to be accountable for having asserted it.
+CREATE TABLE identity_link (
+    subject_id text        NOT NULL,
+    master_id  text        NOT NULL,
+    authority  text        NOT NULL,
+    reference  text        NOT NULL,
+    linked_at  timestamptz NOT NULL DEFAULT now(),
+
+    CONSTRAINT identity_link_pkey PRIMARY KEY (subject_id, master_id, linked_at),
+    CONSTRAINT identity_link_reference_present CHECK (btrim(reference) <> ''),
+    CONSTRAINT identity_link_authority_present CHECK (btrim(authority) <> '')
+);
+
+-- A copy wrapped under the restricted KEK, retained past erasure because a
+-- retention obligation outlives a deletion request.
+--
+-- Separate key, separate custodians, separate authorization. Operational
+-- access is destroyed on erasure whether or not one of these exists; this is
+-- reachable only under a named investigation authority.
+CREATE TABLE retained_copy (
+    subject_id  text        NOT NULL,
+    dek_ct      bytea       NOT NULL,
+    dek_version int         NOT NULL,
+    class       text        NOT NULL,
+    expires_at  timestamptz NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+
+    CONSTRAINT retained_copy_pkey PRIMARY KEY (subject_id)
+);
+
+CREATE INDEX retained_copy_expires_idx ON retained_copy (expires_at);
+
+-- Which datasets hold ciphertext under this subject's key.
+--
+-- Observed from what the vault was asked for, not reconstructed later from
+-- what someone believed the pipelines did. An erasure attestation names these,
+-- so they have to be a record rather than a reconstruction.
+CREATE TABLE dataset_sighting (
+    subject_id text        NOT NULL,
+    dataset    text        NOT NULL,
+    first_seen timestamptz NOT NULL DEFAULT now(),
+
+    CONSTRAINT dataset_sighting_pkey PRIMARY KEY (subject_id, dataset)
+);
+
+-- The attestation itself, kept because it is evidence.
+--
+-- Written in the same transaction that destroys the keys. An attestation that
+-- can outlive its own erasure, or be written for one that did not commit, is
+-- worse than none.
+CREATE TABLE erasure_event (
+    id           bigserial   PRIMARY KEY,
+    subject_id   text        NOT NULL,
+    canonical_id text        NOT NULL,
+    reason       text        NOT NULL,
+    identities   text[]      NOT NULL,
+    datasets     text[]      NOT NULL,
+    keys_destroyed text[]    NOT NULL,
+    retained_until timestamptz,
+    erased_at    timestamptz NOT NULL DEFAULT now(),
+
+    CONSTRAINT erasure_event_reason_present CHECK (btrim(reason) <> '')
+);
+
+CREATE INDEX erasure_event_subject_idx ON erasure_event (canonical_id, erased_at);
+
+-- Every read of a retained copy, recorded before the plaintext is returned.
+--
+-- The retained copy exists because a retention obligation outlived a deletion
+-- request. Reading it is the one operation in this product that recovers data
+-- a person asked to have erased, so it is the one that most needs a record
+-- someone else can audit — written in the same transaction as the read, and
+-- never conditional on the caller doing anything afterwards.
+CREATE TABLE investigation_event (
+    id           bigserial   PRIMARY KEY,
+    subject_id   text        NOT NULL,
+    canonical_id text        NOT NULL,
+    key_id       text,
+    authority    text        NOT NULL,
+    reference    text        NOT NULL,
+    class        text        NOT NULL,
+    read_at      timestamptz NOT NULL DEFAULT now(),
+
+    CONSTRAINT investigation_authority_present CHECK (btrim(authority) <> ''),
+    CONSTRAINT investigation_reference_present CHECK (btrim(reference) <> '')
+);
+
+CREATE INDEX investigation_event_subject_idx ON investigation_event (canonical_id, read_at);
+
+-- Every purge of a retained copy, recorded for the same reason: it is the
+-- moment the last copy of a person's key stops existing anywhere.
+CREATE TABLE purge_event (
+    id           bigserial   PRIMARY KEY,
+    subject_id   text        NOT NULL,
+    class        text        NOT NULL,
+    expired_at   timestamptz NOT NULL,
+    early        boolean     NOT NULL DEFAULT false,
+    reason       text        NOT NULL,
+    purged_at    timestamptz NOT NULL DEFAULT now(),
+
+    CONSTRAINT purge_reason_present CHECK (btrim(reason) <> '')
+);
+
+
+-- One row, describing this vault rather than any subject in it.
+--
+-- has_ever_enforced is a ratchet, and the reason it exists is that
+-- "temporarily" is how a safety gate gets left off. Once a vault has minted a
+-- key while a synchronous standby was in sync, the estate contains keys that
+-- would survive a failover; running the same vault without a standby after
+-- that would quietly start producing keys that would not, mixed in with the
+-- ones that would, indistinguishable to everyone downstream.
+--
+-- So the flag that skips the gate is accepted only until this becomes true,
+-- and never again afterwards. It cannot be cleared: the trigger below refuses.
+CREATE TABLE vault_state (
+    only_row          boolean     PRIMARY KEY DEFAULT true CHECK (only_row),
+
+    -- Which vault this is. Generated once, when the schema is applied.
+    --
+    -- The resolve index is held in memory and trusts itself over the database,
+    -- which is the point of it. That leaves one way to be catastrophically
+    -- wrong: if the database is replaced underneath a running process — dropped
+    -- and recreated, restored from a backup, or a DSN repointed at a different
+    -- instance — the index goes on answering from entries the new database has
+    -- never seen. Keys are handed out, data is encrypted under them, and none
+    -- of it is persisted anywhere. Nothing errors, and the ciphertext is
+    -- unreadable for ever.
+    --
+    -- This happened during benchmarking: a stale process served ten million
+    -- subjects from memory against a freshly recreated database, and the run
+    -- reported success with zero rows written.
+    --
+    -- So the process records this at load and rechecks it. A vault that finds
+    -- itself talking to a different database than the one it loaded from stops
+    -- serving rather than guessing which is right.
+    vault_id          uuid        NOT NULL DEFAULT gen_random_uuid(),
+    has_ever_enforced boolean     NOT NULL DEFAULT false,
+    first_enforced_at timestamptz,
+    created_at        timestamptz NOT NULL DEFAULT now(),
+
+    CONSTRAINT vault_state_enforced_has_a_date
+        CHECK (has_ever_enforced = (first_enforced_at IS NOT NULL))
+);
+
+INSERT INTO vault_state (only_row) VALUES (true);
+
+CREATE FUNCTION vault_state_ratchet() RETURNS trigger AS $$
+BEGIN
+    IF OLD.has_ever_enforced AND NOT NEW.has_ever_enforced THEN
+        RAISE EXCEPTION
+            'this vault has minted under synchronous replication since %; that cannot be un-said',
+            OLD.first_enforced_at
+            USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE TRIGGER vault_state_ratchet_trg
+    BEFORE UPDATE ON vault_state
+    FOR EACH ROW EXECUTE FUNCTION vault_state_ratchet();

@@ -1,0 +1,317 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/xogtatech/keyring/core/pgschema"
+	"github.com/xogtatech/keyring/core/subjectkey"
+	"github.com/xogtatech/keyring/keyvault/pgstore"
+)
+
+func testService(t *testing.T) http.Handler {
+	t.Helper()
+	dsn := os.Getenv("KEYRING_TEST_DSN")
+	if dsn == "" {
+		t.Skip("KEYRING_TEST_DSN is not set; run `make test-db` first")
+	}
+	ctx := context.Background()
+	schema := "t_" + strings.ToLower(strings.NewReplacer("/", "_", "-", "_").Replace(t.Name()))
+
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"DROP SCHEMA IF EXISTS " + schema + " CASCADE",
+		"CREATE SCHEMA " + schema,
+	} {
+		if _, err := admin.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	admin.Close()
+
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, pgschema.SQL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pool.Close()
+		a, err := pgxpool.New(context.Background(), dsn)
+		if err != nil {
+			return
+		}
+		defer a.Close()
+		_, _ = a.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+	})
+
+	mk := func(label string) *subjectkey.KEK {
+		raw := make([]byte, 32)
+		if _, err := rand.Read(raw); err != nil {
+			t.Fatal(err)
+		}
+		k, err := subjectkey.NewKEK(raw, 1, label)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	store, err := pgstore.New(pgstore.Options{
+		Pool: pool, Operational: mk("operational"), Restricted: mk("restricted"),
+		Classes:     pgstore.Classes{"aml": 2555, "kyc": 1825},
+		SkipRepGate: true, SkipRepReason: "single-node test database",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Routes(Options{
+		Store: store, RestrictedCapability: "test-cap",
+		Logger: log.New(io.Discard, "", 0),
+	})
+}
+
+func call(t *testing.T, h http.Handler, method, path, body, cap string) (int, map[string]any) {
+	t.Helper()
+	var r *http.Request
+	if body == "" {
+		r = httptest.NewRequest(method, path, nil)
+	} else {
+		r = httptest.NewRequest(method, path, bytes.NewBufferString(body))
+	}
+	if cap != "" {
+		r.Header.Set("x-restricted-capability", cap)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out
+}
+
+func TestKeysArePositional(t *testing.T) {
+	h := testService(t)
+	code, body := call(t, h, "POST", "/v1/keys",
+		`{"dataset":"d","subjects":["a:1","b:2","a:1"]}`, "")
+	if code != 200 {
+		t.Fatalf("got %d: %v", code, body)
+	}
+	ids, _ := body["key_ids"].([]any)
+	if len(ids) != 3 {
+		t.Fatalf("key_ids = %v, want three", ids)
+	}
+	// The same subject twice must return the same key in both positions.
+	if ids[0] != ids[2] {
+		t.Errorf("a:1 got two different keys: %v and %v", ids[0], ids[2])
+	}
+	if ids[0] == ids[1] {
+		t.Error("two different subjects share a key")
+	}
+	stats, _ := body["stats"].(map[string]any)
+	if stats["unique"] != float64(2) {
+		t.Errorf("unique = %v, want 2", stats["unique"])
+	}
+}
+
+// The whole product in one test: two source systems, one person, one erasure.
+func TestErasureCoversEveryIdentityAndDataset(t *testing.T) {
+	h := testService(t)
+
+	call(t, h, "POST", "/v1/keys", `{"dataset":"hard_txn","subjects":["mainframe:400"]}`, "")
+	call(t, h, "POST", "/v1/keys", `{"dataset":"claim_10m","subjects":["patient:1234"]}`, "")
+
+	for _, sub := range []string{"mainframe:400", "patient:1234"} {
+		code, body := call(t, h, "POST", "/v1/link", fmt.Sprintf(
+			`{"subject":%q,"master":"MC:70400","authority":"MDM","reference":"MDM-1"}`, sub), "test-cap")
+		if code != 200 {
+			t.Fatalf("link %s: %d %v", sub, code, body)
+		}
+	}
+
+	code, att := call(t, h, "POST", "/v1/erase",
+		`{"subject":"MC:70400","reason":"GDPR Art.17 DSR-8812"}`, "")
+	if code != 200 {
+		t.Fatalf("erase: %d %v", code, att)
+	}
+	if ids, _ := att["identities_covered"].([]any); len(ids) != 3 {
+		t.Errorf("identities_covered = %v, want three", att["identities_covered"])
+	}
+	if ds, _ := att["datasets_affected"].([]any); len(ds) != 2 {
+		t.Errorf("datasets_affected = %v, want both", att["datasets_affected"])
+	}
+
+	// MC:70400 never held a key of its own. Every identifier must still refuse.
+	for _, sub := range []string{"MC:70400", "mainframe:400", "patient:1234"} {
+		code, body := call(t, h, "POST", "/v1/keys",
+			fmt.Sprintf(`{"dataset":"hard_txn","subjects":[%q]}`, sub), "")
+		if code != http.StatusGone {
+			t.Errorf("re-mint %s: got %d (%v), want 410", sub, code, body)
+		}
+	}
+}
+
+func TestSubjectProbeIsReadOnly(t *testing.T) {
+	h := testService(t)
+
+	code, body := call(t, h, "GET", "/v1/subject?subject=customer:999", "", "")
+	if code != 200 {
+		t.Fatalf("got %d", code)
+	}
+	if body["state"] != "unknown" {
+		t.Errorf("state = %v, want unknown", body["state"])
+	}
+
+	// If the probe had minted, this would report the subject as already known.
+	_, keys := call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["customer:999"]}`, "")
+	stats, _ := keys["stats"].(map[string]any)
+	if stats["minted"] != float64(1) {
+		t.Errorf("minted = %v after a probe, want 1 — the probe created the subject", stats["minted"])
+	}
+}
+
+func TestLinkRequiresTheCapability(t *testing.T) {
+	h := testService(t)
+	call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["a:1"]}`, "")
+
+	if code, _ := call(t, h, "POST", "/v1/link",
+		`{"subject":"a:1","master":"MC:1","authority":"MDM","reference":"M-1"}`, ""); code != 403 {
+		t.Errorf("no capability: got %d, want 403", code)
+	}
+	if code, _ := call(t, h, "POST", "/v1/link",
+		`{"subject":"a:1","master":"MC:1","authority":"MDM","reference":"M-1"}`, "wrong"); code != 403 {
+		t.Errorf("wrong capability: got %d, want 403", code)
+	}
+}
+
+// A refusal has to say what to do about it. A load that stops every night on
+// the same subject is an operational problem, not a mystery.
+func TestErasedSubjectRefusalIsActionable(t *testing.T) {
+	h := testService(t)
+	call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["a:1"]}`, "")
+	call(t, h, "POST", "/v1/erase", `{"subject":"a:1","reason":"DSR-1"}`, "")
+
+	code, body := call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["a:1"]}`, "")
+	if code != http.StatusGone {
+		t.Fatalf("got %d", code)
+	}
+	for _, k := range []string{"error", "subject", "erased_at", "remediation"} {
+		if _, ok := body[k]; !ok {
+			t.Errorf("refusal omits %q: %v", k, body)
+		}
+	}
+}
+
+func TestEraseRequiresAReason(t *testing.T) {
+	h := testService(t)
+	call(t, h, "POST", "/v1/keys", `{"dataset":"d","subjects":["a:1"]}`, "")
+	if code, _ := call(t, h, "POST", "/v1/erase", `{"subject":"a:1","reason":"  "}`, ""); code != 400 {
+		t.Errorf("got %d, want 400", code)
+	}
+	if code, _ := call(t, h, "POST", "/v1/erase", `{"subject":"nope:1","reason":"x"}`, ""); code != 404 {
+		t.Errorf("unknown subject: got %d, want 404", code)
+	}
+}
+
+func TestMalformedRequests(t *testing.T) {
+	h := testService(t)
+	for _, tc := range []struct{ method, path, body, cap string }{
+		{"POST", "/v1/keys", `{`, ""},
+		{"POST", "/v1/erase", `not json`, ""},
+		{"POST", "/v1/link", `{`, "test-cap"},
+		{"GET", "/v1/subject", "", ""},
+	} {
+		if code, _ := call(t, h, tc.method, tc.path, tc.body, tc.cap); code != 400 {
+			t.Errorf("%s %s: got %d, want 400", tc.method, tc.path, code)
+		}
+	}
+}
+
+// The AML case: a person asks to be erased while a retention obligation is
+// still running. Operational access goes; the retained copy does not; and the
+// attestation says which, because one silent about it would be a false
+// statement.
+func TestErasureUnderHoldIsReportedHonestly(t *testing.T) {
+	h := testService(t)
+
+	call(t, h, "POST", "/v1/keys",
+		`{"dataset":"aml_txn","subjects":["customer:1"],"retention_class":"aml"}`, "")
+
+	code, att := call(t, h, "POST", "/v1/erase",
+		`{"subject":"customer:1","reason":"GDPR Art.17 DSR-1"}`, "")
+	if code != 200 {
+		t.Fatalf("erase: %d %v", code, att)
+	}
+	retained, _ := att["retained"].(map[string]any)
+	if retained == nil || retained["under_hold"] != true {
+		t.Fatalf("retained = %v, want under_hold true", att["retained"])
+	}
+	if retained["class"] != "aml" {
+		t.Errorf("class = %v", retained["class"])
+	}
+
+	// Operational access is gone.
+	if code, _ := call(t, h, "POST", "/v1/keys",
+		`{"dataset":"aml_txn","subjects":["customer:1"]}`, ""); code != http.StatusGone {
+		t.Errorf("operational key survived: got %d", code)
+	}
+
+	// The investigation path still works, and needs the capability.
+	if code, _ := call(t, h, "POST", "/v1/investigate",
+		`{"subject":"customer:1","authority":"FIU","reference":"SAR-1"}`, ""); code != 403 {
+		t.Errorf("investigate without the capability: got %d, want 403", code)
+	}
+	code, inv := call(t, h, "POST", "/v1/investigate",
+		`{"subject":"customer:1","authority":"FIU","reference":"SAR-1"}`, "test-cap")
+	if code != 200 {
+		t.Fatalf("investigate: %d %v", code, inv)
+	}
+	if inv["key"] == nil || inv["key_id"] == nil {
+		t.Error("the investigation returned no key")
+	}
+
+	// And the obligation refuses an early purge.
+	if code, _ := call(t, h, "POST", "/v1/purge",
+		`{"subject":"customer:1","reason":"tidying"}`, "test-cap"); code != http.StatusConflict {
+		t.Errorf("purge of a live hold: got %d, want 409", code)
+	}
+}
+
+// A class the deployment does not recognise is refused rather than defaulted.
+func TestUnknownRetentionClassIsRefusedOverTheWire(t *testing.T) {
+	h := testService(t)
+	code, body := call(t, h, "POST", "/v1/keys",
+		`{"dataset":"d","subjects":["a:1"],"retention_class":"sox"}`, "")
+	if code != 400 {
+		t.Errorf("got %d, want 400: %v", code, body)
+	}
+}
+
+func TestHoldsNeedsTheCapability(t *testing.T) {
+	h := testService(t)
+	if code, _ := call(t, h, "GET", "/v1/holds", "", ""); code != 403 {
+		t.Errorf("got %d, want 403", code)
+	}
+	if code, _ := call(t, h, "GET", "/v1/holds?within_days=x", "", "test-cap"); code != 400 {
+		t.Errorf("bad within_days: got %d, want 400", code)
+	}
+}

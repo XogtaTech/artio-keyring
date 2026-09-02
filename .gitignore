@@ -1,0 +1,18 @@
+# Build output. Binaries are produced by `go build`; none belongs in the tree.
+/keyvaultd
+/keyring-custodian
+**/keyvaultd
+**/keyring-custodian
+
+# Key material and connection strings never enter the repository. The KEKs come
+# from the environment or an HSM precisely so that they are not in a file
+# somebody can commit.
+*.env
+!*.example.env
+*.pem
+*.key
+
+# Evidence written by the custodian is a record of real erasures.
+erasure-evidence/
+
+.DS_Store

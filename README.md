@@ -1,0 +1,310 @@
+# Keyring
+
+Per-subject data encryption keys, and their destruction.
+
+Keyring gives every person their own key. Encrypt a column under it and you can
+later destroy that one key and stop being able to read that one person's data —
+across every dataset it reached, without rewriting a single file. That is
+crypto-shredding, and it is the difference between an erasure you can evidence
+and an erasure you have to argue for.
+
+```
+$ keyring-custodian erase -subject MC:70400 -reason "GDPR Art.17 DSR-2026-8812"
+MC:70400: erased
+  covering MC:70400, mainframe:400, patient:1234
+  across claim_10m, hard_txn
+  2 key(s) destroyed: dek-ndQL9up90nJF, dek-kFxcB6i1EG4G
+  evidence: erasure-evidence/erase-MC_70400-20260830T224651.992Z.json
+```
+
+One request. Two source systems that had never heard of each other's customer
+numbers. No file rewritten.
+
+## Why it is not part of Custody
+
+Custody tokenises cardholder data, and there a mapping must **never** be lost: a
+PAN whose token mapping is gone cannot be recovered by backfill, because the
+mapping never existed anywhere else.
+
+Keyring's job is the opposite — a key must be destroyable and stay destroyed.
+One codebase where deletion is simultaneously forbidden and mandatory is one
+that will eventually get it wrong. [ADR 0001](docs/adr/0001-keyring-is-a-separate-product-from-custody.md)
+records the reasoning, and the three defects that made the case.
+
+## The identity problem, which is the hard part
+
+Source systems mint their own identifiers. The mainframe knows someone as
+customer 400; the claims database knows them as patient 1234. Nothing connects
+those numbers, and MDM usually resolves them *after* both loads have landed.
+
+Keyring takes that as the normal case rather than an exception:
+
+```
+$ keyring-custodian link -subject mainframe:400 -master MC:70400 \
+    -authority MDM -reference MDM-2026-4471
+mainframe:400 -> MC:70400
+  one identity: MC:70400, mainframe:400
+  existing ciphertext is unchanged; nothing was re-encrypted
+```
+
+Existing data stays under the key that wrote it. New data mints under the
+master's key. An erasure destroys every key in the group. The alternative —
+re-keying on merge — means rewriting every file the ciphertext reached, which
+for a warehouse nobody will authorise.
+
+**The cost, stated plainly:** once a person holds two keys, the same value
+encrypts differently under each, so `GROUP BY` on that column splits them in
+two. Never aggregate on an enciphered column. Group by the identifier, which is
+in the clear. A column that genuinely is a grouping key across people should be
+pseudonymised, not encrypted — ADR 0001 §3 has the table.
+
+## Invariants the database enforces
+
+The service is the thing most likely to be wrong, so the constraints live in the
+schema:
+
+- **An erased subject holds no operational key** — `subject_erased_holds_no_key`.
+- **Erasure is not reversible** — `subject_no_resurrection_trg` refuses any
+  update clearing `shredded_at` or re-issuing a key, whatever the service does.
+- **A link needs an authority and a reference** — a merge changes whose data an
+  erasure destroys, so someone is accountable for having asserted it.
+
+```
+$ psql -c "UPDATE subject SET shredded_at = NULL WHERE subject_id = 'MC:70400'"
+ERROR:  subject MC:70400 was erased at 2026-08-30 22:46:51+00; erasure is not reversible
+```
+
+## Running it
+
+```sh
+make test-db                      # a throwaway Postgres on :5455
+make test                         # core, then the store against that database
+
+export KEYRING_DSN='postgres://…'
+export KEYRING_KEK=$(openssl rand -hex 32)
+export KEYRING_KEK_RESTRICTED=$(openssl rand -hex 32)
+export KEYRING_RESTRICTED_CAPABILITY=…
+
+keyvaultd -migrate                # apply the schema
+keyvaultd -addr :18090
+```
+
+Both KEKs come from the environment and never from a flag — a flag is in the
+process list. A KEK generated at boot would make every key written by the
+previous process unreadable, so the daemon refuses to start without them.
+
+Minting is gated on synchronous replication; resolving is not. With no standby,
+new subjects get a retryable `503` and known subjects are still served.
+
+`make dr-up` builds a primary with a real synchronous standby, which is the
+only configuration in which Keyring will mint.
+
+### Skipping the gate
+
+You can mint without a standby, but not easily, because the failure mode is not
+someone deciding to run without DR — it is doing so for an afternoon and going
+home. Four things must hold at once:
+
+1. `-skip-replication-gate "<reason>"`, so the why is in a log.
+2. `KEYRING_ACCEPT_UNREPLICATED_KEYS` set to the full sentence *"i accept that
+   keys minted now may not survive a failover"* — a sentence rather than a
+   boolean, naming the consequence rather than the setting, so it cannot be
+   copied out of a runbook unread.
+3. A window, `-skip-replication-gate-for` (default 1h, maximum 12h). When it
+   lapses, minting pauses again on its own.
+4. **This vault must never have minted with a standby in sync.** Once it has,
+   the skip is refused for ever:
+
+```
+pgstore: the replication gate cannot be skipped here: this vault has minted
+under synchronous replication since 2026-08-30T19:20:19-04:00.
+The estate already holds keys that would survive a failover; minting keys now
+that would not, mixed in with those, is indistinguishable to everything
+downstream.
+Restore the standby instead
+```
+
+That ratchet is a row in `vault_state` with a trigger refusing to clear it, so
+it is not a flag the service can be argued out of. Keys minted inside a skip
+window carry `minted_unreplicated`, so the fact travels with the key rather
+than living in a log that was rotated away.
+
+## How a resolve is served
+
+Keys are resolved from an in-memory index and only minted through Postgres —
+the shape Custody uses, whose logs read `resolved_from_db=0` on essentially
+every batch. The index is rebuilt by a full scan at startup:
+
+```
+resolve index: 12000000 live, 0 erased, loaded in 8.608s
+keyvaultd RSS: 0.82 GB   (73 bytes per subject)
+```
+
+It carries the warning Custody's shard code carries: **a correctness
+dependency, not a cache.** A false "this subject is new" there costs a
+duplicate token; here it costs a duplicate key, and every row already written
+under the first becomes unreadable.
+
+What Custody never has to solve is deletion. Its mappings are never removed, so
+its lookup structure can be append-only. Keyring exists to remove them, so:
+
+- an erasure lands as a **tombstone, not a deletion** — absence means "ask the
+  database", erasure means "refuse", and conflating them is how an erased
+  person is issued a new key;
+- erasures and merges are announced on Postgres `LISTEN`/`NOTIFY`
+  (`keyring_shred`, `keyring_link`) inside the transaction that makes them, so
+  a rolled-back erasure announces nothing;
+- **every reconnection re-syncs from the database** rather than resuming. A
+  listener that was not listening cannot know what it missed, and the window it
+  must cover opens when the index was *loaded*, not when the listener attached.
+
+The asymmetry is deliberate. A stale "new" is backstopped by the upsert, which
+resolves to the existing key. Nothing backstops a stale "live", so that is the
+one the design spends its effort on.
+
+### Erasure propagates within 24 hours
+
+That is the commitment, and it appears in the attestation:
+
+```json
+"propagation": {
+  "in_force_everywhere_by": "2026-09-01T06:55:35Z",
+  "note": "The key is destroyed in the vault at erased_at. Every vault process
+           stops issuing it by the time above — typically within a second,
+           guaranteed within the stated window whether or not any notification
+           is delivered."
+}
+```
+
+Stating a day rather than claiming immediacy is the stronger position, for
+three reasons.
+
+An attestation that implies instantaneous effect is making a claim no
+distributed system can keep, and the first person to find the millisecond gap
+finds it in a document signed by the estate. A bound can be kept.
+
+It makes the transport an optimisation rather than a dependency. `LISTEN`/
+`NOTIFY` lands an erasure in milliseconds; a **periodic sweep at a quarter of
+the SLA** asks the database directly, so three consecutive sweeps can fail and
+the commitment still stands. The promise holds if notifications never arrive at
+all — which is what `TestSweepAppliesErasuresWithoutAnyNotification` requires.
+
+And it is far inside what regulation asks. GDPR Article 17 is "without undue
+delay"; a day is not a delay anyone has to explain. The vault beats it by about
+five orders of magnitude, and the margin is margin rather than uncertainty.
+
+## Decrypting in the cloud without putting key issuance there
+
+Both vaults stay on-premise. What a cloud region needs is not the ability to
+create keys — it is the ability to read data already encrypted, which is a
+different and much smaller thing.
+
+The split follows the work rather than the deployment:
+
+- **Encryption mints.** That is a write, it needs the primary, and it is gated
+  on synchronous replication. It belongs where ingestion runs.
+- **Decryption resolves.** That is a read, and reads are what a standby is for.
+
+So a cloud region gets a **read-only vault on a second standby**. It resolves
+keys that already exist and refuses everything else:
+
+```
+role: READ-ONLY — serving a standby. Keys already issued can be resolved;
+      minting, erasure, linking and purging must go to the primary
+
+resolve mainframe:42        200   dek-0Gprnq-SnGqv   (identical to the primary)
+mint    mainframe:99999999  403   names the subjects that hold no key
+erase   mainframe:42        403   "must be done at the primary"
+```
+
+The role is **detected from the database, never configured**. A flag saying
+"primary" against a standby fails every write at run time with an error nobody
+can action; "read-only" against a primary silently refuses erasures the estate
+believes it performed.
+
+A compromise of a cloud vault therefore yields the keys it holds and no power
+to issue more or destroy any. It also records nothing: dataset sightings are
+established at ingestion, and skipping that write is what makes a pure resolve
+possible on a standby at all.
+
+Where an estate decides decryption is always interactive rather than batch, the
+same read-only role serves an API from the primary instead, and the trade
+becomes a WAN round trip per decrypt against replicating key material into the
+region — which is a choice worth making explicitly.
+
+### Why the 24-hour commitment is what makes this work
+
+`LISTEN`/`NOTIFY` is **not carried across streaming replication**. A vault
+attached to a standby will never be told about an erasure, however long it
+waits. What does cross is the data: `shredded_at` is an ordinary column and
+replicates like any other.
+
+That would be a problem for a design claiming immediate propagation. Against a
+stated bound it is simply arithmetic:
+
+| layer | bound | margin |
+|---|---|---|
+| WAL replication to the standby | **5–29 ms** measured under load | — |
+| read-only vault sweep | **1 hour** | 124,000× |
+| stated propagation SLA | **24 hours** | 24× |
+| statutory window (GDPR Art. 12(3)) | **30 days** | 30× |
+
+Each layer has orders of magnitude over the one it has to satisfy. A read-only
+vault sweeps at a twenty-fourth of the SLA rather than a quarter, because there
+the sweep is not a safety net — it is the entire mechanism, and the interval is
+the time a cloud region would go on decrypting data the estate has attested to
+destroying.
+
+None of this needs cross-region synchronous anything, and none of it depends on
+a notification arriving. That is the whole benefit of having committed to a
+bound rather than to immediacy.
+
+## No foreign keys
+
+None, anywhere, and this is where Keyring follows Custody rather than ordinary
+application-schema habit. Postgres runs a foreign key as a per-row
+after-trigger — each inserted row its own `SELECT ... FOR KEY SHARE` against
+the parent. Measured on 8192 rows against a twelve-million-row parent:
+
+| | per row |
+|---|---|
+| FK trigger | 97 µs |
+| the same lookups, set-based in one statement | 5.9 µs |
+
+13× the wall clock for 31% more WAL. The constraint reads as declarative and
+executes as a cursor, which is what makes it easy to put on a hot path without
+noticing. Integrity comes instead from writing both sides in one transaction
+and joining through `subject` on every read, so an orphan is unreachable rather
+than merely invalid.
+
+## Layout
+
+| | |
+|---|---|
+| `core/subjectkey` | the two KEKs, and wrapping keys under them |
+| `core/envelope` | the `enc:<key id>:<…>` value format |
+| `core/pgschema` | the schema, embedded so it cannot drift from the binary |
+| `keyvault/pgstore` | the store, and the replication gate |
+| `keyvault/api` | the wire surface |
+| `keyvault/cmd/keyvaultd` | the daemon |
+| `client` | a separate module, so a pipeline does not link the database driver |
+| `custodian` | the operator's CLI |
+
+## Licence
+
+**Business Source License 1.1**, converting to Apache-2.0 on 2030-08-31. You may
+read the source, audit it, modify it, and run it in production for any internal
+purpose at any scale — including processing your customers' data. What the
+licence withholds is offering it to third parties as a hosted service.
+
+One licence for the whole repository, deliberately. A per-package split reads
+well and is a maintenance tax: every new package becomes a decision, and the
+first one filed under the wrong heading is a licensing defect nobody notices
+until it matters.
+
+For software whose central claim is that a key has been destroyed, being able
+to read the code that destroys it is the point. That is what source-available
+buys, and it does not require giving away the right to resell it.
+
+All intellectual property rights are owned by Xogta Technologies Limited. See
+[LICENSE](LICENSE) and [NOTICE](NOTICE).
