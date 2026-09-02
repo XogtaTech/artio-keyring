@@ -1,0 +1,78 @@
+// Package shardidx is the vault's resolve index as a sorted, memory-mapped
+// file rather than a map in the heap.
+//
+// The structure is Custody's, adapted for a variable-length record. Custody's
+// shards hold a fixed 20 bytes per row and can address them arithmetically;
+// a subject carries a subject id, a canonical id, a key id and a wrapped DEK,
+// none of them fixed width. So the layout splits in two: a sorted array of
+// fixed-width entries that can be binary searched, and a blob region the
+// entries point into.
+//
+//	header      64 bytes
+//	entries     count × EntryLen, sorted by subject hash
+//	blob        length-prefixed fields, one run per entry
+//
+// # Why not a map
+//
+// The map version held every subject in the Go heap, which made the vault's
+// memory O(estate) and — once the process locks its pages, which a process
+// holding key material must — unpageable. A 10M-subject mint reached 4.57 GiB
+// resident and was killed at 10 GB across several sources, where Custody's
+// tokenize service serves its whole index in 41 MiB because the kernel owns
+// residency.
+//
+// Three things follow from mmap, and the third is the one that is easy to miss:
+// the kernel decides what stays resident, restart is instant rather than a
+// multi-second load, and Go's collector never walks the structure. At 50M
+// subjects the heap version would hand the GC several gigabytes to scan on
+// every cycle.
+//
+// # The sparse index is what keeps lookups off the disk
+//
+// Binary searching 50M entries directly would fault a page per probe. Every
+// SparseStride-th hash is copied into RAM instead — 1.2 MB at 50M subjects —
+// and searched there, which narrows the mapped search to a span of a few
+// kilobytes.
+package shardidx
+
+import "encoding/binary"
+
+// HashLen is how much of the subject digest an entry carries. Truncating to 16
+// bytes makes a collision a theoretical rather than practical event, and the
+// blob holds the full subject id so a collision is detected rather than
+// mis-answered.
+const HashLen = 16
+
+// EntryLen is one entry: the subject hash, then the offset of its blob run.
+const EntryLen = HashLen + 8
+
+// HeaderLen is the fixed header. The entries region starts here.
+const HeaderLen = 64
+
+// SparseStride is how often a hash is copied into the in-RAM sparse index.
+// Custody uses 1024 for the same reason: it keeps the resident structure small
+// enough to search without faulting while narrowing the mapped search to a few
+// pages.
+const SparseStride = 1024
+
+// FormatVersion is bumped when the layout changes. The index is derived from
+// Postgres and rebuildable, so a bump is a rebuild rather than a migration.
+const FormatVersion = 1
+
+var magic = [8]byte{'K', 'R', 'S', 'H', 'R', 'D', 0x00, FormatVersion}
+
+// header is the fixed prefix.
+type header struct {
+	Count      uint64 // entries
+	BlobOffset uint64 // where the blob region begins
+	VaultID    [16]byte
+}
+
+func (h header) marshal() []byte {
+	b := make([]byte, HeaderLen)
+	copy(b[0:8], magic[:])
+	binary.LittleEndian.PutUint64(b[8:16], h.Count)
+	binary.LittleEndian.PutUint64(b[16:24], h.BlobOffset)
+	copy(b[24:40], h.VaultID[:])
+	return b
+}

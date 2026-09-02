@@ -1,0 +1,164 @@
+package shardidx
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+)
+
+// Entry is one subject's row in the index.
+type Entry struct {
+	Subject   string
+	Canonical string
+	KeyID     string
+	Wrapped   []byte
+}
+
+// hashOf is the sort key. SHA-256 truncated, so the order is arbitrary but
+// stable and uniform — uniform matters, because it is what makes a sparse index
+// over the hashes narrow the search evenly rather than in clumps.
+func hashOf(subject string) [HashLen]byte {
+	sum := sha256.Sum256([]byte(subject))
+	var h [HashLen]byte
+	copy(h[:], sum[:HashLen])
+	return h
+}
+
+type placed struct {
+	hash   [HashLen]byte
+	offset uint64
+}
+
+// Writer builds an index file.
+//
+// Blob runs are streamed to a temporary file as they arrive, so the build holds
+// only the sort keys: 24 bytes an entry, about 1.2 GB at 50M subjects, and only
+// for the length of a rebuild. The alternative — buffering every wrapped DEK in
+// memory to sort them — is the thing this package exists to avoid.
+type Writer struct {
+	path    string
+	tmp     *os.File
+	buf     *bufio.Writer
+	placed  []placed
+	offset  uint64
+	vaultID [16]byte
+	seen    map[[HashLen]byte]bool
+}
+
+// Create starts an index at path. vaultID binds the file to the database it was
+// built from, so an index left behind by a replaced vault is refused rather
+// than served.
+func Create(path string, vaultID [16]byte) (*Writer, error) {
+	tmp, err := os.CreateTemp(dirOf(path), ".shardidx-blob-*")
+	if err != nil {
+		return nil, fmt.Errorf("shardidx: temp: %w", err)
+	}
+	return &Writer{
+		path: path, tmp: tmp, buf: bufio.NewWriterSize(tmp, 1<<20),
+		vaultID: vaultID, seen: map[[HashLen]byte]bool{},
+	}, nil
+}
+
+func dirOf(path string) string {
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] == '/' {
+			return path[:i]
+		}
+	}
+	return "."
+}
+
+// Add appends one entry. Entries may arrive in any order; Close sorts them.
+func (w *Writer) Add(e Entry) error {
+	h := hashOf(e.Subject)
+	if w.seen[h] {
+		return fmt.Errorf("shardidx: %q appears twice", e.Subject)
+	}
+	w.seen[h] = true
+
+	var scratch [binary.MaxVarintLen64]byte
+	put := func(b []byte) error {
+		n := binary.PutUvarint(scratch[:], uint64(len(b)))
+		if _, err := w.buf.Write(scratch[:n]); err != nil {
+			return err
+		}
+		_, err := w.buf.Write(b)
+		w.offset += uint64(n + len(b))
+		return err
+	}
+	start := w.offset
+	for _, field := range [][]byte{
+		[]byte(e.Subject), []byte(e.Canonical), []byte(e.KeyID), e.Wrapped,
+	} {
+		if err := put(field); err != nil {
+			return fmt.Errorf("shardidx: writing %q: %w", e.Subject, err)
+		}
+	}
+	w.placed = append(w.placed, placed{hash: h, offset: start})
+	return nil
+}
+
+// Close sorts the entries and writes the file.
+func (w *Writer) Close() error {
+	defer os.Remove(w.tmp.Name())
+	if err := w.buf.Flush(); err != nil {
+		return fmt.Errorf("shardidx: flushing blob: %w", err)
+	}
+	sort.Slice(w.placed, func(i, j int) bool {
+		return lessHash(w.placed[i].hash, w.placed[j].hash)
+	})
+
+	out, err := os.Create(w.path)
+	if err != nil {
+		return fmt.Errorf("shardidx: create: %w", err)
+	}
+	defer out.Close()
+	bw := bufio.NewWriterSize(out, 1<<20)
+
+	blobStart := uint64(HeaderLen + len(w.placed)*EntryLen)
+	h := header{
+		Count: uint64(len(w.placed)), BlobOffset: blobStart, VaultID: w.vaultID,
+	}
+	if _, err := bw.Write(h.marshal()); err != nil {
+		return fmt.Errorf("shardidx: header: %w", err)
+	}
+	entry := make([]byte, EntryLen)
+	for _, p := range w.placed {
+		copy(entry[:HashLen], p.hash[:])
+		binary.LittleEndian.PutUint64(entry[HashLen:], blobStart+p.offset)
+		if _, err := bw.Write(entry); err != nil {
+			return fmt.Errorf("shardidx: entry: %w", err)
+		}
+	}
+	if _, err := w.tmp.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("shardidx: rewind: %w", err)
+	}
+	if _, err := io.Copy(bw, w.tmp); err != nil {
+		return fmt.Errorf("shardidx: blob: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("shardidx: flush: %w", err)
+	}
+	if err := w.tmp.Close(); err != nil {
+		return fmt.Errorf("shardidx: temp close: %w", err)
+	}
+	// Durable before it is served: an index that survives a crash half-written
+	// would answer confidently from a truncated file.
+	if err := out.Sync(); err != nil {
+		return fmt.Errorf("shardidx: sync: %w", err)
+	}
+	return nil
+}
+
+func lessHash(a, b [HashLen]byte) bool {
+	for i := 0; i < HashLen; i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
