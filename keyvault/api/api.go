@@ -45,6 +45,11 @@ func Routes(o Options) http.Handler {
 		s.log = log.Default()
 	}
 	mux := http.NewServeMux()
+	// Data-in endpoints, Custody's shape: the key never leaves. Decrypting is
+	// gated like Custody's detokenize, because reading protected values back is
+	// the privileged direction.
+	mux.HandleFunc("POST /v1/encrypt", s.encrypt)
+	mux.HandleFunc("POST /v1/decrypt", s.restricted(s.decrypt))
 	mux.HandleFunc("POST /v1/keys", s.keys)
 	mux.HandleFunc("GET /v1/subject", s.subject)
 	mux.HandleFunc("POST /v1/link", s.restricted(s.link))
@@ -86,6 +91,13 @@ type keysResponse struct {
 }
 
 // keys resolves or mints a data encryption key per subject, positionally.
+//
+// DEPRECATED. This is the endpoint that hands a DEK out of the vault, and
+// /v1/encrypt and /v1/decrypt exist so that it does not have to: the data comes
+// to the key instead, and the key is unwrapped, used and zeroed inside one
+// request. It remains only until the pipeline is migrated onto those, and it
+// should be deleted rather than gated, because a key that leaves is a key that
+// lives in another process's heap however the request was authorised.
 //
 // Positional because the caller is tokenising a column and needs key[i] for
 // row[i]; returning a map would make the caller rebuild the correspondence and

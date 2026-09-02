@@ -1,0 +1,203 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/xogtatech/keyring/core/envelope"
+	"github.com/xogtatech/keyring/keyvault/pgstore"
+)
+
+// The endpoints where the data comes to the key, rather than the key going to
+// the data.
+//
+// This is Custody's shape: /v1/encrypt answers /v1/tokenize, and /v1/decrypt
+// answers /v1/detokenize and is gated the same way, because reading protected
+// values back is the privileged direction in both products. The one difference
+// is what a stolen database yields. Custody's mapping table holds real card
+// numbers; this one holds DEKs wrapped under a KEK that lives in Vault, so the
+// rows are inert without a second, separately-held secret.
+//
+// A DEK never appears in a response. It is unwrapped, used, and zeroed inside
+// the request that needed it.
+
+type encryptRequest struct {
+	Dataset        string   `json:"dataset"`
+	Subjects       []string `json:"subjects"`
+	Values         []string `json:"values"`
+	RetentionClass string   `json:"retention_class,omitempty"`
+	Determinism    string   `json:"determinism,omitempty"`
+}
+
+type cryptoResponse struct {
+	Values []string       `json:"values"`
+	Stats  map[string]int `json:"stats"`
+}
+
+type decryptRequest struct {
+	Subjects []string `json:"subjects"`
+	Values   []string `json:"values"`
+}
+
+// encrypt seals each value under its subject's key, minting where a subject is
+// new. Positional, like keys: subject[i] owns value[i], because a caller
+// protecting a column needs the correspondence kept rather than rebuilt.
+func (s *server) encrypt(w http.ResponseWriter, r *http.Request) {
+	var req encryptRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	if len(req.Subjects) != len(req.Values) {
+		writeErr(w, http.StatusBadRequest,
+			"subjects and values must be the same length; they are positional")
+		return
+	}
+	if len(req.Subjects) == 0 {
+		writeJSON(w, http.StatusOK, cryptoResponse{Values: []string{}, Stats: map[string]int{}})
+		return
+	}
+	det := envelope.None
+	switch req.Determinism {
+	case "", string(envelope.None):
+	case string(envelope.Subject):
+		det = envelope.Subject
+	default:
+		writeErr(w, http.StatusBadRequest, "determinism must be \"none\" or \"subject\"")
+		return
+	}
+
+	keys, err := s.store.KeysWithRetention(
+		r.Context(), req.Dataset, req.RetentionClass, req.Subjects)
+	if err != nil {
+		s.writeKeyError(w, err)
+		return
+	}
+	defer pgstore.Zero(keys)
+
+	out := cryptoResponse{Values: make([]string, len(keys)), Stats: map[string]int{}}
+	minted := 0
+	for i, k := range keys {
+		sealed, err := envelope.Encrypt(k.DEK, k.KeyID, req.Values[i], det)
+		if err != nil {
+			s.log.Printf("encrypt: %v", err)
+			writeErr(w, http.StatusInternalServerError, "encryption failed")
+			return
+		}
+		out.Values[i] = sealed
+		if k.Minted {
+			minted++
+		}
+	}
+	out.Stats["values"] = len(keys)
+	out.Stats["minted"] = minted
+	s.log.Printf("encrypt values=%d minted=%d dataset=%q", len(keys), minted, req.Dataset)
+	writeJSON(w, http.StatusOK, out)
+}
+
+// decrypt opens each value under its subject's key.
+//
+// It resolves and never mints: reading back a subject this vault never
+// protected is a caller error, and minting on a read path would manufacture
+// the very thing an erasure destroyed. An erased subject answers 410, the same
+// code the key path uses, because the answer is the same — it existed, and it
+// was deliberately destroyed.
+func (s *server) decrypt(w http.ResponseWriter, r *http.Request) {
+	var req decryptRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	if len(req.Subjects) != len(req.Values) {
+		writeErr(w, http.StatusBadRequest,
+			"subjects and values must be the same length; they are positional")
+		return
+	}
+	if len(req.Subjects) == 0 {
+		writeJSON(w, http.StatusOK, cryptoResponse{Values: []string{}, Stats: map[string]int{}})
+		return
+	}
+
+	keys, err := s.store.Resolve(r.Context(), req.Subjects)
+	if err != nil {
+		if errors.Is(err, pgstore.ErrUnknownSubject) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		s.writeKeyError(w, err)
+		return
+	}
+	defer pgstore.Zero(keys)
+
+	out := cryptoResponse{Values: make([]string, len(keys)), Stats: map[string]int{}}
+	for i, k := range keys {
+		plain, err := envelope.Decrypt(k.DEK, req.Values[i])
+		if err != nil {
+			// Not logged with the value: a failure to open is reported by
+			// position, never by content.
+			writeErr(w, http.StatusBadRequest,
+				"value at position "+itoa(i)+" does not open under this subject's key")
+			return
+		}
+		out.Values[i] = plain
+	}
+	out.Stats["values"] = len(keys)
+	s.log.Printf("decrypt values=%d", len(keys))
+	writeJSON(w, http.StatusOK, out)
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var b [20]byte
+	p := len(b)
+	for i > 0 {
+		p--
+		b[p] = byte('0' + i%10)
+		i /= 10
+	}
+	return string(b[p:])
+}
+
+// writeKeyError maps the store's typed refusals onto status codes, shared by
+// every endpoint that asks for a key so the two directions cannot answer the
+// same condition differently.
+func (s *server) writeKeyError(w http.ResponseWriter, err error) {
+	var shredded *pgstore.ErrShredded
+	if errors.As(err, &shredded) {
+		writeJSON(w, http.StatusGone, map[string]any{
+			"error":     "subject has been erased",
+			"subject":   shredded.Subject,
+			"erased_at": shredded.ShreddedAt.Format(time.RFC3339),
+			"remediation": "remove this subject from the source, " +
+				"or the load will keep stopping here",
+		})
+		return
+	}
+	if errors.Is(err, pgstore.ErrReadOnly) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": err.Error(),
+			"note": "This vault serves a standby and resolves keys that already " +
+				"exist. Minting belongs where encryption happens.",
+		})
+		return
+	}
+	if errors.Is(err, pgstore.ErrUnknownClass) {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, pgstore.ErrReplicationNotEnforced) {
+		w.Header().Set("retry-after", "30")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":  "minting is paused: synchronous replication is not being enforced",
+			"detail": err.Error(),
+			"note":   "keys that already exist are still being served; only new subjects are refused",
+		})
+		return
+	}
+	s.log.Printf("key request: %v", err)
+	writeErr(w, http.StatusInternalServerError, "key request failed")
+}
