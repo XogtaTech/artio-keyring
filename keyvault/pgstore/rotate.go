@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/xogtatech/keyring/core/rotation"
 )
 
 // Coverage is how many key-holding rows sit under each KEK version.
@@ -71,7 +73,8 @@ type RotationProgress struct {
 // is already current would be work with no effect, and would make the progress
 // count meaningless.
 func (s *Store) Rotate(
-	ctx context.Context, from, batch int, report func(RotationProgress),
+	ctx context.Context, from int, auth rotation.Authorization,
+	batch int, report func(RotationProgress),
 ) (RotationProgress, error) {
 	started := time.Now()
 	progress := RotationProgress{From: from, To: s.op.Version(), Started: started}
@@ -82,6 +85,14 @@ func (s *Store) Rotate(
 	if from == s.op.Version() {
 		return progress, fmt.Errorf(
 			"pgstore: version %d is already current; there is nothing to rotate to", from)
+	}
+
+	// What is actually about to happen, assembled from this vault rather than
+	// from the document asking for it. An authorization that described itself
+	// would authorise whatever it liked.
+	attempting := rotation.Request{Vault: s.vaultName, From: from, To: s.op.Version()}
+	if err := s.rotationPolicy.Verify(auth, attempting); err != nil {
+		return progress, err
 	}
 	if batch <= 0 {
 		batch = 1000

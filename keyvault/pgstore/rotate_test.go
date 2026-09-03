@@ -5,8 +5,25 @@ import (
 	"crypto/rand"
 	"testing"
 
+	"github.com/xogtatech/keyring/core/rotation"
 	"github.com/xogtatech/keyring/core/subjectkey"
 )
+
+// approved is the authorization a properly reviewed rotation carries. The
+// vault name is empty because the test store does not set one, and it must
+// match whatever the store believes it is.
+func approved(from, to int) rotation.Authorization {
+	const head = "9f3ac40b9f3ac40b9f3ac40b9f3ac40b9f3ac40b"
+	return rotation.Authorization{
+		Request:    rotation.Request{From: from, To: to},
+		Repository: "xogtatech/keyring-ops", PullRequest: 41,
+		Requester: "alice", Merged: true, MergeCommit: head,
+		Approvals: []rotation.Approval{
+			{Reviewer: "bob", Commit: head},
+			{Reviewer: "carol", Commit: head},
+		},
+	}
+}
 
 // grow adds a new current version to a store's operational set, as arriving
 // with a new key would.
@@ -57,7 +74,7 @@ func TestRotationRewrapsWithoutChangingTheKeys(t *testing.T) {
 	Zero(before)
 
 	grow(t, s, 2)
-	progress, err := s.Rotate(ctx, 1, 2, nil)
+	progress, err := s.Rotate(ctx, 1, approved(1, 2), 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,14 +132,14 @@ func TestRotationIsResumableAndIdempotent(t *testing.T) {
 	}
 
 	// Resuming finishes it, and running again does nothing.
-	first, err := s.Rotate(ctx, 1, 10, nil)
+	first, err := s.Rotate(ctx, 1, approved(1, 2), 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first.Rewrapped != 3 {
 		t.Errorf("resume moved %d, want the remaining 3", first.Rewrapped)
 	}
-	second, err := s.Rotate(ctx, 1, 10, nil)
+	second, err := s.Rotate(ctx, 1, approved(1, 2), 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +161,7 @@ func TestRotationLeavesErasedSubjectsAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	grow(t, s, 2)
-	progress, err := s.Rotate(ctx, 1, 10, nil)
+	progress, err := s.Rotate(ctx, 1, approved(1, 2), 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +178,66 @@ func TestRotationLeavesErasedSubjectsAlone(t *testing.T) {
 // mean and a job reporting success would hide it.
 func TestRotatingToTheCurrentVersionIsRefused(t *testing.T) {
 	s, _ := testStore(t)
-	if _, err := s.Rotate(context.Background(), s.op.Version(), 10, nil); err == nil {
+	if _, err := s.Rotate(context.Background(), s.op.Version(), approved(1, 1), 10, nil); err == nil {
 		t.Fatal("rotating a version onto itself was accepted")
+	}
+}
+
+// The gate is on the operation, not on the caller's good manners: a rotation
+// with no valid authorization moves nothing, and the vault says why.
+func TestARotationWithoutApprovalMovesNothing(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "d", []string{"customer:1"}); err != nil {
+		t.Fatal(err)
+	}
+	grow(t, s, 2)
+
+	unapproved := approved(1, 2)
+	unapproved.Approvals = nil
+	if _, err := s.Rotate(ctx, 1, unapproved, 10, nil); err == nil {
+		t.Fatal("a rotation with no approvals ran")
+	}
+	coverage, _ := s.Coverage(ctx)
+	if coverage.ByVersion[1] != 1 {
+		t.Errorf("an unapproved rotation moved rows: %v", coverage.ByVersion)
+	}
+}
+
+// The authorization is checked against what is actually about to happen, not
+// against what the document says about itself. Approval to move 1 to 2 must not
+// permit moving 1 to 3.
+func TestAnApprovalForAnotherVersionDoesNotPermitThisOne(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "d", []string{"customer:1"}); err != nil {
+		t.Fatal(err)
+	}
+	grow(t, s, 3) // current becomes 3
+
+	// A document approving 1 to 2, presented for a vault whose current is 3.
+	if _, err := s.Rotate(ctx, 1, approved(1, 2), 10, nil); err == nil {
+		t.Fatal("an approval to reach version 2 authorised reaching version 3")
+	}
+	coverage, _ := s.Coverage(ctx)
+	if coverage.ByVersion[1] != 1 {
+		t.Errorf("rows moved under an authorization for a different target: %v", coverage.ByVersion)
+	}
+}
+
+// A reviewer who approved an earlier commit does not count, which is what stops
+// a reviewed rotation request becoming an unreviewed one with a push.
+func TestAStaleApprovalDoesNotAuthoriseARotation(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "d", []string{"customer:1"}); err != nil {
+		t.Fatal(err)
+	}
+	grow(t, s, 2)
+
+	stale := approved(1, 2)
+	stale.Approvals[1].Commit = "0000000000000000000000000000000000000000"
+	if _, err := s.Rotate(ctx, 1, stale, 10, nil); err == nil {
+		t.Fatal("an approval of an earlier commit authorised the rotation")
 	}
 }

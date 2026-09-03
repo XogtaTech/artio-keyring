@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/xogtatech/keyring/core/rotation"
 	"github.com/xogtatech/keyring/core/subjectkey"
 )
 
@@ -35,6 +36,8 @@ type Store struct {
 	pool                *pgxpool.Pool
 	op                  *subjectkey.Set
 	restricted          *subjectkey.Set
+	vaultName           string
+	rotationPolicy      rotation.Policy
 	classes             Classes
 	index               *Index
 	propagationSLA      time.Duration
@@ -53,6 +56,17 @@ type Options struct {
 	// everything new and every version opens what it wrapped.
 	Operational *subjectkey.Set
 	Restricted  *subjectkey.Set
+
+	// VaultName is what an authorization must name to permit a rotation here.
+	// A production vault and a standby holding the same data are different
+	// vaults for this purpose: approval to rotate one is not approval to
+	// rotate the other.
+	VaultName string
+
+	// RotationPolicy is how many people must approve a rotation, and on what
+	// terms. Zero means the default: two reviewers, neither of them the
+	// requester, both having approved the commit that merged.
+	RotationPolicy rotation.Policy
 
 	// PropagationSLA is how long an erasure may take to reach every vault
 	// process. Zero takes DefaultPropagationSLA.
@@ -158,6 +172,7 @@ func New(o Options) (*Store, error) {
 	}
 	return &Store{
 		pool: o.Pool, op: o.Operational, restricted: o.Restricted,
+		vaultName: o.VaultName, rotationPolicy: policyOr(o.RotationPolicy),
 		classes:          o.Classes,
 		index:            NewIndex(),
 		propagationSLA:   sla,
@@ -646,4 +661,13 @@ func (s *Store) checkVaultIdentity(ctx context.Context, tx pgx.Tx) error {
 		return fmt.Errorf("%w: loaded from %s, now talking to %s", ErrVaultReplaced, want, got)
 	}
 	return nil
+}
+
+// policyOr fills in the default, so a caller that never thought about rotation
+// approval gets the strict answer rather than the empty one.
+func policyOr(p rotation.Policy) rotation.Policy {
+	if p.Approvals == 0 {
+		return rotation.DefaultPolicy()
+	}
+	return p
 }
