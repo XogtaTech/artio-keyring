@@ -27,6 +27,11 @@ const DEKBytes = 32
 // ErrWrongKEK is returned when a wrapped key does not open under the KEK
 // offered. It is deliberately indistinguishable from corruption: a caller that
 // could tell the difference could probe which KEK wrapped a given row.
+// ErrKEKVersionMissing means a row records a KEK version this vault was not
+// given. Distinct from ErrWrongKEK: this one an operator fixes by supplying the
+// key, and until they do the row must not be reported as unreadable.
+var ErrKEKVersionMissing = errors.New("subjectkey: no KEK for the version this row records")
+
 var ErrWrongKEK = errors.New("subjectkey: wrapped key does not open under this KEK")
 
 // KEK wraps and unwraps data encryption keys.
