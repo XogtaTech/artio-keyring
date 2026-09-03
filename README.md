@@ -259,6 +259,71 @@ None of this needs cross-region synchronous anything, and none of it depends on
 a notification arriving. That is the whole benefit of having committed to a
 bound rather than to immediacy.
 
+## Rotating the KEK
+
+The KEK wraps every data encryption key in the estate. Rotating it re-wraps
+them all; it does not change a single DEK, so nothing already encrypted becomes
+unreadable. It is the widest operation this vault has, and it is approved before
+it runs.
+
+### It does not stop the vault
+
+A rotation of ten million keys takes time, and for its length the estate is not
+uniform: some rows are wrapped under the old KEK and some under the new. The
+vault therefore holds several versions at once. The current one wraps everything
+new; every version it holds opens what that version wrapped; and each row
+records which version wrapped it.
+
+    KEYRING_KEK          the current key, at -kek-version
+    KEYRING_KEK_PRIOR    older versions, as "1:9f3a…,2:c40b…"
+
+Unwrapping uses the version the row recorded and never tries the others. Trying
+each key until one worked would answer correctly today and hide two failures
+worth catching — a row whose recorded version is wrong, and a rotation that
+wrote the ciphertext without the version. Both read perfectly until the old key
+is retired, which is exactly when nothing can be recovered.
+
+### Approval is a merged pull request
+
+Propose the rotation as a pull request in whatever repository your operators
+review. Branch protection enforces how many reviewers, CODEOWNERS decides who
+they may be, the review is recorded against a commit, and the exchange is
+immutable and retained. None of that is worth rebuilding here, so the vault
+checks the result instead:
+
+- the authorization must name the rotation actually about to happen, assembled
+  from this vault rather than read from the document
+- the pull request must have merged
+- approvals of any commit other than the one that merged do not count, which is
+  what stops a reviewed request becoming an unreviewed one with a push
+- the requester's own approval does not count towards the requirement
+
+The vault is handed the authorization rather than fetching it. A vault that
+asked GitHub itself would be authorised by whatever could answer as GitHub, and
+would need a credential to read the repository.
+
+### Running one
+
+    keyring-custodian rotation
+    keyring-custodian rotate -from 1 -authorization approved.json
+
+`rotation` prints the keys under each version beside the versions this vault can
+open. The gap between those two is the interesting part: keys under a version
+with no key held mean a vault started without something it needs, and `/readyz`
+refuses on it.
+
+`rotate` loops, moving a bounded number of keys per call and printing a line per
+pass. It is interruptible: every batch commits, and a row is finished when it
+records the current version, so stopping and running again tomorrow loses
+nothing and repeats nothing.
+
+### Retiring the old key
+
+Only when nothing records it. `rotation` says when that is true, and it is the
+last step rather than the first — while any row still names a version, the key
+for it has to be in `KEYRING_KEK_PRIOR`. Removing it early makes those rows
+unreadable, and no later step can undo that.
+
 ## No foreign keys
 
 None, anywhere, and this is where Keyring follows Custody rather than ordinary
@@ -281,10 +346,13 @@ than merely invalid.
 
 | | |
 |---|---|
-| `core/subjectkey` | the two KEKs, and wrapping keys under them |
+| `core/subjectkey` | the KEK sets, and wrapping keys under them |
 | `core/envelope` | the `enc:<key id>:<…>` value format |
+| `core/shardidx` | the resolve index as a mapped file: identifiers, never keys |
+| `core/rotation` | whether an approved pull request permits a rotation |
+| `core/hygiene` | the memory protections a process holding keys applies |
 | `core/pgschema` | the schema, embedded so it cannot drift from the binary |
-| `keyvault/pgstore` | the store, and the replication gate |
+| `keyvault/pgstore` | the store, the replication gate, and the rotation |
 | `keyvault/api` | the wire surface |
 | `keyvault/cmd/keyvaultd` | the daemon |
 | `client` | a separate module, so a pipeline does not link the database driver |
