@@ -1,3 +1,18 @@
+-- Applying this to a database that already has some of it is expected, which is
+-- why every object here is created IF NOT EXISTS: a vault upgraded to a binary
+-- carrying a new table gains it by starting, rather than by someone finding a
+-- migration tool.
+--
+-- Functions and triggers are CREATE OR REPLACE rather than IF NOT EXISTS, so a
+-- changed rule does take effect on an upgrade. That asymmetry is deliberate: a
+-- trigger is logic and should follow the binary, where a table is data and must
+-- not be silently redefined underneath it.
+--
+-- What this does NOT do is change a table that already exists. A column added
+-- here will not appear in a database that already has the table, and nothing
+-- will say so. Adding a table is safe; altering one needs a migration, and this
+-- file is not one.
+--
 -- Keyring: per-subject data encryption keys, and their destruction.
 --
 -- This schema is the opposite of Custody's in the one way that matters. There,
@@ -9,7 +24,7 @@
 -- Two products, because one table cannot be under both rules. Every constraint
 -- below exists to make the second rule structural rather than remembered.
 
-CREATE TABLE subject (
+CREATE TABLE IF NOT EXISTS subject (
     -- Namespaced: "<subject_type>:<identifier>", e.g. "mainframe:400". The
     -- namespace is not decoration. Without it, patient 7 and customer 7 share
     -- one key, and erasing either reports having erased both.
@@ -58,14 +73,14 @@ CREATE TABLE subject (
         CHECK (shredded_at IS NULL OR dek_ct IS NULL)
 );
 
-CREATE INDEX subject_canonical_idx ON subject (canonical_id);
+CREATE INDEX IF NOT EXISTS subject_canonical_idx ON subject (canonical_id);
 
 -- Erasure is not reversible, and the database is where that is enforced.
 --
 -- Every re-mint path, present and future, has to pass through an UPDATE that
 -- clears shredded_at, and this refuses it. A bug in the service becomes an
 -- error instead of a person's data quietly becoming readable again.
-CREATE FUNCTION subject_no_resurrection() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION subject_no_resurrection() RETURNS trigger AS $$
 BEGIN
     IF OLD.shredded_at IS NOT NULL AND NEW.shredded_at IS NULL THEN
         RAISE EXCEPTION
@@ -82,7 +97,7 @@ BEGIN
     RETURN NEW;
 END $$ LANGUAGE plpgsql;
 
-CREATE TRIGGER subject_no_resurrection_trg
+CREATE OR REPLACE TRIGGER subject_no_resurrection_trg
     BEFORE UPDATE ON subject
     FOR EACH ROW EXECUTE FUNCTION subject_no_resurrection();
 
@@ -116,7 +131,7 @@ CREATE TRIGGER subject_no_resurrection_trg
 -- have landed, which is the normal case and not an exception. Recording the
 -- authority and reference is the point: a merge changes whose data an erasure
 -- destroys, so someone has to be accountable for having asserted it.
-CREATE TABLE identity_link (
+CREATE TABLE IF NOT EXISTS identity_link (
     subject_id text        NOT NULL,
     master_id  text        NOT NULL,
     authority  text        NOT NULL,
@@ -134,7 +149,7 @@ CREATE TABLE identity_link (
 -- Separate key, separate custodians, separate authorization. Operational
 -- access is destroyed on erasure whether or not one of these exists; this is
 -- reachable only under a named investigation authority.
-CREATE TABLE retained_copy (
+CREATE TABLE IF NOT EXISTS retained_copy (
     subject_id  text        NOT NULL,
     dek_ct      bytea       NOT NULL,
     dek_version int         NOT NULL,
@@ -145,14 +160,14 @@ CREATE TABLE retained_copy (
     CONSTRAINT retained_copy_pkey PRIMARY KEY (subject_id)
 );
 
-CREATE INDEX retained_copy_expires_idx ON retained_copy (expires_at);
+CREATE INDEX IF NOT EXISTS retained_copy_expires_idx ON retained_copy (expires_at);
 
 -- Which datasets hold ciphertext under this subject's key.
 --
 -- Observed from what the vault was asked for, not reconstructed later from
 -- what someone believed the pipelines did. An erasure attestation names these,
 -- so they have to be a record rather than a reconstruction.
-CREATE TABLE dataset_sighting (
+CREATE TABLE IF NOT EXISTS dataset_sighting (
     subject_id text        NOT NULL,
     dataset    text        NOT NULL,
     first_seen timestamptz NOT NULL DEFAULT now(),
@@ -165,7 +180,7 @@ CREATE TABLE dataset_sighting (
 -- Written in the same transaction that destroys the keys. An attestation that
 -- can outlive its own erasure, or be written for one that did not commit, is
 -- worse than none.
-CREATE TABLE erasure_event (
+CREATE TABLE IF NOT EXISTS erasure_event (
     id           bigserial   PRIMARY KEY,
     subject_id   text        NOT NULL,
     canonical_id text        NOT NULL,
@@ -179,7 +194,7 @@ CREATE TABLE erasure_event (
     CONSTRAINT erasure_event_reason_present CHECK (btrim(reason) <> '')
 );
 
-CREATE INDEX erasure_event_subject_idx ON erasure_event (canonical_id, erased_at);
+CREATE INDEX IF NOT EXISTS erasure_event_subject_idx ON erasure_event (canonical_id, erased_at);
 
 -- Every read of a retained copy, recorded before the plaintext is returned.
 --
@@ -199,7 +214,7 @@ CREATE INDEX erasure_event_subject_idx ON erasure_event (canonical_id, erased_at
 -- One row per call rather than per rotation. A rotation of a large estate is
 -- many bounded calls, and collapsing them would lose the only record of a
 -- rotation that was started and abandoned half way.
-CREATE TABLE rotation_event (
+CREATE TABLE IF NOT EXISTS rotation_event (
     id            bigserial   PRIMARY KEY,
     from_version  int         NOT NULL,
     to_version    int         NOT NULL,
@@ -218,9 +233,9 @@ CREATE TABLE rotation_event (
     CONSTRAINT rotation_authorisation_present  CHECK (btrim(merge_commit) <> '')
 );
 
-CREATE INDEX rotation_event_ran_idx ON rotation_event (ran_at DESC);
+CREATE INDEX IF NOT EXISTS rotation_event_ran_idx ON rotation_event (ran_at DESC);
 
-CREATE TABLE investigation_event (
+CREATE TABLE IF NOT EXISTS investigation_event (
     id           bigserial   PRIMARY KEY,
     subject_id   text        NOT NULL,
     canonical_id text        NOT NULL,
@@ -234,11 +249,11 @@ CREATE TABLE investigation_event (
     CONSTRAINT investigation_reference_present CHECK (btrim(reference) <> '')
 );
 
-CREATE INDEX investigation_event_subject_idx ON investigation_event (canonical_id, read_at);
+CREATE INDEX IF NOT EXISTS investigation_event_subject_idx ON investigation_event (canonical_id, read_at);
 
 -- Every purge of a retained copy, recorded for the same reason: it is the
 -- moment the last copy of a person's key stops existing anywhere.
-CREATE TABLE purge_event (
+CREATE TABLE IF NOT EXISTS purge_event (
     id           bigserial   PRIMARY KEY,
     subject_id   text        NOT NULL,
     class        text        NOT NULL,
@@ -262,7 +277,7 @@ CREATE TABLE purge_event (
 --
 -- So the flag that skips the gate is accepted only until this becomes true,
 -- and never again afterwards. It cannot be cleared: the trigger below refuses.
-CREATE TABLE vault_state (
+CREATE TABLE IF NOT EXISTS vault_state (
     only_row          boolean     PRIMARY KEY DEFAULT true CHECK (only_row),
 
     -- Which vault this is. Generated once, when the schema is applied.
@@ -292,9 +307,14 @@ CREATE TABLE vault_state (
         CHECK (has_ever_enforced = (first_enforced_at IS NOT NULL))
 );
 
-INSERT INTO vault_state (only_row) VALUES (true);
+-- ON CONFLICT DO NOTHING, and the reason matters more than the idempotency: a
+-- re-applied schema must not mint a new vault_id. That identifier is what tells
+-- a running process its database has been replaced underneath it, and reseeding
+-- it on every upgrade would make an upgrade indistinguishable from a restore
+-- from someone else's backup.
+INSERT INTO vault_state (only_row) VALUES (true) ON CONFLICT DO NOTHING;
 
-CREATE FUNCTION vault_state_ratchet() RETURNS trigger AS $$
+CREATE OR REPLACE FUNCTION vault_state_ratchet() RETURNS trigger AS $$
 BEGIN
     IF OLD.has_ever_enforced AND NOT NEW.has_ever_enforced THEN
         RAISE EXCEPTION
@@ -305,6 +325,6 @@ BEGIN
     RETURN NEW;
 END $$ LANGUAGE plpgsql;
 
-CREATE TRIGGER vault_state_ratchet_trg
+CREATE OR REPLACE TRIGGER vault_state_ratchet_trg
     BEFORE UPDATE ON vault_state
     FOR EACH ROW EXECUTE FUNCTION vault_state_ratchet();
