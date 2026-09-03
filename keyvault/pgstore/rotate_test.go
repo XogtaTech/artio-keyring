@@ -1,0 +1,167 @@
+package pgstore
+
+import (
+	"context"
+	"crypto/rand"
+	"testing"
+
+	"github.com/xogtatech/keyring/core/subjectkey"
+)
+
+// grow adds a new current version to a store's operational set, as arriving
+// with a new key would.
+func grow(t *testing.T, s *Store, version int) {
+	t.Helper()
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	next, err := subjectkey.NewKEK(raw, version, "operational")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grown, err := subjectkey.NewSet(append(currentKEKs(s), next)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.op = grown
+}
+
+func currentKEKs(s *Store) []*subjectkey.KEK {
+	var out []*subjectkey.KEK
+	for _, version := range s.op.Versions() {
+		out = append(out, s.op.KEK(version))
+	}
+	return out
+}
+
+// A rotation moves every row to the current version, and the DEKs it protects
+// are unchanged: a re-wrap gives the same key a new envelope, it does not give
+// the subject a new key. If it did, every value already encrypted would become
+// unreadable — the opposite of what a rotation is for.
+func TestRotationRewrapsWithoutChangingTheKeys(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	subjects := []string{"customer:1", "customer:2", "customer:3"}
+	if _, err := s.Keys(ctx, "d", subjects); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Resolve(ctx, subjects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := map[string]string{}
+	for _, key := range before {
+		was[key.Subject] = string(key.DEK)
+	}
+	Zero(before)
+
+	grow(t, s, 2)
+	progress, err := s.Rotate(ctx, 1, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progress.Rewrapped != len(subjects) {
+		t.Errorf("re-wrapped %d, want %d", progress.Rewrapped, len(subjects))
+	}
+	if progress.Remaining != 0 {
+		t.Errorf("%d rows left on version 1", progress.Remaining)
+	}
+
+	coverage, err := s.Coverage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coverage.ByVersion[1] != 0 || coverage.ByVersion[2] != len(subjects) {
+		t.Errorf("coverage = %v, want everything on version 2", coverage.ByVersion)
+	}
+
+	after, err := s.Resolve(ctx, subjects)
+	if err != nil {
+		t.Fatalf("subjects stopped resolving after the rotation: %v", err)
+	}
+	defer Zero(after)
+	for _, key := range after {
+		if string(key.DEK) != was[key.Subject] {
+			t.Errorf("%s came back with a different DEK; a re-wrap must not change the key",
+				key.Subject)
+		}
+	}
+}
+
+// It is resumable because it is defined by the data: a row is done when it
+// records the current version, so a second pass finds nothing and a partial
+// first pass loses nothing.
+func TestRotationIsResumableAndIdempotent(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	subjects := []string{"a:1", "a:2", "a:3", "a:4", "a:5"}
+	if _, err := s.Keys(ctx, "d", subjects); err != nil {
+		t.Fatal(err)
+	}
+	grow(t, s, 2)
+
+	// One batch only, as an interrupted run would manage.
+	moved, err := s.rotateBatch(ctx, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved != 2 {
+		t.Fatalf("first batch moved %d, want 2", moved)
+	}
+	coverage, _ := s.Coverage(ctx)
+	if coverage.ByVersion[1] != 3 {
+		t.Errorf("after one batch %d rows remain on v1, want 3", coverage.ByVersion[1])
+	}
+
+	// Resuming finishes it, and running again does nothing.
+	first, err := s.Rotate(ctx, 1, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Rewrapped != 3 {
+		t.Errorf("resume moved %d, want the remaining 3", first.Rewrapped)
+	}
+	second, err := s.Rotate(ctx, 1, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Rewrapped != 0 {
+		t.Errorf("a second rotation moved %d rows; there was nothing to move", second.Rewrapped)
+	}
+}
+
+// An erased subject holds no key, and a rotation must not resurrect one or
+// count it. Erasure is the product; a maintenance job that undid it would be
+// the worst possible bug.
+func TestRotationLeavesErasedSubjectsAlone(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "d", []string{"gone:1", "stays:1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Shred(ctx, "gone:1", "DSR-rotation-test"); err != nil {
+		t.Fatal(err)
+	}
+	grow(t, s, 2)
+	progress, err := s.Rotate(ctx, 1, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progress.Rewrapped != 1 {
+		t.Errorf("re-wrapped %d rows, want only the live one", progress.Rewrapped)
+	}
+	if _, err := s.Resolve(ctx, []string{"gone:1"}); err == nil {
+		t.Error("an erased subject resolved after a rotation")
+	}
+}
+
+// Rotating to the version that is already current is refused rather than
+// silently doing nothing, because the caller has said something they did not
+// mean and a job reporting success would hide it.
+func TestRotatingToTheCurrentVersionIsRefused(t *testing.T) {
+	s, _ := testStore(t)
+	if _, err := s.Rotate(context.Background(), s.op.Version(), 10, nil); err == nil {
+		t.Fatal("rotating a version onto itself was accepted")
+	}
+}

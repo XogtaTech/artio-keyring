@@ -1,0 +1,196 @@
+package pgstore
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// Coverage is how many key-holding rows sit under each KEK version.
+//
+// The number a rotation is finished by: when nothing records the old version,
+// the key for it can be retired, and not before.
+type Coverage struct {
+	ByVersion map[int]int
+	Total     int
+}
+
+// Coverage counts the live keys under each version.
+func (s *Store) Coverage(ctx context.Context) (Coverage, error) {
+	out := Coverage{ByVersion: map[int]int{}}
+	rows, err := s.pool.Query(ctx, `
+		SELECT COALESCE(dek_version, 0), count(*)
+		  FROM subject
+		 WHERE dek_ct IS NOT NULL AND shredded_at IS NULL
+		 GROUP BY 1`)
+	if err != nil {
+		return out, fmt.Errorf("pgstore: counting coverage: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var version, n int
+		if err := rows.Scan(&version, &n); err != nil {
+			return out, fmt.Errorf("pgstore: scanning coverage: %w", err)
+		}
+		out.ByVersion[version] = n
+		out.Total += n
+	}
+	return out, rows.Err()
+}
+
+// RotationProgress is what one pass moved.
+type RotationProgress struct {
+	From      int
+	To        int
+	Rewrapped int
+	Remaining int
+	Started   time.Time
+	Elapsed   time.Duration
+}
+
+// Rotate re-wraps keys from one KEK version to the current one.
+//
+// The work is a loop of small transactions rather than one large one. A single
+// transaction over ten million rows would hold locks for the length of the
+// rotation and roll back all of it on any failure, which turns a resumable job
+// into an all-or-nothing one.
+//
+// It is resumable because it is defined by the data rather than by a cursor: a
+// row is done when it records the current version, so re-running picks up
+// whatever is left. Nothing needs to remember where it stopped.
+//
+// # Why this is safe while the vault serves
+//
+// A row's ciphertext and its version move in one statement, so a reader either
+// sees the old pair or the new one and never a mix. A reader that took the old
+// pair before the rotation committed still opens it, because the old key is
+// still held — which is what the grace period is for, and why retiring a key
+// is a separate act from rotating off it.
+//
+// Rows already under the target version are not touched. Re-wrapping a row that
+// is already current would be work with no effect, and would make the progress
+// count meaningless.
+func (s *Store) Rotate(
+	ctx context.Context, from, batch int, report func(RotationProgress),
+) (RotationProgress, error) {
+	started := time.Now()
+	progress := RotationProgress{From: from, To: s.op.Version(), Started: started}
+
+	if err := s.refuseWrite("rotating keys"); err != nil {
+		return progress, err
+	}
+	if from == s.op.Version() {
+		return progress, fmt.Errorf(
+			"pgstore: version %d is already current; there is nothing to rotate to", from)
+	}
+	if batch <= 0 {
+		batch = 1000
+	}
+
+	for {
+		moved, err := s.rotateBatch(ctx, from, batch)
+		if err != nil {
+			return progress, err
+		}
+		progress.Rewrapped += moved
+		progress.Elapsed = time.Since(started)
+		if report != nil {
+			report(progress)
+		}
+		if moved < batch {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return progress, err
+		}
+	}
+
+	coverage, err := s.Coverage(ctx)
+	if err != nil {
+		return progress, err
+	}
+	progress.Remaining = coverage.ByVersion[from]
+	progress.Elapsed = time.Since(started)
+	return progress, nil
+}
+
+// rotateBatch moves one batch and reports how many it moved.
+func (s *Store) rotateBatch(ctx context.Context, from, batch int) (int, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("pgstore: begin rotation batch: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// SKIP LOCKED so a rotation and a live mint do not wait on each other, and
+	// so two rotations of the same version divide the work instead of
+	// colliding on it.
+	rows, err := tx.Query(ctx, `
+		SELECT subject_id, dek_ct FROM subject
+		 WHERE dek_version = $1 AND dek_ct IS NOT NULL AND shredded_at IS NULL
+		 ORDER BY subject_id
+		 LIMIT $2
+		   FOR UPDATE SKIP LOCKED`, from, batch)
+	if err != nil {
+		return 0, fmt.Errorf("pgstore: selecting rows to rotate: %w", err)
+	}
+	var ids []string
+	var olds [][]byte
+	for rows.Next() {
+		var id string
+		var ct []byte
+		if err := rows.Scan(&id, &ct); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("pgstore: scanning row to rotate: %w", err)
+		}
+		ids = append(ids, id)
+		olds = append(olds, ct)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+
+	news := make([][]byte, len(ids))
+	for i, id := range ids {
+		dek, err := s.op.Unwrap(id, from, olds[i])
+		if err != nil {
+			return 0, fmt.Errorf("pgstore: opening %s under version %d: %w", id, from, err)
+		}
+		wrapped, _, err := s.op.Wrap(id, dek)
+		zeroBytes(dek)
+		if err != nil {
+			return 0, fmt.Errorf("pgstore: re-wrapping %s: %w", id, err)
+		}
+		news[i] = wrapped
+	}
+
+	// The ciphertext and the version move together. A row updated with one and
+	// not the other reads fine until the old key is retired, and then does not
+	// read at all.
+	//
+	// key_id is left alone: it names the key an attestation refers to, and a
+	// re-wrap gives the same DEK a new envelope rather than giving the subject
+	// a new key.
+	if _, err := tx.Exec(ctx, `
+		UPDATE subject AS s
+		   SET dek_ct = u.ct, dek_version = $3
+		  FROM unnest($1::text[], $2::bytea[]) AS u(sid, ct)
+		 WHERE s.subject_id = u.sid AND s.dek_version = $4`,
+		ids, news, s.op.Version(), from); err != nil {
+		return 0, fmt.Errorf("pgstore: writing re-wrapped keys: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("pgstore: committing rotation batch: %w", err)
+	}
+	return len(ids), nil
+}
+
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}

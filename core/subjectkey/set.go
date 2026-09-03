@@ -142,3 +142,7 @@ func (s *Set) Mint(subject string) (dek, wrapped []byte, version int, err error)
 // Version is the current version, for the column that records what wrapped a
 // row. Named to read the same way KEK.Version does at its call sites.
 func (s *Set) Version() int { return s.current.Version() }
+
+// KEK returns one version's key, or nil. For a caller assembling a larger set
+// from an existing one, which is what arriving with a new key looks like.
+func (s *Set) KEK(version int) *KEK { return s.byVersion[version] }
