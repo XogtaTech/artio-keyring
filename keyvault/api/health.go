@@ -1,0 +1,89 @@
+package api
+
+import (
+	"net/http"
+)
+
+// Liveness and readiness, which answer different questions and must not be
+// wired to the same check.
+//
+// Liveness asks whether this process should be restarted. Readiness asks
+// whether it should be sent work. Conflating them is how a vault that cannot
+// serve gets killed and restarted into the same state, and how one that is
+// merely warming up gets taken out of rotation permanently.
+
+// live reports that the process is running and its HTTP server is answering.
+//
+// Deliberately shallow. A liveness probe that checked the database would
+// restart the vault every time Postgres hiccupped, which fixes nothing and
+// loses the in-memory index — the one thing a restart is expensive for.
+func (s *server) live(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "alive"})
+}
+
+type readiness struct {
+	Ready       bool     `json:"ready"`
+	Index       bool     `json:"index_loaded"`
+	Database    bool     `json:"database_reachable"`
+	Replication string   `json:"replication"`
+	KEKVersion  int      `json:"current_kek_version"`
+	Unopenable  []int    `json:"unopenable_versions,omitempty"`
+	Reasons     []string `json:"not_ready_because,omitempty"`
+}
+
+// ready reports whether this vault should be sent work.
+//
+// Four things, and the last is the one worth having. A vault can be running,
+// connected and replicated, and still be unable to open rows it holds: if the
+// estate has keys under a KEK version this process was not given, every request
+// touching them fails. That is a configuration mistake — a missing entry in
+// KEYRING_KEK_PRIOR — and it is invisible until a request happens to name one
+// of those subjects. Checking it here turns a scattered, intermittent failure
+// into one that keeps the vault out of rotation until somebody supplies the key.
+func (s *server) ready(w http.ResponseWriter, r *http.Request) {
+	out := readiness{
+		Index:      s.store.IndexLoaded(),
+		KEKVersion: s.store.CurrentKEKVersion(),
+	}
+	if !out.Index {
+		out.Reasons = append(out.Reasons, "the resolve index has not loaded")
+	}
+
+	coverage, err := s.store.Coverage(r.Context())
+	out.Database = err == nil
+	if err != nil {
+		out.Reasons = append(out.Reasons, "the database is not answering")
+	} else {
+		held := map[int]bool{}
+		for _, version := range s.store.UnwrappableVersions() {
+			held[version] = true
+		}
+		for version, count := range coverage.ByVersion {
+			if count > 0 && !held[version] {
+				out.Unopenable = append(out.Unopenable, version)
+			}
+		}
+		if len(out.Unopenable) > 0 {
+			out.Reasons = append(out.Reasons,
+				"keys exist under a KEK version this vault was not given")
+		}
+	}
+
+	if status, err := s.store.ReplicationStatus(r.Context()); err == nil {
+		out.Replication = status.SynchronousCommit
+		if len(status.SyncStandbys) == 0 && !status.InRecovery {
+			// Not a reason to refuse traffic: keys that already exist still
+			// resolve, and only minting is paused. Reported so an operator
+			// sees it without the vault taking itself out of service for
+			// something half its work is unaffected by.
+			out.Replication = status.SynchronousCommit + " (no synchronous standby)"
+		}
+	}
+
+	out.Ready = len(out.Reasons) == 0
+	code := http.StatusOK
+	if !out.Ready {
+		code = http.StatusServiceUnavailable
+	}
+	writeJSON(w, code, out)
+}

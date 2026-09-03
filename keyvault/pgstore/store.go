@@ -671,3 +671,13 @@ func policyOr(p rotation.Policy) rotation.Policy {
 	}
 	return p
 }
+
+// IndexLoaded reports whether the resolve index has been built from the
+// database. Until it has, every lookup falls through, which is correct but
+// slow enough that a vault should not be sent work yet.
+func (s *Store) IndexLoaded() bool { return s.index.Loaded() }
+
+// UseOperationalSet replaces the operational KEK set. For a caller that has
+// been handed a new key, and for a test standing up a vault that is missing
+// one.
+func (s *Store) UseOperationalSet(set *subjectkey.Set) { s.op = set }

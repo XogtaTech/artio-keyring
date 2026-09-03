@@ -58,9 +58,13 @@ func Routes(o Options) http.Handler {
 	mux.HandleFunc("GET /v1/holds", s.restricted(s.holds))
 	mux.HandleFunc("POST /v1/investigate", s.restricted(s.investigate))
 	mux.HandleFunc("POST /v1/purge", s.restricted(s.purge))
+	// healthz is kept because things point at it; livez and readyz are the
+	// ones that answer different questions.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	})
+	mux.HandleFunc("GET /livez", s.live)
+	mux.HandleFunc("GET /readyz", s.ready)
 	return mux
 }
 
