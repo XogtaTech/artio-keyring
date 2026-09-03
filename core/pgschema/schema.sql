@@ -188,6 +188,38 @@ CREATE INDEX erasure_event_subject_idx ON erasure_event (canonical_id, erased_at
 -- a person asked to have erased, so it is the one that most needs a record
 -- someone else can audit — written in the same transaction as the read, and
 -- never conditional on the caller doing anything afterwards.
+-- Every rotation that ran, and what authorised it.
+--
+-- The pull request is where the approval lives and it is immutable there, but
+-- the vault must also record that it acted on one. Otherwise the estate can
+-- show that a rotation was approved and cannot show that it happened, which is
+-- the wrong half of the pair: an auditor asking "when did this key stop being
+-- used" is asking about the act, not the permission.
+--
+-- One row per call rather than per rotation. A rotation of a large estate is
+-- many bounded calls, and collapsing them would lose the only record of a
+-- rotation that was started and abandoned half way.
+CREATE TABLE rotation_event (
+    id            bigserial   PRIMARY KEY,
+    from_version  int         NOT NULL,
+    to_version    int         NOT NULL,
+    rewrapped     int         NOT NULL,
+    remaining     int         NOT NULL,
+    repository    text        NOT NULL,
+    pull_request  int         NOT NULL,
+    merge_commit  text        NOT NULL,
+    requester     text        NOT NULL,
+    approvers     text[]      NOT NULL,
+    ran_at        timestamptz NOT NULL DEFAULT now(),
+
+    -- A rotation that moved nothing is still worth recording, but one that
+    -- claims to have moved keys between the same version twice is a bug.
+    CONSTRAINT rotation_moves_between_versions CHECK (from_version <> to_version),
+    CONSTRAINT rotation_authorisation_present  CHECK (btrim(merge_commit) <> '')
+);
+
+CREATE INDEX rotation_event_ran_idx ON rotation_event (ran_at DESC);
+
 CREATE TABLE investigation_event (
     id           bigserial   PRIMARY KEY,
     subject_id   text        NOT NULL,

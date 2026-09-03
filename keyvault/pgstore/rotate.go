@@ -131,7 +131,36 @@ func (s *Store) Rotate(
 	}
 	progress.Remaining = coverage.ByVersion[from]
 	progress.Elapsed = time.Since(started)
+
+	// Recorded after the work, with what authorised it. The pull request holds
+	// the approval and holds it immutably; this is the other half — that the
+	// vault acted on one, and when. An estate that can show a rotation was
+	// approved but not that it happened has the wrong half of the pair.
+	if err := s.recordRotation(ctx, progress, auth); err != nil {
+		return progress, err
+	}
 	return progress, nil
+}
+
+// recordRotation writes the audit row for one call.
+func (s *Store) recordRotation(
+	ctx context.Context, progress RotationProgress, auth rotation.Authorization,
+) error {
+	approvers := make([]string, 0, len(auth.Approvals))
+	for _, approval := range auth.Approvals {
+		approvers = append(approvers, approval.Reviewer)
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO rotation_event
+			(from_version, to_version, rewrapped, remaining,
+			 repository, pull_request, merge_commit, requester, approvers)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		progress.From, progress.To, progress.Rewrapped, progress.Remaining,
+		auth.Repository, auth.PullRequest, auth.MergeCommit, auth.Requester, approvers)
+	if err != nil {
+		return fmt.Errorf("pgstore: recording the rotation: %w", err)
+	}
+	return nil
 }
 
 // rotateBatch moves one batch and reports how many it moved.

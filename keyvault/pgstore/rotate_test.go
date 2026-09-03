@@ -241,3 +241,71 @@ func TestAStaleApprovalDoesNotAuthoriseARotation(t *testing.T) {
 		t.Fatal("an approval of an earlier commit authorised the rotation")
 	}
 }
+
+// A rotation records that it happened, with what authorised it. The pull
+// request holds the approval immutably; this is the other half — that the
+// vault acted on one, and when.
+func TestARotationIsRecordedWithItsAuthorization(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "d", []string{"customer:1", "customer:2"}); err != nil {
+		t.Fatal(err)
+	}
+	grow(t, s, 2)
+	if _, err := s.Rotate(ctx, 1, approved(1, 2), 10, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var from, to, rewrapped, remaining, pr int
+	var repository, commit, requester string
+	var approvers []string
+	err := pool.QueryRow(ctx, `
+		SELECT from_version, to_version, rewrapped, remaining,
+		       repository, pull_request, merge_commit, requester, approvers
+		  FROM rotation_event ORDER BY id DESC LIMIT 1`).
+		Scan(&from, &to, &rewrapped, &remaining, &repository, &pr, &commit,
+			&requester, &approvers)
+	if err != nil {
+		t.Fatalf("no rotation was recorded: %v", err)
+	}
+	if from != 1 || to != 2 {
+		t.Errorf("recorded %d to %d, want 1 to 2", from, to)
+	}
+	if rewrapped != 2 || remaining != 0 {
+		t.Errorf("recorded %d re-wrapped and %d remaining, want 2 and 0", rewrapped, remaining)
+	}
+	if repository != "xogtatech/keyring-ops" || pr != 41 {
+		t.Errorf("recorded %s#%d, want the approving pull request", repository, pr)
+	}
+	if requester != "alice" || len(approvers) != 2 {
+		t.Errorf("recorded requester %q with %d approvers, want alice and 2",
+			requester, len(approvers))
+	}
+	if commit == "" {
+		t.Error("the record does not name the commit that merged")
+	}
+}
+
+// A refused rotation writes no record, because nothing happened. An audit
+// trail that logged attempts as events would make a rejected approval
+// indistinguishable from an accepted one at a glance.
+func TestARefusedRotationIsNotRecordedAsOne(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "d", []string{"customer:1"}); err != nil {
+		t.Fatal(err)
+	}
+	grow(t, s, 2)
+	refused := approved(1, 2)
+	refused.Approvals = nil
+	if _, err := s.Rotate(ctx, 1, refused, 10, 0, nil); err == nil {
+		t.Fatal("an unapproved rotation ran")
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM rotation_event`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("a refused rotation wrote %d event(s); nothing happened", n)
+	}
+}
