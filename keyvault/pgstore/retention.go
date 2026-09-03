@@ -71,19 +71,29 @@ func (s *Store) applyHold(ctx context.Context, tx pgx.Tx, subject, canonical, cl
 	expires := time.Now().UTC().AddDate(0, 0, days)
 
 	var wrapped []byte
+	var version *int
 	err := tx.QueryRow(ctx,
-		`SELECT dek_ct FROM subject WHERE subject_id = $1`, canonical).Scan(&wrapped)
+		`SELECT dek_ct, dek_version FROM subject WHERE subject_id = $1`,
+		canonical).Scan(&wrapped, &version)
 	if errors.Is(err, pgx.ErrNoRows) || wrapped == nil {
 		return nil // nothing live to retain
 	}
 	if err != nil {
 		return fmt.Errorf("pgstore: reading key for hold: %w", err)
 	}
-	dek, err := s.op.Unwrap(canonical, wrapped)
+	held := 0
+	if version != nil {
+		held = *version
+	}
+	dek, err := s.op.Unwrap(canonical, held, wrapped)
 	if err != nil {
 		return fmt.Errorf("pgstore: unwrapping for hold: %w", err)
 	}
-	restricted, err := s.restricted.Wrap(canonical, dek)
+	// The retained copy takes the restricted set's current version, which need
+	// not be the operational one: the two rotate on their own schedules, and a
+	// copy that recorded the wrong set's version could not be opened by the
+	// investigation it exists for.
+	restricted, restrictedVersion, err := s.restricted.Wrap(canonical, dek)
 	if err != nil {
 		return err
 	}
@@ -107,7 +117,7 @@ func (s *Store) applyHold(ctx context.Context, tx pgx.Tx, subject, canonical, cl
 			       class       = CASE WHEN EXCLUDED.expires_at > retained_copy.expires_at
 			                          THEN EXCLUDED.class ELSE retained_copy.class END,
 			       expires_at  = GREATEST(retained_copy.expires_at, EXCLUDED.expires_at)`,
-			sub, restricted, s.restricted.Version(), class, expires)
+			sub, restricted, restrictedVersion, class, expires)
 		if err != nil {
 			return fmt.Errorf("pgstore: retaining copy for %s: %w", sub, err)
 		}
@@ -187,11 +197,12 @@ func (s *Store) Investigate(ctx context.Context, subject, authority, reference s
 
 	inv := &Investigation{Subject: subject, Canonical: canonical}
 	var wrapped []byte
+	var retainedVersion int
 	err = tx.QueryRow(ctx, `
-		SELECT r.dek_ct, r.class, r.expires_at, s.key_id
+		SELECT r.dek_ct, r.dek_version, r.class, r.expires_at, s.key_id
 		  FROM retained_copy r JOIN subject s ON s.subject_id = r.subject_id
 		 WHERE r.subject_id = $1`, subject).
-		Scan(&wrapped, &inv.Class, &inv.ExpiresAt, &inv.KeyID)
+		Scan(&wrapped, &retainedVersion, &inv.Class, &inv.ExpiresAt, &inv.KeyID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNoRetainedCopy
 	}
@@ -201,7 +212,7 @@ func (s *Store) Investigate(ctx context.Context, subject, authority, reference s
 
 	// Wrapped under the canonical, because that is the identity the key
 	// belongs to however the caller reached it.
-	dek, err := s.restricted.Unwrap(canonical, wrapped)
+	dek, err := s.restricted.Unwrap(canonical, retainedVersion, wrapped)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: opening retained copy for %s: %w", subject, err)
 	}

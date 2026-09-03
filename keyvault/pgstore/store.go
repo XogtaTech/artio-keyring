@@ -33,8 +33,8 @@ func (e *ErrShredded) Error() string {
 // Store is the durable key store.
 type Store struct {
 	pool                *pgxpool.Pool
-	op                  *subjectkey.KEK
-	restricted          *subjectkey.KEK
+	op                  *subjectkey.Set
+	restricted          *subjectkey.Set
 	classes             Classes
 	index               *Index
 	propagationSLA      time.Duration
@@ -47,9 +47,12 @@ type Store struct {
 
 // Options configures a Store.
 type Options struct {
-	Pool        *pgxpool.Pool
-	Operational *subjectkey.KEK
-	Restricted  *subjectkey.KEK
+	Pool *pgxpool.Pool
+	// Operational and Restricted are KEK sets rather than single keys, so a
+	// rotation can run while the vault serves: the current version wraps
+	// everything new and every version opens what it wrapped.
+	Operational *subjectkey.Set
+	Restricted  *subjectkey.Set
 
 	// PropagationSLA is how long an erasure may take to reach every vault
 	// process. Zero takes DefaultPropagationSLA.
@@ -236,6 +239,7 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 	shredded := map[string]time.Time{}
 	wrapped := map[string][]byte{}
 	keyIDs := map[string]string{}
+	versions := map[string]int{}
 
 	var ask []string
 	if s.index.Loaded() {
@@ -271,7 +275,7 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 	}
 
 	if len(ask) > 0 {
-		c2, sh2, w2, k2, err := s.loadSubjects(ctx, tx, ask)
+		c2, sh2, w2, k2, v2, err := s.loadSubjects(ctx, tx, ask)
 		if err != nil {
 			return nil, err
 		}
@@ -286,6 +290,9 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 		}
 		for k, v := range k2 {
 			keyIDs[k] = v
+		}
+		for k, v := range v2 {
+			versions[k] = v
 		}
 	}
 	for _, sub := range subjects {
@@ -375,7 +382,7 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 	}
 	fresh := map[string]bool{}
 	if len(mintFor) > 0 {
-		if err := s.mintBatch(ctx, tx, mintFor, !enforcing, wrapped, keyIDs, fresh); err != nil {
+		if err := s.mintBatch(ctx, tx, mintFor, !enforcing, wrapped, keyIDs, versions, fresh); err != nil {
 			return nil, err
 		}
 	}
@@ -434,7 +441,9 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 		dek, done := unwrapped[target]
 		if !done {
 			var err error
-			if dek, err = s.op.Unwrap(target, wrapped[target]); err != nil {
+			// The version the row recorded, not a guess: during a rotation
+			// the estate holds rows under both keys at once.
+			if dek, err = s.op.Unwrap(target, versions[target], wrapped[target]); err != nil {
 				return nil, fmt.Errorf("pgstore: unwrapping key for %s: %w", target, err)
 			}
 			unwrapped[target] = dek
@@ -450,30 +459,33 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 
 func (s *Store) loadSubjects(ctx context.Context, tx pgx.Tx, subjects []string) (
 	canonical map[string]string, shredded map[string]time.Time,
-	wrapped map[string][]byte, keyIDs map[string]string, err error) {
+	wrapped map[string][]byte, keyIDs map[string]string,
+	versions map[string]int, err error) {
 
 	canonical = map[string]string{}
 	shredded = map[string]time.Time{}
 	wrapped = map[string][]byte{}
 	keyIDs = map[string]string{}
+	versions = map[string]int{}
 
 	// Two passes: the subjects themselves, then their canonicals, because a
 	// canonical may not be in the requested set.
 	rows, err := tx.Query(ctx, `
-		SELECT subject_id, canonical_id, key_id, dek_ct, shredded_at
+		SELECT subject_id, canonical_id, key_id, dek_ct, dek_version, shredded_at
 		  FROM subject WHERE subject_id = ANY($1)`, subjects)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("pgstore: loading subjects: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("pgstore: loading subjects: %w", err)
 	}
 	var wants []string
 	for rows.Next() {
 		var id, canon string
 		var keyID *string
 		var ct []byte
+		var version *int
 		var at *time.Time
-		if err := rows.Scan(&id, &canon, &keyID, &ct, &at); err != nil {
+		if err := rows.Scan(&id, &canon, &keyID, &ct, &version, &at); err != nil {
 			rows.Close()
-			return nil, nil, nil, nil, fmt.Errorf("pgstore: scanning subject: %w", err)
+			return nil, nil, nil, nil, nil, fmt.Errorf("pgstore: scanning subject: %w", err)
 		}
 		canonical[id] = canon
 		if at != nil {
@@ -484,6 +496,9 @@ func (s *Store) loadSubjects(ctx context.Context, tx pgx.Tx, subjects []string) 
 			if keyID != nil {
 				keyIDs[id] = *keyID
 			}
+			if version != nil {
+				versions[id] = *version
+			}
 		}
 		if canon != id {
 			wants = append(wants, canon)
@@ -491,7 +506,7 @@ func (s *Store) loadSubjects(ctx context.Context, tx pgx.Tx, subjects []string) 
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	for _, sub := range subjects {
 		if _, known := canonical[sub]; !known {
@@ -499,23 +514,24 @@ func (s *Store) loadSubjects(ctx context.Context, tx pgx.Tx, subjects []string) 
 		}
 	}
 	if len(wants) == 0 {
-		return canonical, shredded, wrapped, keyIDs, nil
+		return canonical, shredded, wrapped, keyIDs, versions, nil
 	}
 
 	rows, err = tx.Query(ctx, `
-		SELECT subject_id, key_id, dek_ct, shredded_at
+		SELECT subject_id, key_id, dek_ct, dek_version, shredded_at
 		  FROM subject WHERE subject_id = ANY($1)`, wants)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("pgstore: loading canonicals: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("pgstore: loading canonicals: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id string
 		var keyID *string
 		var ct []byte
+		var version *int
 		var at *time.Time
-		if err := rows.Scan(&id, &keyID, &ct, &at); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("pgstore: scanning canonical: %w", err)
+		if err := rows.Scan(&id, &keyID, &ct, &version, &at); err != nil {
+			return nil, nil, nil, nil, nil, fmt.Errorf("pgstore: scanning canonical: %w", err)
 		}
 		if at != nil {
 			shredded[id] = *at
@@ -525,9 +541,12 @@ func (s *Store) loadSubjects(ctx context.Context, tx pgx.Tx, subjects []string) 
 			if keyID != nil {
 				keyIDs[id] = *keyID
 			}
+			if version != nil {
+				versions[id] = *version
+			}
 		}
 	}
-	return canonical, shredded, wrapped, keyIDs, rows.Err()
+	return canonical, shredded, wrapped, keyIDs, versions, rows.Err()
 }
 
 // mintBatch mints a key for every identity that lacks one, in one statement.
@@ -538,13 +557,13 @@ func (s *Store) loadSubjects(ctx context.Context, tx pgx.Tx, subjects []string) 
 // — the RETURNING value is authoritative, not the key this call generated.
 func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 	unreplicated bool, wrapped map[string][]byte, keyIDs map[string]string,
-	fresh map[string]bool) error {
+	versions map[string]int, fresh map[string]bool) error {
 
 	ids := make([]string, len(targets))
 	cts := make([][]byte, len(targets))
 	mine := make(map[string]string, len(targets))
 	for i, t := range targets {
-		_, ct, err := s.op.Mint(t)
+		_, ct, _, err := s.op.Mint(t)
 		if err != nil {
 			return err
 		}
@@ -579,6 +598,7 @@ func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 			return err
 		}
 		wrapped[id], keyIDs[id] = ct, keyID
+		versions[id] = s.op.Version()
 		fresh[id] = keyID == mine[id]
 		s.index.Note(id, id)
 	}

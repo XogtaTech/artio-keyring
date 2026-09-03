@@ -20,6 +20,7 @@ type subjectRow struct {
 	canonical string
 	keyID     string
 	wrapped   []byte
+	version   int
 }
 
 // Resolve returns the keys for subjects that already exist, minting nothing.
@@ -69,7 +70,10 @@ func (s *Store) Resolve(ctx context.Context, subjects []string) ([]Key, error) {
 		}
 		dek, done := unwrapped[row.canonical]
 		if !done {
-			if dek, err = s.op.Unwrap(row.canonical, row.wrapped); err != nil {
+			// Opened under the version the row recorded. During a rotation the
+			// estate holds rows under both keys, and guessing between them is
+			// how a mis-recorded version stays hidden until the old key goes.
+			if dek, err = s.op.Unwrap(row.canonical, row.version, row.wrapped); err != nil {
 				return nil, fmt.Errorf("pgstore: unwrapping key for %s: %w", row.canonical, err)
 			}
 			unwrapped[row.canonical] = dek
@@ -110,7 +114,7 @@ func (s *Store) lookupSubjects(ctx context.Context, subjects []string) (
 		return live, erased, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT subject_id, canonical_id, key_id, dek_ct, shredded_at
+		SELECT subject_id, canonical_id, key_id, dek_ct, dek_version, shredded_at
 		  FROM subject WHERE subject_id = ANY($1)`, subjects)
 	if err != nil {
 		return nil, nil, fmt.Errorf("pgstore: resolving subjects: %w", err)
@@ -120,8 +124,9 @@ func (s *Store) lookupSubjects(ctx context.Context, subjects []string) (
 		var id, canonical string
 		var keyID *string
 		var ct []byte
+		var version *int
 		var at *time.Time
-		if err := rows.Scan(&id, &canonical, &keyID, &ct, &at); err != nil {
+		if err := rows.Scan(&id, &canonical, &keyID, &ct, &version, &at); err != nil {
 			return nil, nil, fmt.Errorf("pgstore: scanning subject: %w", err)
 		}
 		if at != nil {
@@ -134,6 +139,9 @@ func (s *Store) lookupSubjects(ctx context.Context, subjects []string) (
 		r := subjectRow{canonical: canonical, wrapped: ct}
 		if keyID != nil {
 			r.keyID = *keyID
+		}
+		if version != nil {
+			r.version = *version
 		}
 		live[id] = r
 	}

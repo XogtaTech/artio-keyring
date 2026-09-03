@@ -128,3 +128,17 @@ func (s *Set) MarkRetiring(version int) error {
 
 // Retiring reports whether a version is on its way out.
 func (s *Set) Retiring(version int) bool { return s.retiring[version] }
+
+// Mint generates a DEK and seals it under the current version, reporting that
+// version so the caller records it beside the ciphertext.
+func (s *Set) Mint(subject string) (dek, wrapped []byte, version int, err error) {
+	dek, wrapped, err = s.current.Mint(subject)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return dek, wrapped, s.current.Version(), nil
+}
+
+// Version is the current version, for the column that records what wrapped a
+// row. Named to read the same way KEK.Version does at its call sites.
+func (s *Set) Version() int { return s.current.Version() }

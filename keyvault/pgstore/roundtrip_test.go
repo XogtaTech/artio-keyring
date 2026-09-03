@@ -81,7 +81,7 @@ func TestKeysDoesNotIssueAStatementPerSubject(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mk := func(label string) *subjectkey.KEK {
+	mk := func(label string) *subjectkey.Set {
 		raw := make([]byte, 32)
 		if _, err := rand.Read(raw); err != nil {
 			t.Fatal(err)
@@ -90,7 +90,11 @@ func TestKeysDoesNotIssueAStatementPerSubject(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return k
+		set, err := subjectkey.NewSet(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return set
 	}
 	s, err := New(Options{
 		Pool: pool, Operational: mk("operational"), Restricted: mk("restricted"),

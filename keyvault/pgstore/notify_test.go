@@ -69,11 +69,19 @@ func twoStores(t *testing.T) (*Store, *Store) {
 			t.Fatal(err)
 		}
 		t.Cleanup(pool.Close)
-		op, err := subjectkey.NewKEK(raw, 1, "operational")
+		opKEK, err := subjectkey.NewKEK(raw, 1, "operational")
 		if err != nil {
 			t.Fatal(err)
 		}
-		rk, err := subjectkey.NewKEK(rraw, 1, "restricted")
+		rkKEK, err := subjectkey.NewKEK(rraw, 1, "restricted")
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, err := subjectkey.NewSet(opKEK)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rk, err := subjectkey.NewSet(rkKEK)
 		if err != nil {
 			t.Fatal(err)
 		}
