@@ -109,34 +109,50 @@ func cmdRotate(c *client, args []string) int {
 		return 2
 	}
 
-	body, code, err := c.do(http.MethodPost, "/v1/rotate", map[string]any{
-		"from": *from, "batch": *batch, "authorization": authorization,
-	}, true)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	// One call moves a bounded number of keys, so this loops. A rotation of a
+	// large estate takes far longer than any timeout worth setting, and the
+	// work already done survives a stopped loop — each batch commits, and a
+	// row is finished when it records the current version. Interrupting this
+	// and running it again tomorrow loses nothing.
+	total := 0
+	for pass := 1; ; pass++ {
+		body, code, err := c.do(http.MethodPost, "/v1/rotate", map[string]any{
+			"from": *from, "batch": *batch, "authorization": authorization,
+		}, true)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if code == http.StatusForbidden {
+			// The common outcome, and not a malfunction: the approval did not
+			// carry. The vault's message says which rule failed.
+			fmt.Fprintf(os.Stderr, "refused: %v\n", body["error"])
+			return 1
+		}
+		if code != http.StatusOK {
+			fmt.Fprintf(os.Stderr, "vault returned %d: %v\n", code, body["error"])
+			return 1
+		}
+		moved := int(numberOf(body["rewrapped"]))
+		remaining := int(numberOf(body["remaining"]))
+		total += moved
+		fmt.Printf("pass %d: %d keys (%d total), %d still on version %.0f\n",
+			pass, moved, total, remaining, numberOf(body["from"]))
+		if remaining == 0 {
+			fmt.Printf("nothing records version %.0f any more; its key can be retired\n",
+				numberOf(body["from"]))
+			return 0
+		}
+		if moved == 0 {
+			// Nothing moved and something remains: rows are locked by another
+			// rotation, or hold a version this vault cannot open. Either way
+			// looping would spin.
+			fmt.Fprintf(os.Stderr,
+				"no progress with %d keys left; another rotation may be running, "+
+					"or those rows record a version this vault cannot open\n", remaining)
+			return 1
+		}
 	}
-	if code == http.StatusForbidden {
-		// The common case, and it is not a malfunction: the approval did not
-		// carry. The vault's message says which rule failed.
-		fmt.Fprintf(os.Stderr, "refused: %v\n", body["error"])
-		return 1
-	}
-	if code != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "vault returned %d: %v\n", code, body["error"])
-		return 1
-	}
-	fmt.Printf("re-wrapped %.0f keys from version %.0f to %.0f in %v\n",
-		numberOf(body["rewrapped"]), numberOf(body["from"]), numberOf(body["to"]),
-		body["elapsed"])
-	if remaining := numberOf(body["remaining"]); remaining > 0 {
-		fmt.Printf("%.0f keys still record version %.0f; run again to finish\n",
-			remaining, numberOf(body["from"]))
-	} else {
-		fmt.Printf("nothing records version %.0f any more; its key can be retired\n",
-			numberOf(body["from"]))
-	}
-	return 0
 }
 
 func numberOf(value any) float64 {

@@ -72,9 +72,15 @@ type RotationProgress struct {
 // Rows already under the target version are not touched. Re-wrapping a row that
 // is already current would be work with no effect, and would make the progress
 // count meaningless.
+// max bounds one call. Zero means run to completion, which is right for a
+// custodian looping and wrong for anything holding a connection open: a
+// rotation of ten million keys takes far longer than any sensible HTTP
+// timeout, and the caller that started it cannot report progress while it
+// waits. A bounded call returns what it moved and what is left, and the caller
+// decides whether to go again.
 func (s *Store) Rotate(
 	ctx context.Context, from int, auth rotation.Authorization,
-	batch int, report func(RotationProgress),
+	batch, max int, report func(RotationProgress),
 ) (RotationProgress, error) {
 	started := time.Now()
 	progress := RotationProgress{From: from, To: s.op.Version(), Started: started}
@@ -109,6 +115,9 @@ func (s *Store) Rotate(
 			report(progress)
 		}
 		if moved < batch {
+			break
+		}
+		if max > 0 && progress.Rewrapped >= max {
 			break
 		}
 		if err := ctx.Err(); err != nil {

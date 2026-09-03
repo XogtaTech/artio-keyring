@@ -74,7 +74,7 @@ func TestRotationRewrapsWithoutChangingTheKeys(t *testing.T) {
 	Zero(before)
 
 	grow(t, s, 2)
-	progress, err := s.Rotate(ctx, 1, approved(1, 2), 2, nil)
+	progress, err := s.Rotate(ctx, 1, approved(1, 2), 2, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,14 +132,14 @@ func TestRotationIsResumableAndIdempotent(t *testing.T) {
 	}
 
 	// Resuming finishes it, and running again does nothing.
-	first, err := s.Rotate(ctx, 1, approved(1, 2), 10, nil)
+	first, err := s.Rotate(ctx, 1, approved(1, 2), 10, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first.Rewrapped != 3 {
 		t.Errorf("resume moved %d, want the remaining 3", first.Rewrapped)
 	}
-	second, err := s.Rotate(ctx, 1, approved(1, 2), 10, nil)
+	second, err := s.Rotate(ctx, 1, approved(1, 2), 10, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestRotationLeavesErasedSubjectsAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	grow(t, s, 2)
-	progress, err := s.Rotate(ctx, 1, approved(1, 2), 10, nil)
+	progress, err := s.Rotate(ctx, 1, approved(1, 2), 10, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestRotationLeavesErasedSubjectsAlone(t *testing.T) {
 // mean and a job reporting success would hide it.
 func TestRotatingToTheCurrentVersionIsRefused(t *testing.T) {
 	s, _ := testStore(t)
-	if _, err := s.Rotate(context.Background(), s.op.Version(), approved(1, 1), 10, nil); err == nil {
+	if _, err := s.Rotate(context.Background(), s.op.Version(), approved(1, 1), 10, 0, nil); err == nil {
 		t.Fatal("rotating a version onto itself was accepted")
 	}
 }
@@ -195,7 +195,7 @@ func TestARotationWithoutApprovalMovesNothing(t *testing.T) {
 
 	unapproved := approved(1, 2)
 	unapproved.Approvals = nil
-	if _, err := s.Rotate(ctx, 1, unapproved, 10, nil); err == nil {
+	if _, err := s.Rotate(ctx, 1, unapproved, 10, 0, nil); err == nil {
 		t.Fatal("a rotation with no approvals ran")
 	}
 	coverage, _ := s.Coverage(ctx)
@@ -216,7 +216,7 @@ func TestAnApprovalForAnotherVersionDoesNotPermitThisOne(t *testing.T) {
 	grow(t, s, 3) // current becomes 3
 
 	// A document approving 1 to 2, presented for a vault whose current is 3.
-	if _, err := s.Rotate(ctx, 1, approved(1, 2), 10, nil); err == nil {
+	if _, err := s.Rotate(ctx, 1, approved(1, 2), 10, 0, nil); err == nil {
 		t.Fatal("an approval to reach version 2 authorised reaching version 3")
 	}
 	coverage, _ := s.Coverage(ctx)
@@ -237,7 +237,7 @@ func TestAStaleApprovalDoesNotAuthoriseARotation(t *testing.T) {
 
 	stale := approved(1, 2)
 	stale.Approvals[1].Commit = "0000000000000000000000000000000000000000"
-	if _, err := s.Rotate(ctx, 1, stale, 10, nil); err == nil {
+	if _, err := s.Rotate(ctx, 1, stale, 10, 0, nil); err == nil {
 		t.Fatal("an approval of an earlier commit authorised the rotation")
 	}
 }

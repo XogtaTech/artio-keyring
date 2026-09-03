@@ -14,6 +14,15 @@ import (
 // stealing; running one is the widest operation the vault has. An administrative
 // interface calls these, and so does the custodian.
 
+// maxRowsPerCall bounds one rotate request.
+//
+// Sized against the measured rate rather than picked round: a vault committing
+// each batch to a synchronous standby moves roughly 2,800 keys a second, so
+// twenty thousand is about seven seconds — comfortably inside a client timeout
+// with room for a slower disk. Fifty thousand was eighteen seconds against a
+// thirty second timeout, which is not margin, it is luck.
+const maxRowsPerCall = 20_000
+
 type coverageResponse struct {
 	Current   int            `json:"current_version"`
 	Versions  []int          `json:"unwrappable_versions"`
@@ -46,6 +55,7 @@ func (s *server) coverage(w http.ResponseWriter, r *http.Request) {
 type rotateRequest struct {
 	From          int                    `json:"from"`
 	Batch         int                    `json:"batch,omitempty"`
+	Max           int                    `json:"max,omitempty"`
 	Authorization rotation.Authorization `json:"authorization"`
 }
 
@@ -69,7 +79,16 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	progress, err := s.store.Rotate(r.Context(), req.From, req.Authorization, req.Batch, nil)
+	// Bounded, always. A rotation of a large estate takes far longer than any
+	// sensible timeout, and a request that held the connection for it would
+	// report nothing until it finished and lose the report if anything blinked.
+	// The work already done survives either way — each batch commits — so the
+	// caller simply asks again.
+	max := req.Max
+	if max <= 0 || max > maxRowsPerCall {
+		max = maxRowsPerCall
+	}
+	progress, err := s.store.Rotate(r.Context(), req.From, req.Authorization, req.Batch, max, nil)
 	if err != nil {
 		// A refusal here is nearly always an approval that does not carry, and
 		// the message says which rule failed. Reported as 403 rather than 400:
