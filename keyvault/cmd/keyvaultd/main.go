@@ -13,7 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/xogtatech/keyring/core/hygiene"
+	"github.com/xogtatech/keyring/core/obs"
 	"github.com/xogtatech/keyring/core/pgschema"
 	"github.com/xogtatech/keyring/core/subjectkey"
 	"github.com/xogtatech/keyring/keyvault/api"
@@ -74,11 +75,26 @@ func main() {
 			AckEnvName+" and is time-boxed by -skip-replication-gate-for")
 	skipFor := flag.Duration("skip-replication-gate-for", time.Hour,
 		"how long the skip lasts before minting pauses again (max 12h)")
+	adminAddr := flag.String("admin-addr", "",
+		"listener for /metrics, /live and /ready; empty disables it (or ADMIN_ADDR)")
+	logLevel := flag.String("log-level", "", "debug, info, warn or error (default info, or LOG_LEVEL)")
+	logFormat := flag.String("log-format", "", "json or text (default json, or LOG_FORMAT)")
 	flag.Parse()
+
+	rt := obs.NewRuntime(obs.RuntimeConfig{
+		Service: "keyvault", LogLevel: *logLevel, LogFormat: *logFormat, AdminAddr: *adminAddr,
+	})
+	logger = rt.Log
+	slog.SetDefault(logger)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		rt.Shutdown(ctx)
+	}()
 
 	dsn := strings.TrimSpace(os.Getenv(DSNEnv))
 	if dsn == "" {
-		log.Fatalf("%s is required", DSNEnv)
+		fatalf("%s is required", DSNEnv)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -86,15 +102,15 @@ func main() {
 
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		log.Fatalf("connecting: %v", err)
+		fatalf("connecting: %v", err)
 	}
 	defer pool.Close()
 
 	if *migrate {
 		if _, err := pool.Exec(ctx, pgschema.SQL); err != nil {
-			log.Fatalf("applying schema: %v", err)
+			fatalf("applying schema: %v", err)
 		}
-		log.Print("schema applied")
+		infof("schema applied")
 		return
 	}
 
@@ -105,29 +121,29 @@ func main() {
 	// themselves for the length of a request — so it applies them too.
 	report, err := hygiene.MustApply(*devUnprotected)
 	if err != nil {
-		log.Fatalf("memory hygiene: %v", err)
+		fatalf("memory hygiene: %v", err)
 	}
-	log.Printf("memory hygiene: %s", report)
+	infof("memory hygiene: %s", report)
 
 	op, err := kekSetFrom(OperationalKEKEnv, OperationalPriorKEKEnv, *kekVersion, "operational")
 	if err != nil {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
 	restricted, err := kekSetFrom(RestrictedKEKEnv, RestrictedPriorKEKEnv, *kekVersion, "restricted")
 	if err != nil {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
 
 	classes, err := pgstore.ParseClasses(*classSpec)
 	if err != nil {
-		log.Fatalf("-retention-classes: %v", err)
+		fatalf("-retention-classes: %v", err)
 	}
 
 	store, err := pgstore.New(pgstore.Options{
 		Pool: pool, Operational: op, Restricted: restricted, Classes: classes,
 	})
 	if err != nil {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
 
 	// Whether the gate may be skipped is the database's decision, not the
@@ -136,7 +152,7 @@ func main() {
 	if *skipRepGate != "" {
 		if err := store.AuthoriseSkip(ctx, *skipRepGate,
 			os.Getenv(pgstore.AckEnv), *skipFor); err != nil {
-			log.Fatalf("%v", err)
+			fatalf("%v", err)
 		}
 	}
 
@@ -144,16 +160,16 @@ func main() {
 	// operator learns about a missing standby when they deploy and not at 2am
 	// when the nightly load stops.
 	if status, err := store.ReplicationStatus(ctx); err != nil {
-		log.Printf("warning: could not read replication status: %v", err)
+		warnf("could not read replication status: %v", err)
 	} else if status.Enforcing() {
-		log.Printf("replication: %s", status.Explain())
+		infof("replication: %s", status.Explain())
 	} else if *skipRepGate != "" {
 		until := time.Now().Add(*skipFor)
-		log.Printf("WARNING: minting without a synchronous standby until %s, because: %s",
+		warnf("minting without a synchronous standby until %s, because: %s",
 			until.Format(time.RFC3339), *skipRepGate)
-		log.Printf("WARNING: keys minted in this window are recorded as unreplicated " +
+		warnf("keys minted in this window are recorded as unreplicated " +
 			"and may not survive a failover")
-		log.Printf("replication: %s", status.Explain())
+		infof("replication: %s", status.Explain())
 
 		// Loud, and repeatedly. A warning printed once at startup is a warning
 		// nobody sees on day three of an outage.
@@ -166,10 +182,10 @@ func main() {
 					return
 				case <-t.C:
 					if remaining := time.Until(until); remaining > 0 {
-						log.Printf("WARNING: still minting unreplicated; %s left of the window",
+						warnf("still minting unreplicated; %s left of the window",
 							remaining.Round(time.Minute))
 					} else {
-						log.Printf("the unreplicated window has closed; minting is paused " +
+						infof("the unreplicated window has closed; minting is paused " +
 							"until a standby returns")
 						return
 					}
@@ -177,11 +193,11 @@ func main() {
 			}
 		}()
 	} else {
-		log.Printf("minting is PAUSED until a standby returns: %s", status.Explain())
+		infof("minting is PAUSED until a standby returns: %s", status.Explain())
 	}
 
 	if gs, err := store.GateState(ctx); err == nil && gs.HasEverEnforced {
-		log.Printf("this vault has minted under synchronous replication since %s; "+
+		infof("this vault has minted under synchronous replication since %s; "+
 			"the gate can no longer be skipped here", gs.FirstEnforcedAt.Format(time.RFC3339))
 	}
 
@@ -190,10 +206,10 @@ func main() {
 	// resolves, which is what a standby is for.
 	role, err := store.DetectRole(ctx)
 	if err != nil {
-		log.Printf("warning: could not determine this vault's role: %v", err)
+		warnf("could not determine this vault's role: %v", err)
 	}
 	if role == pgstore.RoleReadOnly {
-		log.Print("role: READ-ONLY — serving a standby. Keys already issued can be " +
+		infof("role: READ-ONLY — serving a standby. Keys already issued can be " +
 			"resolved; minting, erasure, linking and purging must go to the primary")
 	}
 
@@ -202,51 +218,58 @@ func main() {
 	start := time.Now()
 	if *buildIndex {
 		if *indexPath == "" {
-			log.Fatal("-build-index needs -index to say where to write it")
+			fatalf("-build-index needs -index to say where to write it")
 		}
 		started := time.Now()
 		n, err := store.BuildIndex(ctx, *indexPath)
 		if err != nil {
-			log.Fatalf("building index: %v", err)
+			fatalf("building index: %v", err)
 		}
 		fi, _ := os.Stat(*indexPath)
 		var size int64
 		if fi != nil {
 			size = fi.Size()
 		}
-		log.Printf("index built: %d subjects, %.1f MB, in %s",
+		infof("index built: %d subjects, %.1f MB, in %s",
 			n, float64(size)/(1<<20), time.Since(started).Round(time.Millisecond))
 		return
 	}
 
 	store.UseMappedIndex(*indexPath)
 	if err := store.LoadIndex(ctx); err != nil {
-		log.Fatalf("loading the resolve index: %v", err)
+		fatalf("loading the resolve index: %v", err)
 	}
 	live, erased, _, _ := store.IndexStats()
-	log.Printf("resolve index: %d live, %d erased, loaded in %s",
+	infof("resolve index: %d live, %d erased, loaded in %s",
 		live, erased, time.Since(start).Round(time.Millisecond))
 
 	// Keep this process's index in step with erasures made by other vault
 	// processes. Without it a second process would go on serving keys for
 	// people this one has erased — and attested to erasing.
 	go func() {
-		if err := store.Listen(ctx, log.Default()); err != nil {
-			log.Printf("listener stopped: %v", err)
+		if err := store.Listen(ctx, slog.NewLogLogger(logger.Handler(), slog.LevelInfo)); err != nil {
+			infof("listener stopped: %v", err)
 		}
 	}()
 
 	cap := os.Getenv(RestrictedCapabilityEnv)
 	if cap == "" {
-		log.Print("restricted access is disabled: /v1/link is closed on this deployment")
+		infof("restricted access is disabled: /v1/link is closed on this deployment")
+	}
+
+	rt.Ready = api.Readiness(store)
+	if err := rt.ServeAdmin(); err != nil {
+		fatalf("admin listener: %v", err)
 	}
 
 	srv := &http.Server{
 		Addr: *addr,
 		Handler: api.Routes(api.Options{
 			Store: store, RestrictedCapability: cap,
+			Logger: logger, Metrics: rt.Metrics, Tracer: rt.Tracer,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 
 	go func() {
@@ -256,12 +279,22 @@ func main() {
 		_ = srv.Shutdown(shutdown)
 	}()
 
-	log.Printf("keyring keyvault on %s (KEK version %d, retention classes %s)",
+	infof("keyring keyvault on %s (KEK version %d, retention classes %s)",
 		*addr, *kekVersion, *classSpec)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
-	log.Print("stopped")
+	infof("stopped")
+}
+
+// logger is the process logger; the request path logs through api.Options.
+var logger = slog.Default()
+
+func infof(format string, a ...any) { logger.Info(fmt.Sprintf(format, a...)) }
+func warnf(format string, a ...any) { logger.Warn(fmt.Sprintf(format, a...)) }
+func fatalf(format string, a ...any) {
+	logger.Error(fmt.Sprintf(format, a...))
+	os.Exit(1)
 }
 
 func kekFrom(env string, version int, label string) (*subjectkey.KEK, error) {

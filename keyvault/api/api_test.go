@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -91,7 +91,7 @@ func testServiceWithStore(t *testing.T) (http.Handler, *pgstore.Store) {
 	}
 	return Routes(Options{
 		Store: store, RestrictedCapability: "test-cap",
-		Logger: log.New(io.Discard, "", 0),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}), store
 }
 

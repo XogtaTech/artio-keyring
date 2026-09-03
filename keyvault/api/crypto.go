@@ -82,7 +82,7 @@ func (s *server) encrypt(w http.ResponseWriter, r *http.Request) {
 	for i, k := range keys {
 		sealed, err := envelope.Encrypt(k.DEK, k.KeyID, req.Values[i], det)
 		if err != nil {
-			s.log.Printf("encrypt: %v", err)
+			s.log.ErrorContext(r.Context(), "encrypt failed", "error", err)
 			writeErr(w, http.StatusInternalServerError, "encryption failed")
 			return
 		}
@@ -93,7 +93,9 @@ func (s *server) encrypt(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Stats["values"] = len(keys)
 	out.Stats["minted"] = minted
-	s.log.Printf("encrypt values=%d minted=%d dataset=%q", len(keys), minted, req.Dataset)
+	s.log.InfoContext(r.Context(), "encrypted", "values", len(keys), "minted", minted, "dataset", req.Dataset)
+	s.m.values.With("encrypt").Add(float64(len(keys)))
+	s.m.minted.With().Add(float64(minted))
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -144,7 +146,8 @@ func (s *server) decrypt(w http.ResponseWriter, r *http.Request) {
 		out.Values[i] = plain
 	}
 	out.Stats["values"] = len(keys)
-	s.log.Printf("decrypt values=%d", len(keys))
+	s.log.InfoContext(r.Context(), "decrypted", "values", len(keys))
+	s.m.values.With("decrypt").Add(float64(len(keys)))
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -198,6 +201,6 @@ func (s *server) writeKeyError(w http.ResponseWriter, err error) {
 		})
 		return
 	}
-	s.log.Printf("key request: %v", err)
+	s.log.Error("key request failed", "error", err)
 	writeErr(w, http.StatusInternalServerError, "key request failed")
 }

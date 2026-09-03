@@ -8,15 +8,20 @@
 package api
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/xogtatech/keyring/core/obs"
+	"github.com/xogtatech/keyring/core/obs/health"
+	"github.com/xogtatech/keyring/core/obs/metrics"
+	"github.com/xogtatech/keyring/core/obs/trace"
 	"github.com/xogtatech/keyring/keyvault/pgstore"
 )
 
@@ -29,20 +34,55 @@ type Options struct {
 	// that has not decided who may merge two people should not be merging them.
 	RestrictedCapability string
 
-	Logger *log.Logger
+	Logger *slog.Logger
+
+	// Metrics receives the vault's counters; nil means metrics.Default.
+	Metrics *metrics.Registry
+
+	// Tracer starts a server span per request. Nil still propagates ids.
+	Tracer *trace.Provider
 }
 
 type server struct {
 	store *pgstore.Store
 	cap   string
-	log   *log.Logger
+	log   *slog.Logger
+	m     *vaultMetrics
+}
+
+// vaultMetrics are the counters that matter to this product: values
+// protected and read back, keys minted and destroyed, and rotation
+// progress. Erasures are counted because an erasure is the thing the
+// product exists to evidence, and a dashboard that shows them stopping is
+// a dashboard that shows the product has stopped.
+type vaultMetrics struct {
+	values    *metrics.CounterVec // keyring_values_total{op}
+	minted    *metrics.CounterVec // keyring_keys_minted_total
+	erasures  *metrics.CounterVec // keyring_erasures_total
+	destroyed *metrics.CounterVec // keyring_keys_destroyed_total
+	rewrapped *metrics.CounterVec // keyring_keys_rewrapped_total
+	refused   *metrics.CounterVec // keyring_refusals_total{reason}
+}
+
+func newVaultMetrics(reg *metrics.Registry) *vaultMetrics {
+	return &vaultMetrics{
+		values:    reg.NewCounter("keyring_values_total", "Values encrypted and decrypted, by operation.", "op"),
+		minted:    reg.NewCounter("keyring_keys_minted_total", "Data encryption keys minted for new subjects."),
+		erasures:  reg.NewCounter("keyring_erasures_total", "Subjects erased."),
+		destroyed: reg.NewCounter("keyring_keys_destroyed_total", "Keys destroyed by erasure."),
+		rewrapped: reg.NewCounter("keyring_keys_rewrapped_total", "Keys re-wrapped onto a new KEK version by rotation."),
+		refused:   reg.NewCounter("keyring_refusals_total", "Requests refused, by reason.", "reason"),
+	}
 }
 
 // Routes returns the service's handlers.
 func Routes(o Options) http.Handler {
-	s := &server{store: o.Store, cap: o.RestrictedCapability, log: o.Logger}
+	if o.Metrics == nil {
+		o.Metrics = metrics.Default
+	}
+	s := &server{store: o.Store, cap: o.RestrictedCapability, log: o.Logger, m: newVaultMetrics(o.Metrics)}
 	if s.log == nil {
-		s.log = log.Default()
+		s.log = slog.Default()
 	}
 	mux := http.NewServeMux()
 	// Data-in endpoints, Custody's shape: the key never leaves. Decrypting is
@@ -65,7 +105,51 @@ func Routes(o Options) http.Handler {
 	})
 	mux.HandleFunc("GET /livez", s.live)
 	mux.HandleFunc("GET /readyz", s.ready)
-	return mux
+	// The same two under the names an orchestrator's convention expects.
+	mux.Handle("GET /live", health.Live())
+	mux.HandleFunc("GET /ready", s.ready)
+
+	// A request id, a server span and the request metrics on every route,
+	// including the ones a caller reaches without a capability.
+	return obs.Middleware(mux, obs.Options{
+		Metrics:   metrics.NewHTTP(o.Metrics),
+		Tracer:    o.Tracer,
+		RequestID: true,
+	})
+}
+
+// Readiness returns the component checks for the admin listener. The
+// detailed body stays on /readyz; this reports the same conditions as
+// named components.
+func Readiness(store *pgstore.Store) *health.Checker {
+	c := health.New()
+	c.Add("index", func(context.Context) error {
+		if !store.IndexLoaded() {
+			return errors.New("the resolve index has not loaded")
+		}
+		return nil
+	})
+	c.Add("database", func(ctx context.Context) error {
+		_, err := store.Coverage(ctx)
+		return err
+	})
+	c.Add("kek_coverage", func(ctx context.Context) error {
+		coverage, err := store.Coverage(ctx)
+		if err != nil {
+			return err
+		}
+		held := map[int]bool{}
+		for _, v := range store.UnwrappableVersions() {
+			held[v] = true
+		}
+		for v, n := range coverage.ByVersion {
+			if n > 0 && !held[v] {
+				return errors.New("keys exist under a KEK version this vault was not given")
+			}
+		}
+		return nil
+	})
+	return c
 }
 
 func (s *server) restricted(h http.HandlerFunc) http.HandlerFunc {
@@ -76,6 +160,7 @@ func (s *server) restricted(h http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if r.Header.Get("x-restricted-capability") != s.cap {
+			s.m.refused.With("capability").Inc()
 			writeErr(w, http.StatusForbidden, "restricted capability required")
 			return
 		}
@@ -91,7 +176,7 @@ func (s *server) subject(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.store.Subject(r.Context(), subject)
 	if err != nil {
-		s.log.Printf("subject: %v", err)
+		s.log.ErrorContext(r.Context(), "subject lookup failed", "error", err)
 		writeErr(w, http.StatusInternalServerError, "lookup failed")
 		return
 	}
@@ -129,12 +214,12 @@ func (s *server) link(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
-		s.log.Printf("link: %v", err)
+		s.log.ErrorContext(r.Context(), "link failed", "error", err)
 		writeErr(w, http.StatusInternalServerError, "link failed")
 		return
 	}
-	s.log.Printf("link subject=%q master=%q authority=%q reference=%q",
-		req.Subject, req.Master, req.Authority, req.Reference)
+	s.log.InfoContext(r.Context(), "linked",
+		"subject", req.Subject, "master", req.Master, "authority", req.Authority, "reference", req.Reference)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"subject": req.Subject, "master": req.Master, "group": group,
 		"note": "Existing ciphertext is unchanged. New data mints under the master's " +
@@ -177,12 +262,15 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.log.Printf("erase: %v", err)
+		s.log.ErrorContext(r.Context(), "erase failed", "error", err)
 		writeErr(w, http.StatusInternalServerError, "erase failed")
 		return
 	}
-	s.log.Printf("erase subject=%q identities=%d keys=%d datasets=%v reason=%q",
-		att.Subject, len(att.Identities), len(att.KeysDestroyed), att.Datasets, att.Reason)
+	s.log.InfoContext(r.Context(), "erased",
+		"subject", att.Subject, "identities", len(att.Identities), "keys", len(att.KeysDestroyed),
+		"datasets", att.Datasets, "reason", att.Reason)
+	s.m.erasures.With().Inc()
+	s.m.destroyed.With().Add(float64(len(att.KeysDestroyed)))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"subject":            att.Subject,
 		"canonical":          att.Canonical,
@@ -253,7 +341,7 @@ func (s *server) holds(w http.ResponseWriter, r *http.Request) {
 	}
 	hs, err := s.store.Holds(r.Context(), within)
 	if err != nil {
-		s.log.Printf("holds: %v", err)
+		s.log.ErrorContext(r.Context(), "holds failed", "error", err)
 		writeErr(w, http.StatusInternalServerError, "reading holds failed")
 		return
 	}
@@ -287,14 +375,15 @@ func (s *server) investigate(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.log.Printf("investigate: %v", err)
+		s.log.ErrorContext(r.Context(), "investigation failed", "error", err)
 		writeErr(w, http.StatusInternalServerError, "investigation failed")
 		return
 	}
 	// Logged as well as recorded in the database, because this is the one
 	// operation that recovers data a person asked to have erased.
-	s.log.Printf("INVESTIGATION subject=%q key=%q authority=%q reference=%q class=%q",
-		inv.Subject, inv.KeyID, req.Authority, req.Reference, inv.Class)
+	s.log.WarnContext(r.Context(), "INVESTIGATION recovered an erased key",
+		"subject", inv.Subject, "key", inv.KeyID, "authority", req.Authority,
+		"reference", req.Reference, "class", inv.Class)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"subject": inv.Subject, "canonical": inv.Canonical, "key_id": inv.KeyID,
 		"class": inv.Class, "key": base64.StdEncoding.EncodeToString(inv.DEK),
@@ -326,7 +415,7 @@ func (s *server) purge(w http.ResponseWriter, r *http.Request) {
 		case strings.Contains(err.Error(), "reason is required"):
 			writeErr(w, http.StatusBadRequest, err.Error())
 		default:
-			s.log.Printf("purge: %v", err)
+			s.log.ErrorContext(r.Context(), "purge failed", "error", err)
 			writeErr(w, http.StatusInternalServerError, "purge failed")
 		}
 		return
@@ -337,8 +426,8 @@ func (s *server) purge(w http.ResponseWriter, r *http.Request) {
 			"subject": p.Subject, "class": p.Class,
 			"expires_at": p.ExpiresAt.Format(time.RFC3339), "early": p.Early,
 		})
-		s.log.Printf("PURGE subject=%q class=%q early=%v reason=%q",
-			p.Subject, p.Class, p.Early, req.Reason)
+		s.log.WarnContext(r.Context(), "PURGE",
+			"subject", p.Subject, "class", p.Class, "early", p.Early, "reason", req.Reason)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"purged": out, "count": len(out)})
 }

@@ -376,3 +376,20 @@ buys, and it does not require giving away the right to resell it.
 
 All intellectual property rights are owned by Xogta Technologies Limited. See
 [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Observability
+
+keyvaultd logs JSON to stderr with a `request_id` on every line — and a
+`trace_id` when `OTEL_EXPORTER_OTLP_ENDPOINT` is set — and echoes the id
+to callers so a client can hand it to an investigator. `-admin-addr`
+opens a listener with `/metrics`, `/live` and `/ready`; `/ready` names
+the component (`index`, `database`, `kek_coverage`) that keeps the vault
+out of rotation, while `/readyz` on the API keeps its fuller report. The
+API also answers `/live` and `/ready` under those names.
+
+The counters are the product's own: `keyring_values_total` by operation,
+`keyring_keys_minted_total`, `keyring_erasures_total`,
+`keyring_keys_destroyed_total`, `keyring_keys_rewrapped_total` and
+`keyring_refusals_total` by reason, alongside the request metrics by route.
+`core/obs` is a dependency-free copy of `snook/snook-obs`; the stack that
+receives all of it is `snook/deploy/observability`.

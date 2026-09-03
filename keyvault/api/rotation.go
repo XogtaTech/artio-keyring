@@ -38,7 +38,7 @@ type coverageResponse struct {
 func (s *server) coverage(w http.ResponseWriter, r *http.Request) {
 	got, err := s.store.Coverage(r.Context())
 	if err != nil {
-		s.log.Printf("coverage: %v", err)
+		s.log.ErrorContext(r.Context(), "coverage failed", "error", err)
 		writeErr(w, http.StatusInternalServerError, "could not read key coverage")
 		return
 	}
@@ -93,15 +93,18 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 		// A refusal here is nearly always an approval that does not carry, and
 		// the message says which rule failed. Reported as 403 rather than 400:
 		// the request was well formed and was not permitted.
-		s.log.Printf("rotate from %d: %v", req.From, err)
+		s.log.WarnContext(r.Context(), "rotation refused", "from", req.From, "error", err)
+		s.m.refused.With("rotation").Inc()
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error":     err.Error(),
 			"rewrapped": progress.Rewrapped,
 		})
 		return
 	}
-	s.log.Printf("rotated %d keys from version %d to %d in %s",
-		progress.Rewrapped, progress.From, progress.To, progress.Elapsed)
+	s.log.InfoContext(r.Context(), "rotated",
+		"rewrapped", progress.Rewrapped, "from", progress.From, "to", progress.To,
+		"remaining", progress.Remaining, "elapsed", progress.Elapsed)
+	s.m.rewrapped.With().Add(float64(progress.Rewrapped))
 	writeJSON(w, http.StatusOK, rotateResponse{
 		From: progress.From, To: progress.To,
 		Rewrapped: progress.Rewrapped, Remaining: progress.Remaining,
