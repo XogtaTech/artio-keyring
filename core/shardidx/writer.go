@@ -46,26 +46,31 @@ type placed struct {
 // for the length of a rebuild. The alternative — buffering every wrapped DEK in
 // memory to sort them — is the thing this package exists to avoid.
 type Writer struct {
-	path    string
-	tmp     *os.File
-	buf     *bufio.Writer
-	placed  []placed
-	offset  uint64
-	vaultID [16]byte
-	seen    map[[HashLen]byte]bool
+	path      string
+	tmp       *os.File
+	buf       *bufio.Writer
+	placed    []placed
+	offset    uint64
+	vaultID   [16]byte
+	watermark int64
+	seen      map[[HashLen]byte]bool
 }
 
-// Create starts an index at path. vaultID binds the file to the database it was
-// built from, so an index left behind by a replaced vault is refused rather
-// than served.
-func Create(path string, vaultID [16]byte) (*Writer, error) {
+// Create starts an index at path.
+//
+// vaultID binds the file to the database it was built from, so an index left
+// behind by a replaced vault is refused rather than served. watermark is the
+// instant the build read that database: everything after it belongs to the
+// delta, and a reader that does not know where the file stops cannot know what
+// it is missing.
+func Create(path string, vaultID [16]byte, watermark int64) (*Writer, error) {
 	tmp, err := os.CreateTemp(dirOf(path), ".shardidx-blob-*")
 	if err != nil {
 		return nil, fmt.Errorf("shardidx: temp: %w", err)
 	}
 	return &Writer{
 		path: path, tmp: tmp, buf: bufio.NewWriterSize(tmp, 1<<20),
-		vaultID: vaultID, seen: map[[HashLen]byte]bool{},
+		vaultID: vaultID, watermark: watermark, seen: map[[HashLen]byte]bool{},
 	}, nil
 }
 
@@ -125,7 +130,8 @@ func (w *Writer) Close() error {
 
 	blobStart := uint64(HeaderLen + len(w.placed)*EntryLen)
 	h := header{
-		Count: uint64(len(w.placed)), BlobOffset: blobStart, VaultID: w.vaultID,
+		Count: uint64(len(w.placed)), BlobOffset: blobStart,
+		VaultID: w.vaultID, Watermark: w.watermark,
 	}
 	if _, err := bw.Write(h.marshal()); err != nil {
 		return fmt.Errorf("shardidx: header: %w", err)

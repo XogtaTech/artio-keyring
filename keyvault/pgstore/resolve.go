@@ -15,6 +15,13 @@ import (
 // erasure into a lookup miss.
 var ErrUnknownSubject = errors.New("pgstore: no key for this subject")
 
+// subjectRow is what the table holds for one subject.
+type subjectRow struct {
+	canonical string
+	keyID     string
+	wrapped   []byte
+}
+
 // Resolve returns the keys for subjects that already exist, minting nothing.
 //
 // Decryption resolves; it never mints. A read-back of a subject this vault has
@@ -22,59 +29,52 @@ var ErrUnknownSubject = errors.New("pgstore: no key for this subject")
 // minting on a read path would quietly manufacture the very thing an erasure
 // destroyed.
 //
-// Served from the in-memory index, so a resolve costs no round trip. The
-// unwrap binds to the canonical id rather than the subject, matching how the
-// key was wrapped: linked identities share one key, and it is the group that
-// names it.
+// The index is consulted first, but only for what it holds: whether a subject
+// was erased. That refusal has to be immediate and authoritative — an erased
+// subject must not be answered while a query is in flight — and it is the one
+// question the index can settle alone. The key material comes from the row,
+// because the index deliberately does not carry it: nobody looks a subject up
+// by its wrapped DEK, so caching key material would buy a round trip and put
+// every key in the estate into a file that is backed up like ordinary data.
 //
 // The returned DEKs are live key material. The caller must Zero them.
 func (s *Store) Resolve(ctx context.Context, subjects []string) ([]Key, error) {
-	// An index miss is not proof of absence. The index is loaded at startup and
-	// kept current by notification, so a subject minted since — by this vault or
-	// by another writing to the same database — may not be in it yet. Treating a
-	// miss as "no such subject" would refuse to open data this vault really did
-	// protect, so a miss falls through to the table and only then decides.
-	missing := make([]string, 0)
+	distinct := make([]string, 0, len(subjects))
+	seen := make(map[string]struct{}, len(subjects))
 	for _, subject := range subjects {
-		if _, _, found, gone := s.index.Lookup(subject); !found && !gone {
-			missing = append(missing, subject)
+		if _, at, _, gone := s.index.Lookup(subject); gone {
+			return nil, &ErrShredded{Subject: subject, ShreddedAt: at}
 		}
-	}
-	fallback := map[string]indexEntry{}
-	shreddedAt := map[string]time.Time{}
-	if len(missing) > 0 {
-		var err error
-		if fallback, shreddedAt, err = s.lookupSubjects(ctx, missing); err != nil {
-			return nil, err
+		if _, dup := seen[subject]; dup {
+			continue
 		}
+		seen[subject] = struct{}{}
+		distinct = append(distinct, subject)
 	}
 
-	out := make([]Key, len(subjects))
+	live, erased, err := s.lookupSubjects(ctx, distinct)
+	if err != nil {
+		return nil, err
+	}
+
 	unwrapped := map[string][]byte{}
+	out := make([]Key, len(subjects))
 	for i, subject := range subjects {
-		e, erasedAt, found, gone := s.index.Lookup(subject)
-		if !found && !gone {
-			if at, was := shreddedAt[subject]; was {
-				gone, erasedAt = true, at
-			} else if fe, ok := fallback[subject]; ok {
-				e, found = fe, true
-			}
+		if at, was := erased[subject]; was {
+			return nil, &ErrShredded{Subject: subject, ShreddedAt: at}
 		}
-		if gone {
-			return nil, &ErrShredded{Subject: subject, ShreddedAt: erasedAt}
-		}
-		if !found {
+		row, ok := live[subject]
+		if !ok {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownSubject, subject)
 		}
-		dek, done := unwrapped[e.canonical]
+		dek, done := unwrapped[row.canonical]
 		if !done {
-			var err error
-			if dek, err = s.op.Unwrap(e.canonical, e.wrapped); err != nil {
-				return nil, fmt.Errorf("pgstore: unwrapping key for %s: %w", e.canonical, err)
+			if dek, err = s.op.Unwrap(row.canonical, row.wrapped); err != nil {
+				return nil, fmt.Errorf("pgstore: unwrapping key for %s: %w", row.canonical, err)
 			}
-			unwrapped[e.canonical] = dek
+			unwrapped[row.canonical] = dek
 		}
-		out[i] = Key{Subject: subject, KeyID: e.keyID, DEK: dek}
+		out[i] = Key{Subject: subject, KeyID: row.keyID, DEK: dek}
 	}
 	return out, nil
 }
@@ -99,13 +99,16 @@ func Zero(keys []Key) {
 	}
 }
 
-// lookupSubjects reads subjects the index did not have, returning what each one
-// is: a live entry, or the moment it was erased.
+// lookupSubjects reads what the table holds for these subjects: the live ones
+// with their key material, and the moment each erased one was destroyed.
 func (s *Store) lookupSubjects(ctx context.Context, subjects []string) (
-	map[string]indexEntry, map[string]time.Time, error,
+	map[string]subjectRow, map[string]time.Time, error,
 ) {
-	live := map[string]indexEntry{}
+	live := map[string]subjectRow{}
 	erased := map[string]time.Time{}
+	if len(subjects) == 0 {
+		return live, erased, nil
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT subject_id, canonical_id, key_id, dek_ct, shredded_at
 		  FROM subject WHERE subject_id = ANY($1)`, subjects)
@@ -114,8 +117,8 @@ func (s *Store) lookupSubjects(ctx context.Context, subjects []string) (
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id string
-		var canonical, keyID *string
+		var id, canonical string
+		var keyID *string
 		var ct []byte
 		var at *time.Time
 		if err := rows.Scan(&id, &canonical, &keyID, &ct, &at); err != nil {
@@ -126,16 +129,13 @@ func (s *Store) lookupSubjects(ctx context.Context, subjects []string) (
 			continue
 		}
 		if ct == nil {
-			continue // no key: an erased row whose tombstone is the null dek
+			continue // live, but holds no key of its own: an alias or a master
 		}
-		e := indexEntry{canonical: id, wrapped: ct}
-		if canonical != nil {
-			e.canonical = *canonical
-		}
+		r := subjectRow{canonical: canonical, wrapped: ct}
 		if keyID != nil {
-			e.keyID = *keyID
+			r.keyID = *keyID
 		}
-		live[id] = e
+		live[id] = r
 	}
 	return live, erased, rows.Err()
 }

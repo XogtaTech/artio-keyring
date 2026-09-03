@@ -15,7 +15,7 @@ func build(t *testing.T, n int) (*Reader, []Entry) {
 	var vid [16]byte
 	copy(vid[:], "vault-0000000001")
 
-	w, err := Create(path, vid)
+	w, err := Create(path, vid, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestAnEmptyIndexAnswersNothing(t *testing.T) {
 
 func TestADuplicateSubjectIsRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index")
-	w, err := Create(path, [16]byte{})
+	w, err := Create(path, [16]byte{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestAForeignOrTruncatedFileIsRefused(t *testing.T) {
 	}
 
 	path := filepath.Join(dir, "index")
-	w, _ := Create(path, [16]byte{})
+	w, _ := Create(path, [16]byte{}, 0)
 	for i := 0; i < 10; i++ {
 		_ = w.Add(Entry{Subject: fmt.Sprintf("cust:%d", i), Canonical: "MC:0"})
 	}
@@ -189,7 +189,7 @@ func TestTheEntryCannotCarryKeyMaterial(t *testing.T) {
 func TestTheFileHoldsNoSecretTheCallerSupplied(t *testing.T) {
 	const secret = "THIS-WOULD-BE-A-WRAPPED-DEK"
 	path := filepath.Join(t.TempDir(), "index")
-	w, err := Create(path, [16]byte{})
+	w, err := Create(path, [16]byte{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

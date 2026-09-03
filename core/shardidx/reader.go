@@ -13,11 +13,12 @@ import (
 // What is resident: the sparse hashes, and whatever pages the kernel has
 // decided to keep. Not the entries, and not the wrapped keys.
 type Reader struct {
-	f       *os.File
-	data    []byte
-	count   int
-	blobOff uint64
-	vaultID [16]byte
+	f         *os.File
+	data      []byte
+	count     int
+	blobOff   uint64
+	vaultID   [16]byte
+	watermark int64
 
 	// sparse holds every SparseStride-th hash, in RAM. Searching it costs no
 	// page fault and narrows the mapped search to one stride.
@@ -49,6 +50,7 @@ func Open(path string) (*Reader, error) {
 	r.count = int(binary.LittleEndian.Uint64(data[8:16]))
 	r.blobOff = binary.LittleEndian.Uint64(data[16:24])
 	copy(r.vaultID[:], data[24:40])
+	r.watermark = int64(binary.LittleEndian.Uint64(data[40:48]))
 
 	need := uint64(HeaderLen + r.count*EntryLen)
 	if r.blobOff < need || uint64(len(data)) < r.blobOff {
@@ -86,6 +88,10 @@ func (r *Reader) Count() int { return r.count }
 
 // VaultID is the database this index was built from.
 func (r *Reader) VaultID() [16]byte { return r.vaultID }
+
+// Watermark is where this file stops. Everything created after it belongs to
+// the delta the caller consults alongside it.
+func (r *Reader) Watermark() int64 { return r.watermark }
 
 // Lookup answers a subject, or reports that this index does not hold it.
 //

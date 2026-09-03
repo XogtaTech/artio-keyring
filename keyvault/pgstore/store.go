@@ -76,6 +76,15 @@ type Options struct {
 // to claim a subject is absent.
 func (s *Store) LoadIndex(ctx context.Context) error { return s.index.Load(ctx, s) }
 
+// UseMappedIndex points the store's index at a built file before it is loaded.
+// An empty path keeps every subject in the heap, which is what a vault that has
+// never built one does.
+func (s *Store) UseMappedIndex(path string) { s.index.UseMappedFile(path) }
+
+// IndexCoverage reports how many subjects the built file covers and how many
+// the delta carries on top of it.
+func (s *Store) IndexCoverage() (mapped, delta int) { return s.index.Mapped() }
+
 // IndexStats reports the index's size and how much traffic it absorbs.
 func (s *Store) IndexStats() (live, erased int, hits, misses uint64) {
 	return s.index.Stats()
@@ -236,18 +245,21 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 				continue
 			}
 			seen[sub] = struct{}{}
-			e, at, found, gone := s.index.Lookup(sub)
-			switch {
-			case gone:
+			// The index answers whether a subject was erased, and that is
+			// the answer worth having without a query: an erased subject
+			// must be refused rather than minted for, and refusing it early
+			// keeps a nightly load from re-asking on every batch.
+			//
+			// A live subject still goes to the table. The index holds
+			// identifiers rather than key material, deliberately, so the
+			// wrapped DEK is read from the row it lives in.
+			_, at, _, gone := s.index.Lookup(sub)
+			if gone {
 				shredded[sub] = at
 				canonical[sub] = sub
-			case found && e.wrapped != nil:
-				canonical[sub] = e.canonical
-				wrapped[e.canonical] = e.wrapped
-				keyIDs[e.canonical] = e.keyID
-			default:
-				ask = append(ask, sub)
+				continue
 			}
+			ask = append(ask, sub)
 		}
 		if len(ask) > 0 {
 			s.index.miss()
@@ -382,8 +394,8 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 			return nil, err
 		}
 		for i, a := range aliases {
-			if e, _, ok, gone := s.index.Lookup(aliasTargets[i]); ok && !gone {
-				s.index.Note(a, aliasTargets[i], e.keyID, e.wrapped)
+			if _, _, ok, gone := s.index.Lookup(aliasTargets[i]); ok && !gone {
+				s.index.Note(a, aliasTargets[i])
 			}
 		}
 	}
@@ -568,7 +580,7 @@ func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 		}
 		wrapped[id], keyIDs[id] = ct, keyID
 		fresh[id] = keyID == mine[id]
-		s.index.Note(id, id, keyID, ct)
+		s.index.Note(id, id)
 	}
 	return rows.Err()
 }

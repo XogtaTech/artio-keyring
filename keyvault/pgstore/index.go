@@ -2,9 +2,13 @@ package pgstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"os"
 	"sync"
 	"time"
+
+	"github.com/xogtatech/keyring/core/shardidx"
 )
 
 // Index answers "does this subject already hold a key" without going to the
@@ -26,8 +30,18 @@ import (
 type Index struct {
 	mu sync.RWMutex
 
-	// live maps a subject to the key material the database holds for it.
-	live map[string]indexEntry
+	// mapped is the built index: every subject the database held when it was
+	// written, as identifiers on disk. Nil when no file has been built, in
+	// which case delta carries everything.
+	mapped *shardidx.Reader
+
+	// delta is what the mapped file does not cover — subjects created after
+	// its watermark, and everything minted since this process started.
+	//
+	// A correctness dependency rather than a cache, in Custody's phrase: a
+	// lookup that answers "absent" for a subject minted seconds ago does not
+	// merely miss, it mints a second key for someone who already has one.
+	delta map[string]string
 
 	// erased is the tombstone layer. Separate from live rather than an absence
 	// from it, because absence means "ask the database" and erasure means
@@ -49,18 +63,34 @@ type Index struct {
 	// vaultID is the database this index was built from.
 	vaultID string
 
-	hits, misses uint64
-}
+	// path is where the built file lives, empty when none is configured.
+	path string
 
-type indexEntry struct {
-	canonical string
-	keyID     string
-	wrapped   []byte
+	hits, misses uint64
 }
 
 // NewIndex returns an index that has not been loaded, and so claims nothing.
 func NewIndex() *Index {
-	return &Index{live: map[string]indexEntry{}, erased: map[string]time.Time{}}
+	return &Index{delta: map[string]string{}, erased: map[string]time.Time{}}
+}
+
+// UseMappedFile points the index at a built file. Called before Load; an empty
+// path keeps everything in the delta, which is what a vault that has never
+// built one does.
+func (ix *Index) UseMappedFile(path string) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.path = path
+}
+
+// vaultMarker is how a vault id is written into a built file: a fixed 16 bytes
+// so the header stays fixed width, and a digest so the file does not carry the
+// identifier itself.
+func vaultMarker(vaultID string) [16]byte {
+	sum := sha256.Sum256([]byte(vaultID))
+	var m [16]byte
+	copy(m[:], sum[:16])
+	return m
 }
 
 // Load rebuilds the index from the database.
@@ -82,46 +112,97 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 		return fmt.Errorf("pgstore: reading vault identity: %w", err)
 	}
 
-	rows, err := s.pool.Query(ctx, `
-		SELECT subject_id, canonical_id, key_id, dek_ct, shredded_at FROM subject`)
-	if err != nil {
-		return fmt.Errorf("pgstore: loading index: %w", err)
-	}
-	defer rows.Close()
+	// The built file, if there is one. A file from another database is refused
+	// rather than served: it would answer confidently about subjects that do
+	// not exist here.
+	ix.mu.RLock()
+	path := ix.path
+	ix.mu.RUnlock()
 
-	live := make(map[string]indexEntry, 1<<20)
+	var mapped *shardidx.Reader
+	watermark := time.Unix(0, 0).UTC()
+	if path != "" {
+		r, err := shardidx.Open(path)
+		switch {
+		case os.IsNotExist(err):
+			// Not built yet. Everything goes in the delta, which is correct
+			// and only costs memory.
+		case err != nil:
+			return fmt.Errorf("pgstore: opening mapped index: %w", err)
+		default:
+			if r.VaultID() != vaultMarker(vaultID) {
+				r.Close()
+				return fmt.Errorf(
+					"pgstore: %s was built from a different database; rebuild it", path)
+			}
+			mapped = r
+			watermark = time.Unix(0, r.Watermark()).UTC()
+		}
+	}
+
+	// Two scans, and neither reads key material. Tombstones in full, because
+	// an erasure must be authoritative however old it is; live subjects only
+	// past the watermark, because the file covers the rest.
 	erased := map[string]time.Time{}
+	rows, err := s.pool.Query(ctx,
+		`SELECT subject_id, shredded_at FROM subject WHERE shredded_at IS NOT NULL`)
+	if err != nil {
+		return fmt.Errorf("pgstore: loading tombstones: %w", err)
+	}
+	for rows.Next() {
+		var id string
+		var at time.Time
+		if err := rows.Scan(&id, &at); err != nil {
+			rows.Close()
+			return fmt.Errorf("pgstore: scanning tombstone: %w", err)
+		}
+		erased[id] = at
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	delta := map[string]string{}
+	rows, err = s.pool.Query(ctx, `
+		SELECT subject_id, canonical_id FROM subject
+		 WHERE shredded_at IS NULL AND created_at > $1`, watermark)
+	if err != nil {
+		return fmt.Errorf("pgstore: loading delta: %w", err)
+	}
 	for rows.Next() {
 		var id, canon string
-		var keyID *string
-		var ct []byte
-		var at *time.Time
-		if err := rows.Scan(&id, &canon, &keyID, &ct, &at); err != nil {
-			return fmt.Errorf("pgstore: scanning index: %w", err)
+		if err := rows.Scan(&id, &canon); err != nil {
+			rows.Close()
+			return fmt.Errorf("pgstore: scanning delta: %w", err)
 		}
-		if at != nil {
-			erased[id] = *at
-			continue
-		}
-		e := indexEntry{canonical: canon}
-		if keyID != nil {
-			e.keyID = *keyID
-		}
-		if ct != nil {
-			e.wrapped = ct
-		}
-		live[id] = e
+		delta[id] = canon
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
 
 	ix.mu.Lock()
-	ix.live, ix.erased, ix.loaded = live, erased, true
+	if ix.mapped != nil {
+		ix.mapped.Close()
+	}
+	ix.mapped, ix.delta, ix.erased, ix.loaded = mapped, delta, erased, true
 	ix.syncedTo = loadedAt
 	ix.vaultID = vaultID
 	ix.mu.Unlock()
 	return nil
+}
+
+// Mapped reports how many subjects the built file covers, and how many the
+// delta carries on top of it.
+func (ix *Index) Mapped() (mapped, delta int) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	if ix.mapped != nil {
+		mapped = ix.mapped.Count()
+	}
+	return mapped, len(ix.delta)
 }
 
 // SyncedTo reports how far this index is known to be current.
@@ -155,7 +236,7 @@ func (ix *Index) Invalidate() {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.loaded = false
-	ix.live = map[string]indexEntry{}
+	ix.delta = map[string]string{}
 	ix.erased = map[string]time.Time{}
 	ix.vaultID = ""
 }
@@ -173,25 +254,30 @@ func (ix *Index) Loaded() bool {
 // found=false means "ask the database", never "this subject is new" — the
 // caller must not treat it as a licence to mint without the upsert that makes
 // minting safe anyway.
-func (ix *Index) Lookup(subject string) (e indexEntry, erasedAt time.Time, found, gone bool) {
+func (ix *Index) Lookup(subject string) (canonical string, erasedAt time.Time, found, gone bool) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	if !ix.loaded {
-		return indexEntry{}, time.Time{}, false, false
-	}
 	if at, ok := ix.erased[subject]; ok {
-		return indexEntry{}, at, true, true
+		return "", at, false, true
 	}
-	e, ok := ix.live[subject]
-	return e, time.Time{}, ok, false
+	if c, ok := ix.delta[subject]; ok {
+		return c, time.Time{}, true, false
+	}
+	if ix.mapped != nil {
+		if e, ok := ix.mapped.Lookup(subject); ok {
+			return e.Canonical, time.Time{}, true, false
+		}
+	}
+	return "", time.Time{}, false, false
 }
 
-// Note records a subject the database now holds.
-func (ix *Index) Note(subject, canonical, keyID string, wrapped []byte) {
+// Note records a subject the vault has just minted or resolved. Identifiers
+// only: the key it holds is read from the row when it is needed.
+func (ix *Index) Note(subject, canonical string) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	delete(ix.erased, subject)
-	ix.live[subject] = indexEntry{canonical: canonical, keyID: keyID, wrapped: wrapped}
+	ix.delta[subject] = canonical
 }
 
 // NoteErased tombstones every identifier in an erased group.
@@ -203,7 +289,7 @@ func (ix *Index) NoteErased(subjects []string, at time.Time) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	for _, s := range subjects {
-		delete(ix.live, s)
+		delete(ix.delta, s)
 		ix.erased[s] = at
 	}
 }
@@ -216,7 +302,7 @@ func (ix *Index) Forget(subjects []string) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	for _, s := range subjects {
-		delete(ix.live, s)
+		delete(ix.delta, s)
 	}
 }
 
@@ -224,8 +310,18 @@ func (ix *Index) Forget(subjects []string) {
 func (ix *Index) Stats() (live, erased int, hits, misses uint64) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	return len(ix.live), len(ix.erased), ix.hits, ix.misses
+	return ix.liveCount(), len(ix.erased), ix.hits, ix.misses
 }
 
 func (ix *Index) hit()  { ix.mu.Lock(); ix.hits++; ix.mu.Unlock() }
 func (ix *Index) miss() { ix.mu.Lock(); ix.misses++; ix.mu.Unlock() }
+
+// liveCount is how many subjects the index can answer for: the built file plus
+// whatever the delta carries on top of it. Called with the lock held.
+func (ix *Index) liveCount() int {
+	n := len(ix.delta)
+	if ix.mapped != nil {
+		n += ix.mapped.Count()
+	}
+	return n
+}

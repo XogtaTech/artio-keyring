@@ -64,7 +64,7 @@ func TestMappedIndexHoldsFarLessHeapThanTheMap(t *testing.T) {
 
 	// The mapped index.
 	path := filepath.Join(t.TempDir(), "index")
-	w, err := Create(path, [16]byte{})
+	w, err := Create(path, [16]byte{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

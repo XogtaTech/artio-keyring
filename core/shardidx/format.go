@@ -75,6 +75,14 @@ type header struct {
 	Count      uint64 // entries
 	BlobOffset uint64 // where the blob region begins
 	VaultID    [16]byte
+
+	// Watermark is the instant the build read the database, in Unix
+	// nanoseconds. Everything created at or before it is in this file;
+	// everything after must come from the delta. Without it a reader cannot
+	// know what it is missing, and a lookup that answers "absent" for a
+	// subject minted since the build would mint a second key for someone who
+	// already has one.
+	Watermark int64
 }
 
 func (h header) marshal() []byte {
@@ -83,5 +91,6 @@ func (h header) marshal() []byte {
 	binary.LittleEndian.PutUint64(b[8:16], h.Count)
 	binary.LittleEndian.PutUint64(b[16:24], h.BlobOffset)
 	copy(b[24:40], h.VaultID[:])
+	binary.LittleEndian.PutUint64(b[40:48], uint64(h.Watermark))
 	return b
 }
