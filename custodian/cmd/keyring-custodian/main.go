@@ -1,0 +1,514 @@
+// keyring-custodian is the operator's side of an erasure.
+//
+// It is a separate binary from the vault because the people who run it are not
+// the people who run that: a custodian acts on a legal instruction — a deletion
+// request, a retention schedule, an investigation authority — and the record of
+// what they did has to be independent of the service that did it.
+//
+// Every command that changes something writes evidence to a file before it
+// reports success, and refuses to overwrite one that exists.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	EndpointEnv   = "KEYRING_URI"
+	CapabilityEnv = "KEYRING_RESTRICTED_CAPABILITY"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(os.Getenv(EndpointEnv)), "/")
+	if endpoint == "" {
+		fmt.Fprintf(os.Stderr, "%s is required\n", EndpointEnv)
+		os.Exit(2)
+	}
+	c := &client{
+		endpoint: endpoint,
+		cap:      os.Getenv(CapabilityEnv),
+		http:     &http.Client{Timeout: 30 * time.Second},
+	}
+
+	var code int
+	switch os.Args[1] {
+	case "status":
+		code = cmdStatus(c, os.Args[2:])
+	case "erase":
+		code = cmdErase(c, os.Args[2:])
+	case "link":
+		code = cmdLink(c, os.Args[2:])
+	case "due":
+		code = cmdDue(c, os.Args[2:])
+	case "investigate":
+		code = cmdInvestigate(c, os.Args[2:])
+	case "sweep":
+		code = cmdSweep(c, os.Args[2:])
+	case "rotation":
+		code = cmdRotation(c, os.Args[2:])
+	case "rotate":
+		code = cmdRotate(c, os.Args[2:])
+	case "-h", "--help", "help":
+		usage()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", os.Args[1])
+		usage()
+		code = 2
+	}
+	os.Exit(code)
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `keyring-custodian — the operator's side of an erasure
+
+  status       what is known about a person, changing nothing
+  erase        destroy operational access to a person's data
+  link         record that MDM resolved a subject to a master identity
+  due          retained copies whose obligation is expiring
+  investigate  read a retained copy under a named authority
+  sweep        purge retained copies whose obligation has expired
+  rotation     which KEK version the estate's keys sit under
+  rotate       move keys onto the current KEK, given an approved authorization
+
+Environment:
+  KEYRING_URI                      vault endpoint (required)
+  KEYRING_RESTRICTED_CAPABILITY    credential for identity operations
+
+A rotation is approved before it runs. Propose it as a pull request, and once
+that has merged with the reviews your branch protection requires, hand the
+record of it to the vault:
+
+  keyring-custodian rotate -from 1 -authorization approved.json
+`)
+}
+
+func cmdStatus(c *client, args []string) int {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	subject := fs.String("subject", "", "namespaced subject, e.g. mainframe:400")
+	_ = fs.Parse(args)
+	if *subject == "" {
+		fmt.Fprintln(os.Stderr, "-subject is required")
+		return 2
+	}
+
+	// A read, and only a read. This is a GET against an endpoint that exists
+	// precisely so that asking the question cannot answer it: the first
+	// implementation probed by requesting a key, which minted on a miss, so
+	// asking about someone who had never appeared in a load created them and
+	// then reported them live.
+	body, code, err := c.do(http.MethodGet,
+		"/v1/subject?subject="+url.QueryEscape(*subject), nil, false)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if code != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "vault returned %d\n", code)
+		return 1
+	}
+
+	switch body["state"] {
+	case "live":
+		fmt.Printf("%s: live — operational key available\n", *subject)
+	case "erased":
+		fmt.Printf("%s: erased — operational key destroyed", *subject)
+		if at, ok := body["erased_at"].(string); ok {
+			fmt.Printf(" at %s", at)
+		}
+		fmt.Println()
+	default:
+		// Distinct from live, and the distinction is the point: this person
+		// holds no key here, and asking did not give them one.
+		fmt.Printf("%s: unknown — no key has ever been issued\n", *subject)
+	}
+	if canon, ok := body["canonical"].(string); ok && canon != *subject {
+		fmt.Printf("  resolves to %s\n", canon)
+	}
+	if g := strs(body["group"]); len(g) > 1 {
+		fmt.Printf("  one identity with %s\n", strings.Join(without(g, *subject), ", "))
+	}
+	if ds := strs(body["datasets"]); len(ds) > 0 {
+		fmt.Printf("  seen in %s\n", strings.Join(ds, ", "))
+	}
+	return 0
+}
+
+func cmdErase(c *client, args []string) int {
+	fs := flag.NewFlagSet("erase", flag.ExitOnError)
+	subject := fs.String("subject", "", "namespaced subject")
+	reason := fs.String("reason", "", "why, e.g. a deletion request reference")
+	requested := fs.String("requested", "",
+		"the date the request was received (YYYY-MM-DD or RFC3339). The statutory\n"+
+			"window runs from here, not from today: a controller cannot act on receipt,\n"+
+			"it has to verify the requester and check for holds first")
+	dir := fs.String("evidence-dir", "erasure-evidence", "where attestations are written")
+	_ = fs.Parse(args)
+	if *subject == "" || strings.TrimSpace(*reason) == "" {
+		fmt.Fprintln(os.Stderr, "-subject and -reason are required")
+		return 2
+	}
+
+	payload := map[string]any{"subject": *subject, "reason": *reason}
+	if *requested != "" {
+		at, err := parseWhen(*requested)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "-requested: %v\n", err)
+			return 2
+		}
+		payload["requested_at"] = at.Format(time.RFC3339)
+	}
+	body, code, err := c.do(http.MethodPost, "/v1/erase", payload, false)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if code != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "erase refused (%d): %v\n", code, body["error"])
+		return 1
+	}
+
+	path, err := writeEvidence(*dir, "erase", *subject, body)
+	if err != nil {
+		// The keys are already destroyed, and this is not recoverable by
+		// retrying — so say what happened rather than reporting a clean
+		// failure that implies nothing was done.
+		fmt.Fprintf(os.Stderr,
+			"THE ERASURE COMMITTED BUT THE EVIDENCE DID NOT: %v\nattestation follows:\n", err)
+		enc := json.NewEncoder(os.Stderr)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(body)
+		return 1
+	}
+
+	fmt.Printf("%s: erased\n", *subject)
+	if ids := strs(body["identities_covered"]); len(ids) > 1 {
+		fmt.Printf("  covering %s\n", strings.Join(ids, ", "))
+	}
+	if ds := strs(body["datasets_affected"]); len(ds) > 0 {
+		fmt.Printf("  across %s\n", strings.Join(ds, ", "))
+	}
+	if ks := strs(body["keys_destroyed"]); len(ks) > 0 {
+		fmt.Printf("  %d key(s) destroyed: %s\n", len(ks), strings.Join(ks, ", "))
+	}
+	if comp, ok := body["compliance"].(map[string]any); ok {
+		if measured, _ := comp["measured"].(bool); measured {
+			within, _ := comp["within_window"].(bool)
+			verdict := "within"
+			if !within {
+				verdict = "OUTSIDE"
+			}
+			fmt.Printf("  actioned in %v of %v days — %s the statutory window\n",
+				comp["elapsed_days"], comp["window_days"], verdict)
+		} else {
+			fmt.Println("  no request date given, so this cannot be placed against the window")
+		}
+	}
+	fmt.Printf("  evidence: %s\n", path)
+	return 0
+}
+
+// parseWhen accepts a plain date as well as a timestamp. A deletion request
+// arrives on a day, not at an instant, and asking an operator to render one as
+// RFC3339 invites them to guess a time.
+func parseWhen(s string) (time.Time, error) {
+	for _, layout := range []string{time.RFC3339, "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("%q is not YYYY-MM-DD or RFC3339", s)
+}
+
+func cmdLink(c *client, args []string) int {
+	fs := flag.NewFlagSet("link", flag.ExitOnError)
+	subject := fs.String("subject", "", "the source-local subject")
+	master := fs.String("master", "", "the enterprise identity it resolves to")
+	authority := fs.String("authority", "", "who asserted this, e.g. MDM")
+	reference := fs.String("reference", "", "the record of that assertion")
+	dir := fs.String("evidence-dir", "erasure-evidence", "where records are written")
+	_ = fs.Parse(args)
+	if *subject == "" || *master == "" || *authority == "" || *reference == "" {
+		fmt.Fprintln(os.Stderr,
+			"-subject, -master, -authority and -reference are all required: a link is permanent")
+		return 2
+	}
+	if c.cap == "" {
+		fmt.Fprintf(os.Stderr, "%s is required to link identities\n", CapabilityEnv)
+		return 2
+	}
+
+	body, code, err := c.do(http.MethodPost, "/v1/link", map[string]any{
+		"subject": *subject, "master": *master,
+		"authority": *authority, "reference": *reference,
+	}, true)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if code != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "link refused (%d): %v\n", code, body["error"])
+		return 1
+	}
+
+	path, err := writeEvidence(*dir, "link", *subject, body)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "the link committed but the record did not: %v\n", err)
+		return 1
+	}
+	fmt.Printf("%s -> %s\n", *subject, *master)
+	if g := strs(body["group"]); len(g) > 0 {
+		fmt.Printf("  one identity: %s\n", strings.Join(g, ", "))
+	}
+	fmt.Println("  existing ciphertext is unchanged; nothing was re-encrypted")
+	fmt.Printf("  record: %s\n", path)
+	return 0
+}
+
+// writeEvidence writes a record that will not overwrite an existing one.
+//
+// O_EXCL because two custodians acting on the same instruction must not
+// silently produce one file: the second attempt failing is how anyone finds
+// out that it happened twice.
+func writeEvidence(dir, verb, subject string, body map[string]any) (string, error) {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", err
+	}
+	safe := strings.NewReplacer(":", "_", "/", "_", string(os.PathSeparator), "_").Replace(subject)
+	name := fmt.Sprintf("%s-%s-%s.json", verb, safe,
+		time.Now().UTC().Format("20060102T150405.000Z"))
+	path := filepath.Join(dir, name)
+
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(body); err != nil {
+		return "", err
+	}
+	return path, f.Sync()
+}
+
+type client struct {
+	endpoint string
+	cap      string
+	http     *http.Client
+}
+
+func (c *client) do(method, path string, payload any, restricted bool) (map[string]any, int, error) {
+	var rdr io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, 0, err
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, c.endpoint+path, rdr)
+	if err != nil {
+		return nil, 0, err
+	}
+	if payload != nil {
+		req.Header.Set("content-type", "application/json")
+	}
+	if restricted {
+		if c.cap == "" {
+			return nil, 0, errors.New("this operation needs " + CapabilityEnv)
+		}
+		req.Header.Set("x-restricted-capability", c.cap)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("reaching the vault: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return out, resp.StatusCode, nil
+}
+
+func strs(v any) []string {
+	xs, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(xs))
+	for _, x := range xs {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func without(xs []string, drop string) []string {
+	out := make([]string, 0, len(xs))
+	for _, x := range xs {
+		if x != drop {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func cmdDue(c *client, args []string) int {
+	fs := flag.NewFlagSet("due", flag.ExitOnError)
+	within := fs.Int("within", 30, "days ahead to report; 0 for every hold")
+	_ = fs.Parse(args)
+
+	path := "/v1/holds"
+	if *within > 0 {
+		path += fmt.Sprintf("?within_days=%d", *within)
+	}
+	body, code, err := c.do(http.MethodGet, path, nil, true)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if code != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "vault returned %d: %v\n", code, body["error"])
+		return 1
+	}
+	holds, _ := body["holds"].([]any)
+	if len(holds) == 0 {
+		fmt.Println("nothing due")
+		return 0
+	}
+	for _, h := range holds {
+		m, _ := h.(map[string]any)
+		state := "retained"
+		if b, _ := m["expired"].(bool); b {
+			state = "EXPIRED — sweepable"
+		}
+		fmt.Printf("%-28s %-10s until %s  %s\n",
+			m["subject"], m["class"], firstTen(m["expires_at"]), state)
+	}
+	return 0
+}
+
+func cmdInvestigate(c *client, args []string) int {
+	fs := flag.NewFlagSet("investigate", flag.ExitOnError)
+	subject := fs.String("subject", "", "namespaced subject")
+	authority := fs.String("authority", "", "who authorised this read, e.g. FIU")
+	reference := fs.String("reference", "", "the investigation reference")
+	dir := fs.String("evidence-dir", "erasure-evidence", "where records are written")
+	_ = fs.Parse(args)
+	if *subject == "" || *authority == "" || *reference == "" {
+		fmt.Fprintln(os.Stderr,
+			"-subject, -authority and -reference are all required: this read is recorded")
+		return 2
+	}
+
+	body, code, err := c.do(http.MethodPost, "/v1/investigate", map[string]any{
+		"subject": *subject, "authority": *authority, "reference": *reference,
+	}, true)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if code != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "investigation refused (%d): %v\n", code, body["error"])
+		return 1
+	}
+
+	// The key is not printed. A terminal is a place a key should never be, and
+	// the record of the read is the point of the command rather than the key.
+	redacted := map[string]any{}
+	for k, v := range body {
+		if k != "key" {
+			redacted[k] = v
+		}
+	}
+	path, err := writeEvidence(*dir, "investigate", *reference, redacted)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "the read happened but the record did not: %v\n", err)
+		return 1
+	}
+	fmt.Printf("%s: retained copy read under %s / %s\n", *subject, *authority, *reference)
+	fmt.Printf("  key %v, class %v, retained until %s\n",
+		body["key_id"], body["class"], firstTen(body["expires_at"]))
+	fmt.Println("  the key was not printed; it is available to the authorised caller over the API")
+	fmt.Printf("  record: %s\n", path)
+	return 0
+}
+
+func cmdSweep(c *client, args []string) int {
+	fs := flag.NewFlagSet("sweep", flag.ExitOnError)
+	subject := fs.String("subject", "", "one subject, or empty for every expired copy")
+	reason := fs.String("reason", "", "why this sweep is running")
+	early := fs.Bool("early", false,
+		"purge before the obligation expires; recorded as early, and needs a real reason")
+	dir := fs.String("evidence-dir", "erasure-evidence", "where records are written")
+	_ = fs.Parse(args)
+	if strings.TrimSpace(*reason) == "" {
+		fmt.Fprintln(os.Stderr, "-reason is required")
+		return 2
+	}
+	if *early && *subject == "" {
+		fmt.Fprintln(os.Stderr,
+			"-early needs a -subject: vacating every obligation at once is not a sweep")
+		return 2
+	}
+
+	body, code, err := c.do(http.MethodPost, "/v1/purge", map[string]any{
+		"subject": *subject, "reason": *reason, "early": *early,
+	}, true)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if code != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "purge refused (%d): %v\n", code, body["error"])
+		return 1
+	}
+	purged, _ := body["purged"].([]any)
+	if len(purged) == 0 {
+		fmt.Println("nothing to purge")
+		return 0
+	}
+	for _, p := range purged {
+		m, _ := p.(map[string]any)
+		note := ""
+		if b, _ := m["early"].(bool); b {
+			note = "  (EARLY — before the obligation expired)"
+		}
+		fmt.Printf("%-28s %-10s purged%s\n", m["subject"], m["class"], note)
+	}
+	path, err := writeEvidence(*dir, "sweep", fmt.Sprintf("%d", len(purged)), body)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "the purge happened but the record did not: %v\n", err)
+		return 1
+	}
+	fmt.Printf("  record: %s\n", path)
+	return 0
+}
+
+// firstTen renders a timestamp as a date. A retention schedule is a calendar
+// and nobody reads it to the second.
+func firstTen(v any) string {
+	s, _ := v.(string)
+	if len(s) >= 10 {
+		return s[:10]
+	}
+	return s
+}
