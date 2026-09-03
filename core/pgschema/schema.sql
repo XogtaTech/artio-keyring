@@ -75,6 +75,29 @@ CREATE TABLE IF NOT EXISTS subject (
 
 CREATE INDEX IF NOT EXISTS subject_canonical_idx ON subject (canonical_id);
 
+-- The index a rotation reads by.
+--
+-- Without it the rotation degrades quadratically: its query asks for rows still
+-- on the old version, and with no index Postgres walks the table in primary key
+-- order filtering as it goes. Early batches are quick because almost everything
+-- matches; late ones crawl because almost nothing does. Measured mid-rotation
+-- on twelve million keys, one batch of 2,000 took 6.2 seconds and had skipped
+-- 6,308,001 already-rotated rows to find them.
+--
+-- Two columns, not one, and that is the whole difference. On (dek_version)
+-- alone Postgres still walked the primary key, because the query orders by
+-- subject_id and the pkey satisfies that ordering for free; the partial index
+-- would have needed a sort. Adding subject_id to the index lets one scan answer
+-- both the predicate and the order. Measured on the same query: 6,228 ms
+-- against 0.258 ms.
+--
+-- Partial, matching the rotation's predicate exactly, so it stays small: it
+-- indexes only rows that still hold a key, and a finished rotation leaves every
+-- entry pointing at the current version.
+CREATE INDEX IF NOT EXISTS subject_rotation_idx
+    ON subject (dek_version, subject_id)
+ WHERE dek_ct IS NOT NULL AND shredded_at IS NULL;
+
 -- Erasure is not reversible, and the database is where that is enforced.
 --
 -- Every re-mint path, present and future, has to pass through an UPDATE that
