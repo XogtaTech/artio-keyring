@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"time"
 
 	"github.com/xogtatech/keyring/core/obs/health"
@@ -31,6 +32,14 @@ func Admin(reg *metrics.Registry, ready *health.Checker) http.Handler {
 	mux.Handle("GET /metrics", reg.Handler())
 	mux.Handle("GET /live", health.Live())
 	mux.Handle("GET /ready", ready.Ready())
+	// Profiles, on the operations listener only: a memory-locked process
+	// cannot give pages back, so the question "what is holding the heap" has
+	// to be answerable in place rather than reproduced elsewhere.
+	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
+	mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
 	return mux
 }
 

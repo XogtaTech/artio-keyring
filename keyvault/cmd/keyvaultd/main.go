@@ -124,6 +124,8 @@ func main() {
 		fatalf("memory hygiene: %v", err)
 	}
 	infof("memory hygiene: %s", report)
+	// A locked heap can only grow, so it is capped and paced here — see hygiene.HeapPolicy.
+	infof("%s", hygiene.ApplyHeapPolicy(report.Locked()))
 
 	op, err := kekSetFrom(OperationalKEKEnv, OperationalPriorKEKEnv, *kekVersion, "operational")
 	if err != nil {
