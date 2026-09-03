@@ -55,19 +55,28 @@ USER 65532:65532
 ENTRYPOINT ["/keyvaultd"]
 
 # ---------------------------------------------------------------------------
-# Sizing, which mlockall turns from a soft constraint into a hard one.
+# Sizing, once the index is mapped.
 #
-# Locked memory cannot be paged, so the container must hold the whole resident
-# index plus peak heap or the kernel kills it. Measured on a 10M-subject cold
-# mint, sampled once a minute:
+# A full six-arm load — three sources, cold then warm, twelve million subjects
+# and 934,864 tokens — ran to completion in a 4 GB container with all three
+# protections applied, peaking at 2.14 GiB and never restarting.
 #
-#   t+1m 1.12  t+2m 2.13  t+3m 2.49  t+4m 3.97  t+5m 4.43  t+6m 4.45  t+7m 4.57 GiB
+# The same workload killed the previous vault twice: at 4 GB partway through the
+# first source, and at 10 GB on the second. The difference is not tuning. That
+# version held every subject in a Go map, which mlockall cannot page out; this
+# one holds them in a mapped file the kernel owns, and only the delta — subjects
+# minted since the index was last built — is in the heap.
 #
-# The index itself settles near 0.82 GB for 12M subjects, so **sizing for the
-# index is wrong by a factor of five**: it is Go's growing heap during minting
-# that dominates, and MCL_FUTURE pins that too. A 4 GB limit was killed partway
-# through one source; 10 GB was killed on the second, because a multi-source run
-# accumulates subjects across arms without releasing.
+#   10,040,001 subjects, index built     554 MB on disk, 9.9s
+#   resident with it mapped               79 MB in a 1 GB container
+#   resident mid-load, delta unbuilt    2.14 GB in a 4 GB container
 #
-# Budget for peak, not steady state, and give a 12M-subject estate more than
-# 10 GB if it mints several sources in one run.
+# Build the index periodically. It is what drains the delta back to the file,
+# and a vault that never builds one keeps every subject in the heap — correct,
+# but back to sizing for the estate:
+#
+#   keyvaultd -index /idx/resolve.idx -build-index
+#
+# The build needs CAP_IPC_LOCK too, because hygiene is applied before anything
+# else runs. A vault pointed at an index it has not written yet starts anyway
+# and keeps everything in the delta.

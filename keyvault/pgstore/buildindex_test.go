@@ -76,3 +76,25 @@ func TestAnIndexFromAnotherVaultIsRefused(t *testing.T) {
 		t.Error("an index built from another vault was loaded")
 	}
 }
+
+// A vault configured with an index path it has not written must still start.
+// Otherwise the first deployment of this feature is a vault that refuses to
+// run, and the error it gives says "no such file" rather than "build it".
+func TestAnUnbuiltIndexPathStillStarts(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "d", []string{"customer:1"}); err != nil {
+		t.Fatal(err)
+	}
+	s.UseMappedIndex(filepath.Join(t.TempDir(), "never-built.idx"))
+	if err := s.LoadIndex(ctx); err != nil {
+		t.Fatalf("a vault with an unbuilt index path refused to load: %v", err)
+	}
+	mapped, delta := s.IndexCoverage()
+	if mapped != 0 || delta != 1 {
+		t.Errorf("mapped=%d delta=%d, want everything in the delta", mapped, delta)
+	}
+	if _, _, found, _ := s.index.Lookup("customer:1"); !found {
+		t.Error("the subject is not answerable with no file built")
+	}
+}

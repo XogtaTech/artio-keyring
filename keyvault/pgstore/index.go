@@ -3,8 +3,9 @@ package pgstore
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"sync"
 	"time"
 
@@ -124,9 +125,11 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	if path != "" {
 		r, err := shardidx.Open(path)
 		switch {
-		case os.IsNotExist(err):
+		case errors.Is(err, fs.ErrNotExist):
 			// Not built yet. Everything goes in the delta, which is correct
-			// and only costs memory.
+			// and only costs memory — a vault configured with a path it has
+			// not written must still start, or the first deployment of this
+			// feature would be a vault that refuses to run.
 		case err != nil:
 			return fmt.Errorf("pgstore: opening mapped index: %w", err)
 		default:
