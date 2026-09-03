@@ -53,6 +53,8 @@ func Routes(o Options) http.Handler {
 	mux.HandleFunc("GET /v1/subject", s.subject)
 	mux.HandleFunc("POST /v1/link", s.restricted(s.link))
 	mux.HandleFunc("POST /v1/erase", s.erase)
+	mux.HandleFunc("GET /v1/rotation", s.restricted(s.coverage))
+	mux.HandleFunc("POST /v1/rotate", s.restricted(s.rotate))
 	mux.HandleFunc("GET /v1/holds", s.restricted(s.holds))
 	mux.HandleFunc("POST /v1/investigate", s.restricted(s.investigate))
 	mux.HandleFunc("POST /v1/purge", s.restricted(s.purge))

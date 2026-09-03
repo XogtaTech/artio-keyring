@@ -205,3 +205,11 @@ func zeroBytes(b []byte) {
 		b[i] = 0
 	}
 }
+
+// CurrentKEKVersion is the version everything new is wrapped under.
+func (s *Store) CurrentKEKVersion() int { return s.op.Version() }
+
+// UnwrappableVersions is every version this vault can still open, oldest
+// first. A version with keys still under it and no entry here is a version
+// whose key is missing, which is the state an operator most needs to see.
+func (s *Store) UnwrappableVersions() []int { return s.op.Versions() }
