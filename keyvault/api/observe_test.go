@@ -28,7 +28,9 @@ func TestRoutesCarryRequestIdsAndRouteMetrics(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
-	resp, err := http.Get(srv.URL + "/v1/subject?subject=nobody")
+	subReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/subject?subject=nobody", nil)
+	subReq.Header.Set("x-restricted-capability", "test-cap")
+	resp, err := http.DefaultClient.Do(subReq)
 	if err != nil {
 		t.Fatal(err)
 	}

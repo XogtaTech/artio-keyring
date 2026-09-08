@@ -9,6 +9,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -90,9 +92,9 @@ func Routes(o Options) http.Handler {
 	// the privileged direction.
 	mux.HandleFunc("POST /v1/encrypt", s.encrypt)
 	mux.HandleFunc("POST /v1/decrypt", s.restricted(s.decrypt))
-	mux.HandleFunc("GET /v1/subject", s.subject)
+	mux.HandleFunc("GET /v1/subject", s.restricted(s.subject))
 	mux.HandleFunc("POST /v1/link", s.restricted(s.link))
-	mux.HandleFunc("POST /v1/erase", s.erase)
+	mux.HandleFunc("POST /v1/erase", s.restricted(s.erase))
 	mux.HandleFunc("GET /v1/rotation", s.restricted(s.coverage))
 	mux.HandleFunc("POST /v1/rotate", s.restricted(s.rotate))
 	mux.HandleFunc("GET /v1/holds", s.restricted(s.holds))
@@ -159,7 +161,13 @@ func (s *server) restricted(h http.HandlerFunc) http.HandlerFunc {
 				"restricted access is not configured on this deployment")
 			return
 		}
-		if r.Header.Get("x-restricted-capability") != s.cap {
+		// Compared in constant time, over digests so that the comparison does
+		// not depend on the length of what was presented either: a capability
+		// is a secret, and an attacker who can time the refusal can otherwise
+		// recover it byte by byte.
+		got := sha256.Sum256([]byte(r.Header.Get("x-restricted-capability")))
+		want := sha256.Sum256([]byte(s.cap))
+		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 			s.m.refused.With("capability").Inc()
 			writeErr(w, http.StatusForbidden, "restricted capability required")
 			return

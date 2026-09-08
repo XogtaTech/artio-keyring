@@ -112,7 +112,7 @@ func cmdStatus(c *client, args []string) int {
 	// asking about someone who had never appeared in a load created them and
 	// then reported them live.
 	body, code, err := c.do(http.MethodGet,
-		"/v1/subject?subject="+url.QueryEscape(*subject), nil, false)
+		"/v1/subject?subject="+url.QueryEscape(*subject), nil, true)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -172,7 +172,7 @@ func cmdErase(c *client, args []string) int {
 		}
 		payload["requested_at"] = at.Format(time.RFC3339)
 	}
-	body, code, err := c.do(http.MethodPost, "/v1/erase", payload, false)
+	body, code, err := c.do(http.MethodPost, "/v1/erase", payload, true)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

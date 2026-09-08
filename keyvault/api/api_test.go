@@ -163,7 +163,7 @@ func TestErasureCoversEveryIdentityAndDataset(t *testing.T) {
 	}
 
 	code, att := call(t, h, "POST", "/v1/erase",
-		`{"subject":"MC:70400","reason":"GDPR Art.17 DSR-8812"}`, "")
+		`{"subject":"MC:70400","reason":"GDPR Art.17 DSR-8812"}`, "test-cap")
 	if code != 200 {
 		t.Fatalf("erase: %d %v", code, att)
 	}
@@ -187,7 +187,7 @@ func TestErasureCoversEveryIdentityAndDataset(t *testing.T) {
 func TestSubjectProbeIsReadOnly(t *testing.T) {
 	h := testService(t)
 
-	code, body := call(t, h, "GET", "/v1/subject?subject=customer:999", "", "")
+	code, body := call(t, h, "GET", "/v1/subject?subject=customer:999", "", "test-cap")
 	if code != 200 {
 		t.Fatalf("got %d", code)
 	}
@@ -222,7 +222,7 @@ func TestLinkRequiresTheCapability(t *testing.T) {
 func TestErasedSubjectRefusalIsActionable(t *testing.T) {
 	h := testService(t)
 	call(t, h, "POST", "/v1/encrypt", `{"dataset":"d","subjects":["a:1"],"values":["v0"]}`, "")
-	call(t, h, "POST", "/v1/erase", `{"subject":"a:1","reason":"DSR-1"}`, "")
+	call(t, h, "POST", "/v1/erase", `{"subject":"a:1","reason":"DSR-1"}`, "test-cap")
 
 	code, body := call(t, h, "POST", "/v1/encrypt", `{"dataset":"d","subjects":["a:1"],"values":["v0"]}`, "")
 	if code != http.StatusGone {
@@ -238,10 +238,10 @@ func TestErasedSubjectRefusalIsActionable(t *testing.T) {
 func TestEraseRequiresAReason(t *testing.T) {
 	h := testService(t)
 	call(t, h, "POST", "/v1/encrypt", `{"dataset":"d","subjects":["a:1"],"values":["v0"]}`, "")
-	if code, _ := call(t, h, "POST", "/v1/erase", `{"subject":"a:1","reason":"  "}`, ""); code != 400 {
+	if code, _ := call(t, h, "POST", "/v1/erase", `{"subject":"a:1","reason":"  "}`, "test-cap"); code != 400 {
 		t.Errorf("got %d, want 400", code)
 	}
-	if code, _ := call(t, h, "POST", "/v1/erase", `{"subject":"nope:1","reason":"x"}`, ""); code != 404 {
+	if code, _ := call(t, h, "POST", "/v1/erase", `{"subject":"nope:1","reason":"x"}`, "test-cap"); code != 404 {
 		t.Errorf("unknown subject: got %d, want 404", code)
 	}
 }
@@ -250,9 +250,9 @@ func TestMalformedRequests(t *testing.T) {
 	h := testService(t)
 	for _, tc := range []struct{ method, path, body, cap string }{
 		{"POST", "/v1/encrypt", `{`, ""},
-		{"POST", "/v1/erase", `not json`, ""},
+		{"POST", "/v1/erase", `not json`, "test-cap"},
 		{"POST", "/v1/link", `{`, "test-cap"},
-		{"GET", "/v1/subject", "", ""},
+		{"GET", "/v1/subject", "", "test-cap"},
 	} {
 		if code, _ := call(t, h, tc.method, tc.path, tc.body, tc.cap); code != 400 {
 			t.Errorf("%s %s: got %d, want 400", tc.method, tc.path, code)
@@ -271,7 +271,7 @@ func TestErasureUnderHoldIsReportedHonestly(t *testing.T) {
 		`{"dataset":"aml_txn","subjects":["customer:1"],"values":["v0"],"retention_class":"aml"}`, "")
 
 	code, att := call(t, h, "POST", "/v1/erase",
-		`{"subject":"customer:1","reason":"GDPR Art.17 DSR-1"}`, "")
+		`{"subject":"customer:1","reason":"GDPR Art.17 DSR-1"}`, "test-cap")
 	if code != 200 {
 		t.Fatalf("erase: %d %v", code, att)
 	}
@@ -327,5 +327,34 @@ func TestHoldsNeedsTheCapability(t *testing.T) {
 	}
 	if code, _ := call(t, h, "GET", "/v1/holds?within_days=x", "", "test-cap"); code != 400 {
 		t.Errorf("bad within_days: got %d, want 400", code)
+	}
+}
+
+// Every route that reads or mutates an identity sits behind the capability.
+// Erasure is the most destructive operation the vault has — it destroys a
+// person's keys permanently — and it was once the only such route left open,
+// reachable by anyone with network access to the listener. The subject lookup
+// is here too: ungated it is an enumeration oracle for key ids and group
+// membership. This test names every one of them, so a route added without a
+// gate fails here rather than in production.
+func TestIdentityRoutesRequireTheCapability(t *testing.T) {
+	h := testService(t)
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/v1/decrypt", `{"subject":"a:1","ciphertext":"x"}`},
+		{"GET", "/v1/subject?subject=a:1", ""},
+		{"POST", "/v1/link", `{"subject":"a:1","master":"MC:1","authority":"MDM","reference":"M-1"}`},
+		{"POST", "/v1/erase", `{"subject":"a:1","reason":"r"}`},
+		{"GET", "/v1/rotation", ""},
+		{"POST", "/v1/rotate", `{"from":1}`},
+		{"GET", "/v1/holds", ""},
+		{"POST", "/v1/investigate", `{"subject":"a:1","authority":"FIU","reference":"SAR-1"}`},
+		{"POST", "/v1/purge", `{"subject":"a:1"}`},
+	} {
+		if code, _ := call(t, h, tc.method, tc.path, tc.body, ""); code != 403 {
+			t.Errorf("%s %s with no capability: got %d, want 403", tc.method, tc.path, code)
+		}
+		if code, _ := call(t, h, tc.method, tc.path, tc.body, "wrong"); code != 403 {
+			t.Errorf("%s %s with the wrong capability: got %d, want 403", tc.method, tc.path, code)
+		}
 	}
 }
