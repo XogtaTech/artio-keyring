@@ -3,6 +3,7 @@ package pgstore
 import (
 	"context"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/xogtatech/keyring/core/rotation"
@@ -251,3 +252,41 @@ func (s *Store) CurrentKEKVersion() int { return s.op.Version() }
 // first. A version with keys still under it and no entry here is a version
 // whose key is missing, which is the state an operator most needs to see.
 func (s *Store) UnwrappableVersions() []int { return s.op.Versions() }
+
+// RetirableKEKVersions names the prior KEK versions this vault still holds
+// that nothing live is sealed under any more.
+//
+// Why it matters, and why it is about erasure rather than tidiness. An erasure
+// nulls a subject's wrapped key in the database. A database can be restored,
+// and a restore old enough puts that row back — but what comes back is
+// ciphertext, and it opens only if the KEK that sealed it is still loadable.
+// So how long an erasure survives a restore is decided by how long a prior KEK
+// stays in KEYRING_KEK_PRIOR, and nothing was saying when one could go.
+//
+// A version covering no live rows is one the estate has finished with: every
+// subject still holding a key has been rotated past it, and the only thing it
+// can still open is a copy of the database from before those rotations. Keeping
+// it is keeping the ability to undo erasures.
+//
+// The current version is never retirable, and neither is one still covering
+// rows — a rotation that has not finished needs its predecessor, which is what
+// KEYRING_KEK_PRIOR is for.
+func (s *Store) RetirableKEKVersions(ctx context.Context) ([]int, error) {
+	coverage, err := s.Coverage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	current := s.CurrentKEKVersion()
+	var out []int
+	for _, version := range s.UnwrappableVersions() {
+		if version == current {
+			continue
+		}
+		if coverage.ByVersion[version] == 0 {
+			out = append(out, version)
+		}
+	}
+	sort.Ints(out)
+
+	return out, nil
+}

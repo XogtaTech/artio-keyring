@@ -22,13 +22,19 @@ func (s *server) live(w http.ResponseWriter, r *http.Request) {
 }
 
 type readiness struct {
-	Ready       bool     `json:"ready"`
-	Index       bool     `json:"index_loaded"`
-	Database    bool     `json:"database_reachable"`
-	Replication string   `json:"replication"`
-	KEKVersion  int      `json:"current_kek_version"`
-	Unopenable  []int    `json:"unopenable_versions,omitempty"`
-	Reasons     []string `json:"not_ready_because,omitempty"`
+	Ready       bool   `json:"ready"`
+	Index       bool   `json:"index_loaded"`
+	Database    bool   `json:"database_reachable"`
+	Replication string `json:"replication"`
+	KEKVersion  int    `json:"current_kek_version"`
+	Unopenable  []int  `json:"unopenable_versions,omitempty"`
+	// Retirable names prior KEK versions this vault holds that nothing live
+	// is sealed under. They are not a fault — the vault serves fine with them
+	// — but each one is time an erasure can be undone by restoring a database
+	// from before the rotation that made it retirable, so they are reported
+	// rather than left to accumulate silently. See ADR 0002.
+	Retirable []int    `json:"retirable_kek_versions,omitempty"`
+	Reasons   []string `json:"not_ready_because,omitempty"`
 }
 
 // ready reports whether this vault should be sent work.
@@ -54,6 +60,9 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		out.Reasons = append(out.Reasons, "the database is not answering")
 	} else {
+		if retirable, rerr := s.store.RetirableKEKVersions(r.Context()); rerr == nil {
+			out.Retirable = retirable
+		}
 		held := map[int]bool{}
 		for _, version := range s.store.UnwrappableVersions() {
 			held[version] = true

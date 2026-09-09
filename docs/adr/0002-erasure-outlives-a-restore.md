@@ -1,0 +1,74 @@
+# 2. Erasure outlives a restore, and a prior KEK is what decides for how long
+
+Accepted, 2026-09-08.
+
+## Context
+
+Erasing a subject sets `dek_ct = NULL` on its row. Keyring reasons carefully
+about what that means across a replicated pair: a standby is read-only and
+refuses to erase, `shredded_at` replicates like any other column so the
+periodic sweep sees erasures even though LISTEN/NOTIFY does not cross
+streaming replication, and there is a propagation SLA the sweep alone meets.
+
+None of that says what happens when the database is restored. An erasure is a
+Postgres UPDATE; a restore old enough puts the row back. Meanwhile the lake
+still holds the ciphertext, in three clouds, and Artio replicates it outward
+without ever holding a key.
+
+Two things make the exposure smaller than it first appears.
+
+The stored DEK is not the DEK. It is the DEK sealed under a KEK that lives
+outside Postgres — `KEYRING_KEK`, with `KEYRING_KEK_RESTRICTED` for copies
+retained past an erasure under a legal obligation, different custodians and a
+different blast radius. A restored row is ciphertext, and it opens only if the
+KEK that sealed it can still be loaded.
+
+And keyring has no backups. The estate runs a primary and a streaming standby;
+a standby follows an erasure rather than preserving the state before it. There
+is currently nothing to restore *from*, which makes today's exposure zero by
+absence rather than by design. Raaga's database is the one with backups —
+`pg_dump` nightly, `postgres.backup.retentionDays: 14` — and it holds no keys.
+
+So the lever is not database retention. It is how long a prior KEK stays
+loadable, and nothing was saying. `KEYRING_KEK_PRIOR` is an environment
+variable maintained by hand; versions were added to it during a rotation and
+never removed, because nothing said when they could be.
+
+## Decision
+
+A prior KEK version is retired once nothing live is sealed under it, and the
+window between those two moments is stated rather than left open.
+
+`Store.RetirableKEKVersions` reports the versions a vault holds that cover no
+live rows. The current version is never among them however empty the vault is
+— an estate with no subjects yet has nothing under any version, and reporting
+the key it is sealing new subjects with would have an operator drop it. A
+version still covering rows is not among them either: a rotation in flight
+needs its predecessor, which is the whole purpose of `KEYRING_KEK_PRIOR`.
+
+The vault reports them on its readiness endpoint as `retirable_kek_versions`.
+Not as a fault — it serves perfectly well with them — but visibly, because
+each one is time in which an erasure could be undone by restoring a database
+from before the rotation that emptied it.
+
+The operational commitment: a retirable version is removed from
+`KEYRING_KEK_PRIOR` within **thirty days**. An erasure therefore survives any
+restore older than thirty days past the rotation that followed it, because the
+ciphertext that comes back has no loadable key.
+
+## Consequences
+
+Erasure durability is a property of key lifetime, not of database retention,
+and the two can now be reasoned about separately. Adding backups to keyring
+does not weaken erasure so long as the retirement window is kept shorter than
+the backup retention.
+
+The thirty days is a commitment made by whoever operates the vault, and this
+records it and makes it observable rather than enforcing it — the vault cannot
+know when a version *became* retirable without recording that moment, which
+would need a schema change this does not make. What it can say, and now does,
+is which versions are retirable right now.
+
+Rotation gains a reason to finish. A rotation left part-way keeps its
+predecessor alive indefinitely, and that predecessor is exactly what a restore
+would need to undo the erasures made since.
