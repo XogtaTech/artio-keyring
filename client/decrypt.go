@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -115,6 +116,9 @@ func (c *Client) openAttempt(ctx context.Context, body []byte, want int) ([]stri
 
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if errors.Is(err, errRedirect) {
+			return nil, false, errRedirect
+		}
 		return nil, true, fmt.Errorf("keyring: %w", err)
 	}
 	defer resp.Body.Close()
@@ -136,7 +140,7 @@ func (c *Client) openAttempt(ctx context.Context, body []byte, want int) ([]stri
 		// 403 is a missing capability and 404 a subject this vault never
 		// protected. Neither is helped by asking again.
 		retryable := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
-		return nil, retryable, fmt.Errorf("keyring: %s: %s", resp.Status, bytes.TrimSpace(payload))
+		return nil, retryable, fmt.Errorf("keyring: vault returned HTTP %d", resp.StatusCode)
 	}
 
 	var out struct {

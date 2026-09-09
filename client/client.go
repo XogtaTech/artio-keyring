@@ -65,8 +65,9 @@ type ErrErased struct {
 }
 
 func (e *ErrErased) Error() string {
-	return fmt.Sprintf("keyring: subject %s was erased at %s",
-		e.Subject, e.ErasedAt.Format(time.RFC3339))
+	// Subject remains available to the authorized caller as structured data,
+	// but generic error logging must not duplicate that identity into logs.
+	return fmt.Sprintf("keyring: a subject was erased at %s", e.ErasedAt.Format(time.RFC3339))
 }
 
 // ErrMintingPaused means the vault will not mint new keys because synchronous
@@ -80,7 +81,7 @@ type ErrMintingPaused struct {
 }
 
 func (e *ErrMintingPaused) Error() string {
-	return "keyring: minting is paused: " + e.Detail
+	return "keyring: minting is paused"
 }
 
 type Options struct {
@@ -121,6 +122,8 @@ type Client struct {
 	http        *http.Client
 }
 
+var errRedirect = errors.New("keyring: vault redirects are not permitted")
+
 // New returns a Client.
 func New(o Options) (*Client, error) {
 	ep := strings.TrimRight(strings.TrimSpace(o.Endpoint), "/")
@@ -151,6 +154,12 @@ func New(o Options) (*Client, error) {
 	if c.http == nil {
 		c.http = &http.Client{Timeout: 60 * time.Second}
 	}
+	// A 307/308 replays plaintext and a 301/302 can forward credentials.
+	// Endpoint changes require configuration, not an upstream Location header.
+	// Clone so mTLS transports are preserved without changing a shared client.
+	hc := *c.http
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return errRedirect }
+	c.http = &hc
 	return c, nil
 }
 

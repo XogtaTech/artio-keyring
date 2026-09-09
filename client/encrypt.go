@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -126,6 +127,9 @@ func (c *Client) sealAttempt(ctx context.Context, body []byte, want int) ([]stri
 	resp, err := c.http.Do(req)
 	if err != nil {
 		// A connection that failed may succeed next time.
+		if errors.Is(err, errRedirect) {
+			return nil, false, errRedirect
+		}
 		return nil, true, fmt.Errorf("keyring: %w", err)
 	}
 	defer resp.Body.Close()
@@ -160,9 +164,11 @@ func (c *Client) sealAttempt(ctx context.Context, body []byte, want int) ([]stri
 					after = n
 				}
 			}
-			return nil, true, &ErrMintingPaused{Detail: detail.Detail, RetryAfter: after}
+			return nil, true, &ErrMintingPaused{Detail: "vault temporarily unavailable", RetryAfter: after}
 		}
-		err := fmt.Errorf("keyring: %s: %s", resp.Status, bytes.TrimSpace(payload))
+		// A proxy or backend may echo the plaintext request in its error body.
+		// Even the reason phrase is remote-controlled; retain only the status.
+		err := fmt.Errorf("keyring: vault returned HTTP %d", resp.StatusCode)
 		retryable := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
 		return nil, retryable, err
 	}
