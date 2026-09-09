@@ -393,3 +393,15 @@ The counters are the product's own: `keyring_values_total` by operation,
 `keyring_refusals_total` by reason, alongside the request metrics by route.
 `core/obs` is a dependency-free copy of `snook/snook-obs`; the stack that
 receives all of it is `snook/deploy/observability`.
+
+## Checks
+
+```bash
+ci/check.sh
+```
+
+gofmt, vet, build and `go test -race` over every module in the repository,
+plus what the repository has beyond Go. It prints, on success, the list of
+things it does not cover — the live databases, the cloud accounts, the
+fuzzers beyond their seed corpus. A gate that quietly covers less than the
+reader assumes is how a guarantee turns back into a habit.
