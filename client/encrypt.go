@@ -83,6 +83,13 @@ func (c *Client) sealBatch(ctx context.Context, subjects, values []string, deter
 		return nil, err
 	}
 
+	// The budget covers the attempts as well as the waits between them, so a
+	// hung vault costs what this package says it costs rather than the
+	// attempts multiplied by a request timeout. A caller's shorter deadline
+	// still wins.
+	ctx, cancel := context.WithTimeout(ctx, c.maxElapsed)
+	defer cancel()
+
 	var lastErr error
 	for attempt := 1; attempt <= c.attempts; attempt++ {
 		if attempt > 1 {

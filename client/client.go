@@ -31,6 +31,22 @@ const (
 	DefaultConcurrency = 2
 	DefaultAttempts    = 5
 
+	// DefaultMaxElapsed bounds a whole batch — every attempt and every wait
+	// between them, together.
+	//
+	// Attempts alone do not bound anything useful. A vault that is gone
+	// refuses the connection and five attempts cost the few seconds of
+	// backoff; a vault that is *hung* — listening, accepting, never
+	// answering — is the commoner failure of an overloaded service, and there
+	// each attempt costs the whole 60s request timeout. Five of those is five
+	// minutes in which this client holds a caller that has already lost.
+	//
+	// Ninety seconds, matching the tokenization client beside it in the
+	// extract: the two are called from the same stage on the same rows, and a
+	// caller reasoning about how long protection can stall should not have to
+	// hold two numbers.
+	DefaultMaxElapsed = 90 * time.Second
+
 	// MinPerRequest is the least work worth its own round trip. Splitting
 	// below this spends more on request overhead than it recovers in overlap.
 	MinPerRequest = 1024
@@ -87,7 +103,9 @@ type Options struct {
 	Window      int
 	Concurrency int
 	Attempts    int
-	HTTPClient  *http.Client
+	// MaxElapsed bounds a whole batch. Zero means DefaultMaxElapsed.
+	MaxElapsed time.Duration
+	HTTPClient *http.Client
 }
 
 // Client fetches data encryption keys in batches.
@@ -99,6 +117,7 @@ type Client struct {
 	window      int
 	concurrency int
 	attempts    int
+	maxElapsed  time.Duration
 	http        *http.Client
 }
 
@@ -114,7 +133,8 @@ func New(o Options) (*Client, error) {
 	c := &Client{
 		endpoint: ep, dataset: o.Dataset, auth: o.Auth, capability: o.RestrictedCapability,
 		window: o.Window, concurrency: o.Concurrency, attempts: o.Attempts,
-		http: o.HTTPClient,
+		maxElapsed: o.MaxElapsed,
+		http:       o.HTTPClient,
 	}
 	if c.window <= 0 {
 		c.window = DefaultWindow
@@ -124,6 +144,9 @@ func New(o Options) (*Client, error) {
 	}
 	if c.attempts <= 0 {
 		c.attempts = DefaultAttempts
+	}
+	if c.maxElapsed <= 0 {
+		c.maxElapsed = DefaultMaxElapsed
 	}
 	if c.http == nil {
 		c.http = &http.Client{Timeout: 60 * time.Second}
