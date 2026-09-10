@@ -70,4 +70,3 @@ func TestVaultErrorBodiesDoNotBecomeDiagnostics(t *testing.T) {
 		})
 	}
 }
-
