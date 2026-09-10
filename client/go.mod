@@ -1,5 +1,3 @@
 module github.com/xogtatech/keyring/client
 
-go 1.23
-
-toolchain go1.26.8
+go 1.26.8
