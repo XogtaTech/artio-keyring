@@ -93,6 +93,14 @@ type Options struct {
 	// observed rather than from what someone reconstructed afterwards.
 	Dataset string
 
+	// Auth is the vault's bearer token, sent in the authorization header on
+	// every request. The vault requires it on every data endpoint, including
+	// the write direction: see keyvault/api.Options.APIToken for why
+	// /v1/encrypt is not the harmless half it appears to be.
+	//
+	// It was sent here and ignored by the server for several releases. A
+	// client that set it was not protected; a client that omitted it was not
+	// warned. Both now get an answer from the vault.
 	Auth string
 
 	// RestrictedCapability authorises the read direction. Decrypting is gated

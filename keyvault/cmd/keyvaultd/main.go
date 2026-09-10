@@ -49,6 +49,11 @@ const (
 	// The credential for endpoints that expose or alter identity.
 	RestrictedCapabilityEnv = "KEYRING_RESTRICTED_CAPABILITY"
 
+	// The credential for reaching the vault at all. Unset refuses every data
+	// endpoint, encrypt included; api.Options.APIToken says why writing is not
+	// the harmless direction it looks like.
+	APITokenEnv = "KEYRING_API_TOKEN"
+
 	DSNEnv = "KEYRING_DSN"
 
 	// AckEnvName is named here only so the flag's help text can mention it.
@@ -255,6 +260,14 @@ func main() {
 	}()
 
 	cap := os.Getenv(RestrictedCapabilityEnv)
+	token := os.Getenv(APITokenEnv)
+	if token == "" {
+		// Said once, loudly, at startup rather than only per refused request:
+		// a vault that answers nothing is a confusing thing to debug from the
+		// caller's side, and the cause is one environment variable.
+		logger.Warn("no vault token is set; every data endpoint will refuse",
+			"env", APITokenEnv)
+	}
 	if cap == "" {
 		infof("restricted access is disabled: /v1/link is closed on this deployment")
 	}
@@ -267,7 +280,7 @@ func main() {
 	srv := &http.Server{
 		Addr: *addr,
 		Handler: api.Routes(api.Options{
-			Store: store, RestrictedCapability: cap,
+			Store: store, RestrictedCapability: cap, APIToken: token,
 			Logger: logger, Metrics: rt.Metrics, Tracer: rt.Tracer,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,

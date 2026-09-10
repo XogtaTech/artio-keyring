@@ -36,6 +36,31 @@ type Options struct {
 	// that has not decided who may merge two people should not be merging them.
 	RestrictedCapability string
 
+	// APIToken is the bearer every data endpoint requires, including the ones
+	// that only write. It is the credential the client has always sent as
+	// Options.Auth and that this service used to discard unread.
+	//
+	// Encrypting needs it as much as decrypting does, which is not obvious,
+	// because encrypting looks like the harmless direction: no plaintext comes
+	// back and no DEK ever leaves. But /v1/encrypt with determinism "subject"
+	// is a function of the subject's key and the value alone, so it answers
+	// "would this subject's ciphertext be X?" for any value a caller cares to
+	// name. The ciphertexts themselves sit in the customer's data lake — that
+	// is the product — so a caller who can reach this port and read the lake
+	// can confirm a guess, and confirm it again, until a low-entropy column is
+	// recovered whole. No such caller ever touches /v1/decrypt, which is the
+	// endpoint everyone remembers to gate.
+	//
+	// That is inherent to deterministic encryption rather than a flaw in it:
+	// equal inputs must give equal outputs or the column cannot be joined on.
+	// The oracle cannot be closed by changing the cipher, only by deciding who
+	// may ask. Hence a credential rather than a cleverer construction.
+	//
+	// Empty refuses every data endpoint, on the same reasoning as
+	// RestrictedCapability above: a deployment that has not decided who may
+	// reach its vault should not be answering.
+	APIToken string
+
 	Logger *slog.Logger
 
 	// Metrics receives the vault's counters; nil means metrics.Default.
@@ -48,6 +73,7 @@ type Options struct {
 type server struct {
 	store *pgstore.Store
 	cap   string
+	token string
 	log   *slog.Logger
 	m     *vaultMetrics
 }
@@ -82,7 +108,10 @@ func Routes(o Options) http.Handler {
 	if o.Metrics == nil {
 		o.Metrics = metrics.Default
 	}
-	s := &server{store: o.Store, cap: o.RestrictedCapability, log: o.Logger, m: newVaultMetrics(o.Metrics)}
+	s := &server{
+		store: o.Store, cap: o.RestrictedCapability, token: o.APIToken,
+		log: o.Logger, m: newVaultMetrics(o.Metrics),
+	}
 	if s.log == nil {
 		s.log = slog.Default()
 	}
@@ -90,16 +119,22 @@ func Routes(o Options) http.Handler {
 	// Data-in endpoints, Custody's shape: the key never leaves. Decrypting is
 	// gated like Custody's detokenize, because reading protected values back is
 	// the privileged direction.
-	mux.HandleFunc("POST /v1/encrypt", s.encrypt)
-	mux.HandleFunc("POST /v1/decrypt", s.restricted(s.decrypt))
-	mux.HandleFunc("GET /v1/subject", s.restricted(s.subject))
-	mux.HandleFunc("POST /v1/link", s.restricted(s.link))
-	mux.HandleFunc("POST /v1/erase", s.restricted(s.erase))
-	mux.HandleFunc("GET /v1/rotation", s.restricted(s.coverage))
-	mux.HandleFunc("POST /v1/rotate", s.restricted(s.rotate))
-	mux.HandleFunc("GET /v1/holds", s.restricted(s.holds))
-	mux.HandleFunc("POST /v1/investigate", s.restricted(s.investigate))
-	mux.HandleFunc("POST /v1/purge", s.restricted(s.purge))
+	//
+	// Every one of them is behind s.authenticated as well, encrypt included.
+	// The capability decides who may read identity back; the token decides who
+	// may reach the vault at all, and writing is not exempt from that — see
+	// Options.APIToken for why an unauthenticated /v1/encrypt reads a column
+	// out of the lake without ever calling /v1/decrypt.
+	mux.HandleFunc("POST /v1/encrypt", s.authenticated(s.encrypt))
+	mux.HandleFunc("POST /v1/decrypt", s.authenticated(s.restricted(s.decrypt)))
+	mux.HandleFunc("GET /v1/subject", s.authenticated(s.restricted(s.subject)))
+	mux.HandleFunc("POST /v1/link", s.authenticated(s.restricted(s.link)))
+	mux.HandleFunc("POST /v1/erase", s.authenticated(s.restricted(s.erase)))
+	mux.HandleFunc("GET /v1/rotation", s.authenticated(s.restricted(s.coverage)))
+	mux.HandleFunc("POST /v1/rotate", s.authenticated(s.restricted(s.rotate)))
+	mux.HandleFunc("GET /v1/holds", s.authenticated(s.restricted(s.holds)))
+	mux.HandleFunc("POST /v1/investigate", s.authenticated(s.restricted(s.investigate)))
+	mux.HandleFunc("POST /v1/purge", s.authenticated(s.restricted(s.purge)))
 	// healthz is kept because things point at it; livez and readyz are the
 	// ones that answer different questions.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -152,6 +187,42 @@ func Readiness(store *pgstore.Store) *health.Checker {
 		return nil
 	})
 	return c
+}
+
+// authenticated requires the vault's bearer token on a data endpoint.
+//
+// The health endpoints are deliberately outside it: a probe cannot hold a
+// credential, and liveness reveals nothing.
+//
+// The token arrives in the standard authorization header, with or without a
+// "Bearer " prefix, because the client has been sending Options.Auth there
+// unmodified since before this check existed and a deployment that set it was
+// entitled to believe it did something.
+func (s *server) authenticated(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.token == "" {
+			// Same reasoning as restricted below, applied to the whole
+			// service: refusing is the answer a vault gives when nobody has
+			// said who may talk to it. An unset credential that meant "open"
+			// would put the decision in the hands of whoever forgot to set it.
+			writeErr(w, http.StatusForbidden,
+				"vault authentication is not configured on this deployment")
+			return
+		}
+		presented := strings.TrimSpace(r.Header.Get("authorization"))
+		if rest, ok := strings.CutPrefix(presented, "Bearer "); ok {
+			presented = strings.TrimSpace(rest)
+		}
+		// Digests, compared in constant time, for the reason given below.
+		got := sha256.Sum256([]byte(presented))
+		want := sha256.Sum256([]byte(s.token))
+		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			s.m.refused.With("token").Inc()
+			writeErr(w, http.StatusUnauthorized, "vault token required")
+			return
+		}
+		h(w, r)
+	}
 }
 
 func (s *server) restricted(h http.HandlerFunc) http.HandlerFunc {

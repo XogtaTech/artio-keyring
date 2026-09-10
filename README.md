@@ -83,11 +83,33 @@ make test                         # core, then the store against that database
 export KEYRING_DSN='postgres://…'
 export KEYRING_KEK=$(openssl rand -hex 32)
 export KEYRING_KEK_RESTRICTED=$(openssl rand -hex 32)
+export KEYRING_API_TOKEN=$(openssl rand -hex 32)
 export KEYRING_RESTRICTED_CAPABILITY=…
 
 keyvaultd -migrate                # apply the schema
 keyvaultd -addr :18090
 ```
+
+`KEYRING_API_TOKEN` is required. Without it every data endpoint refuses,
+including `/v1/encrypt`, and the daemon says so at startup. Callers present it
+in the `authorization` header — `snook-extract` reads it from
+`SNOOK_KEYRING_AUTH`, and the two must hold the same value.
+
+It is separate from `KEYRING_RESTRICTED_CAPABILITY`, and the two answer
+different questions. The token decides who may reach the vault; the capability
+decides who may read identity back out of it. A pipeline that only protects
+data holds the token alone.
+
+Writing needs the token as much as reading does, which is worth saying because
+`/v1/encrypt` looks like the harmless direction — no plaintext comes back, no
+key ever leaves. But with `determinism: "subject"` the ciphertext is a function
+of the subject's key and the value alone, so the endpoint will tell any caller
+whether a value they name would produce a ciphertext they have already seen.
+The ciphertexts live in the customer's lake, which is the point of the product,
+so an unauthenticated encrypt endpoint hands a low-entropy column to anyone who
+can reach the port — without their ever calling `/v1/decrypt`. That is a
+property of deterministic encryption rather than a defect in it: the answer is
+to decide who may ask.
 
 Both KEKs come from the environment and never from a flag — a flag is in the
 process list. A KEK generated at boot would make every key written by the
