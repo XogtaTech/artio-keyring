@@ -6,8 +6,20 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// querier is what both *pgxpool.Pool and pgx.Tx offer. The replication gate
+// takes one so that the mint path can run it on the transaction it already
+// holds: a request that holds one pooled connection must never wait for a
+// second, or enough concurrent requests deadlock the pool (see
+// KeysWithRetention).
+type querier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
 
 // ErrReplicationNotEnforced means the database is not configured to block
 // commits on a standby, so minting must not proceed.
@@ -70,11 +82,13 @@ func (r ReplicationStatus) Explain() string {
 	}
 }
 
-// ReplicationStatus reads the primary's current replication state.
-func replicationStatus(ctx context.Context, pool *pgxpool.Pool) (ReplicationStatus, error) {
+// replicationStatus reads the primary's current replication state on q, which
+// is a pool for a standalone check and the mint's own transaction on the mint
+// path.
+func replicationStatus(ctx context.Context, q querier) (ReplicationStatus, error) {
 	var r ReplicationStatus
 
-	err := pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT current_setting('synchronous_commit', true),
 		       current_setting('synchronous_standby_names', true),
 		       pg_is_in_recovery()`).
@@ -88,8 +102,9 @@ func replicationStatus(ctx context.Context, pool *pgxpool.Pool) (ReplicationStat
 		return r, nil
 	}
 
-	rows, err := pool.Query(ctx,
-		`SELECT application_name, sync_state FROM pg_stat_replication`)
+	rows, err := q.Query(ctx,
+		`SELECT coalesce(application_name, ''), coalesce(sync_state, 'unknown')
+		   FROM pg_stat_replication`)
 	if err != nil {
 		return r, fmt.Errorf("pgstore: reading pg_stat_replication: %w", err)
 	}
@@ -128,24 +143,70 @@ func (s *Store) ReplicationStatus(ctx context.Context) (ReplicationStatus, error
 // is the degradation this design offers, and it is why the gate lives on the
 // mint path rather than on the connection.
 func (s *Store) RequireSynchronousReplication(ctx context.Context) error {
+	_, err := s.replicationGate(ctx, s.pool)
+	return err
+}
+
+// replicationGate is RequireSynchronousReplication run on q, additionally
+// reporting whether commits are actually being enforced, which decides how the
+// keys a batch mints are marked.
+//
+// Every statement goes to q and nothing here touches s.pool. On the mint path q
+// is the request's open transaction, so a request holds exactly one connection
+// from Begin to Commit. It used to run the gate and a second status read
+// through the pool while the transaction stayed open, which needed a second
+// connection per request: once concurrent callers exceeded half the pool,
+// every connection was held by a request waiting for another, and keyvaultd
+// hung with every backend "idle in transaction" (MINT-FINDINGS, 25 Sep, arm 3).
+//
+// With an authorised skip in force the gate passes, but the status is still
+// read, so a key minted during a skip while a standby happens to be in sync is
+// not marked unreplicated. A failure to read it then leaves enforcing true, as
+// it always has.
+func (s *Store) replicationGate(ctx context.Context, q querier) (enforcing bool, err error) {
 	skipping, err := s.skipActive()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if skipping {
-		return nil
+		status, err := statusTolerant(ctx, q)
+		if err != nil {
+			return true, nil
+		}
+		return status.Enforcing(), nil
 	}
-	status, err := s.ReplicationStatus(ctx)
+	status, err := replicationStatus(ctx, q)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !status.Enforcing() {
-		return fmt.Errorf("%w: %s", ErrReplicationNotEnforced, status.Explain())
+		return false, fmt.Errorf("%w: %s", ErrReplicationNotEnforced, status.Explain())
 	}
 	// The gate has passed, so this vault has now minted with a standby in
-	// sync. Engage the ratchet: it may never be skipped here again.
-	if err := s.NoteReplicationEnforced(ctx); err != nil {
-		return err
+	// sync. Engage the ratchet: it may never be skipped here again. On the
+	// mint path this commits with the keys it describes, or not at all.
+	if err := noteReplicationEnforced(ctx, q); err != nil {
+		return false, err
 	}
-	return nil
+	return true, nil
+}
+
+// statusTolerant reads the status where a failure is tolerated. On a
+// transaction a failed statement aborts it, so the read goes inside a
+// savepoint (still the same connection) and a failure rolls back only that.
+func statusTolerant(ctx context.Context, q querier) (ReplicationStatus, error) {
+	tx, ok := q.(pgx.Tx)
+	if !ok {
+		return replicationStatus(ctx, q)
+	}
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return ReplicationStatus{}, err
+	}
+	status, err := replicationStatus(ctx, sp)
+	if err != nil {
+		_ = sp.Rollback(ctx)
+		return status, err
+	}
+	return status, sp.Commit(ctx)
 }

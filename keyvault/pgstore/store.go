@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/xogtatech/keyring/core/obs/metrics"
 	"github.com/xogtatech/keyring/core/rotation"
 	"github.com/xogtatech/keyring/core/subjectkey"
 )
@@ -46,6 +47,12 @@ type Store struct {
 	skipReplicationGate bool
 	skipReason          string
 	skipUntil           time.Time
+
+	// Keys this vault actually created, against keys a caller asked for that
+	// already existed. Without the split, a mint benchmark and a resolve
+	// benchmark produce the same number and neither can be told apart.
+	// The zero Counter records nowhere.
+	minted, existing metrics.Counter
 }
 
 // Options configures a Store.
@@ -84,6 +91,9 @@ type Options struct {
 
 	SkipRepGate   bool
 	SkipRepReason string
+
+	// Metrics receives the mint counters; nil means metrics.Default.
+	Metrics *metrics.Registry
 }
 
 // LoadIndex rebuilds the resolve index from the database.
@@ -170,8 +180,16 @@ func New(o Options) (*Store, error) {
 	if window <= 0 {
 		window = DefaultComplianceWindow
 	}
+	reg := o.Metrics
+	if reg == nil {
+		reg = metrics.Default
+	}
+	keys := reg.NewCounter("keyring_subject_keys_total",
+		"Subject keys by whether this vault created them or found them.", "outcome")
 	return &Store{
-		pool: o.Pool, op: o.Operational, restricted: o.Restricted,
+		minted:   keys.With("minted"),
+		existing: keys.With("existing"),
+		pool:     o.Pool, op: o.Operational, restricted: o.Restricted,
 		vaultName: o.VaultName, rotationPolicy: policyOr(o.RotationPolicy),
 		classes:          o.Classes,
 		index:            NewIndex(),
@@ -356,13 +374,15 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 			ErrReadOnly, len(missing), missing)
 	}
 	if needMint {
-		if err := s.RequireSynchronousReplication(ctx); err != nil {
+		// On tx, never through s.pool: this request already holds a pooled
+		// connection inside an open transaction, and asking the pool for a
+		// second one is how keyvaultd deadlocked once concurrent callers
+		// passed half the pool. One request, one connection, start to finish.
+		e, err := s.replicationGate(ctx, tx)
+		if err != nil {
 			return nil, err
 		}
-		status, err := s.ReplicationStatus(ctx)
-		if err == nil {
-			enforcing = status.Enforcing()
-		}
+		enforcing = e
 	}
 
 	// Everything below is set-based, one statement per batch.
@@ -615,6 +635,11 @@ func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 		wrapped[id], keyIDs[id] = ct, keyID
 		versions[id] = s.op.Version()
 		fresh[id] = keyID == mine[id]
+		if fresh[id] {
+			s.minted.Inc()
+		} else {
+			s.existing.Inc()
+		}
 		s.index.Note(id, id)
 	}
 	return rows.Err()

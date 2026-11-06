@@ -56,7 +56,13 @@ func (s *Store) gateState(ctx context.Context) (bool, time.Time, error) {
 // flag is passed, because the estate now contains keys that would survive a
 // failover and mixing in keys that would not is indistinguishable downstream.
 func (s *Store) NoteReplicationEnforced(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, `
+	return noteReplicationEnforced(ctx, s.pool)
+}
+
+// noteReplicationEnforced engages the ratchet on q. Once has_ever_enforced is
+// true the WHERE clause matches nothing, so later calls take no row lock.
+func noteReplicationEnforced(ctx context.Context, q querier) error {
+	_, err := q.Exec(ctx, `
 		UPDATE vault_state
 		   SET has_ever_enforced = true,
 		       first_enforced_at = COALESCE(first_enforced_at, now())

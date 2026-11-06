@@ -121,6 +121,27 @@ new subjects get a retryable `503` and known subjects are still served.
 `make dr-up` builds a primary with a real synchronous standby, which is the
 only configuration in which Keyring will mint.
 
+### Sizing the connection pool
+
+**The pool must exceed the number of concurrent callers.** Set it in the DSN,
+`KEYRING_DSN='postgres://…?pool_max_conns=256'`; without it pgx takes
+max(4, NumCPU). Concurrent callers is every client's in-flight key requests
+added up — for snook, source boxes × `-keyring-concurrency` (the installer's
+`XOGTA_KEYRING_CONC`), so 6 × 16 = 96 on the 11-box estate, which installs
+256 for headroom.
+
+A request holds exactly one connection from `BEGIN` to `COMMIT`, and the
+replication gate runs on that same transaction. It used to borrow a second
+connection for the gate while holding the first, which made the rule 2× and
+the failure a hang rather than a slowdown: past pool/2 concurrent minters every
+connection was "idle in transaction" waiting for another (896 callers against
+a pool of 600 on 25 Sep). A pool smaller than the callers now only queues them.
+
+keyvaultd warns at startup when `pool_max_conns` is below 128, or, when
+`KEYRING_EXPECTED_CALLERS` is set, when it does not exceed that number. Count
+the Postgres side too: `max_connections` must cover the pool of every
+keyvaultd process plus the operator.
+
 ### Skipping the gate
 
 You can mint without a standby, but not easily, because the failure mode is not

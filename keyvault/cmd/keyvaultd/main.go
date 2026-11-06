@@ -9,6 +9,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -58,7 +60,46 @@ const (
 
 	// AckEnvName is named here only so the flag's help text can mention it.
 	AckEnvName = "KEYRING_ACCEPT_UNREPLICATED_KEYS"
+
+	// ExpectedCallersEnv names how many requests the estate will have in
+	// flight at once (sources x per-source keyring concurrency). Set, it
+	// replaces PoolFloor in the startup check.
+	ExpectedCallersEnv = "KEYRING_EXPECTED_CALLERS"
 )
+
+// PoolFloor is the pool_max_conns below which keyvaultd warns at startup.
+//
+// The rule is that the pool must exceed the number of concurrent callers: each
+// request holds exactly one connection from Begin to Commit, so a pool smaller
+// than the callers queues them (slow, not stuck). It used to be 2x, because a
+// minting request took a second connection for the replication gate while
+// holding the first, and past pool/2 callers that hung the service outright;
+// the gate now runs on the request's own transaction. 128 covers the 8-box
+// estate (3 sources x 16 x 2) with headroom; the 11-box estate installs 256.
+// A warning rather than a refusal: a small pool is a throughput problem now,
+// not a correctness one.
+const PoolFloor = 128
+
+// checkPoolSize warns when the pool cannot hold one connection per expected
+// caller. pgx defaults pool_max_conns to max(4, NumCPU) when the DSN does not
+// set it, which is the case that bites.
+func checkPoolSize(maxConns int32, expectedCallers string) (string, bool) {
+	floor, what := int64(PoolFloor), fmt.Sprintf("the floor of %d", PoolFloor)
+	if v := strings.TrimSpace(expectedCallers); v != "" {
+		n, err := strconv.ParseInt(v, 10, 32)
+		if err != nil || n <= 0 {
+			return fmt.Sprintf("%s=%q is not a positive integer; ignoring it", ExpectedCallersEnv, v), true
+		}
+		floor, what = n+1, fmt.Sprintf("%s=%d", ExpectedCallersEnv, n)
+	}
+	if int64(maxConns) >= floor {
+		return "", false
+	}
+	return fmt.Sprintf("pool_max_conns is %d, below %s: the pool must exceed the number "+
+		"of concurrent callers (each request holds one connection for its whole "+
+		"transaction), or requests queue for a connection. Set pool_max_conns in %s",
+		maxConns, what, DSNEnv), true
+}
 
 func main() {
 	addr := flag.String("addr", ":18090", "listen address")
@@ -80,6 +121,19 @@ func main() {
 			AckEnvName+" and is time-boxed by -skip-replication-gate-for")
 	skipFor := flag.Duration("skip-replication-gate-for", time.Hour,
 		"how long the skip lasts before minting pauses again (max 12h)")
+	certFile := flag.String("tls-cert", "",
+		"server certificate. Required unless -dev-allow-plaintext: this service "+
+			"answers with wrapped data encryption keys, and a caller that cannot "+
+			"tell the vault from anything else on the network is a caller that "+
+			"hands its subjects' keys to whatever answers")
+	keyFile := flag.String("tls-key", "", "server private key for -tls-cert")
+	clientCA := flag.String("client-ca", "",
+		"CA that signs client certificates. Set, every caller must present one "+
+			"signed by it: the API token says which caller, the certificate says "+
+			"it is on the estate at all")
+	devAllowPlaintext := flag.Bool("dev-allow-plaintext", false,
+		"serve HTTP without TLS. For the single-host test environment, where the "+
+			"whole estate is one machine's loopback; never for a deployment")
 	adminAddr := flag.String("admin-addr", "",
 		"listener for /metrics, /live and /ready; empty disables it (or ADMIN_ADDR)")
 	logLevel := flag.String("log-level", "", "debug, info, warn or error (default info, or LOG_LEVEL)")
@@ -110,6 +164,9 @@ func main() {
 		fatalf("connecting: %v", err)
 	}
 	defer pool.Close()
+	if msg, warn := checkPoolSize(pool.Config().MaxConns, os.Getenv(ExpectedCallersEnv)); warn {
+		warnf("%s", msg)
+	}
 
 	if *migrate {
 		if _, err := pool.Exec(ctx, pgschema.SQL); err != nil {
@@ -148,6 +205,7 @@ func main() {
 
 	store, err := pgstore.New(pgstore.Options{
 		Pool: pool, Operational: op, Restricted: restricted, Classes: classes,
+		Metrics: rt.Metrics,
 	})
 	if err != nil {
 		fatalf("%v", err)
@@ -277,6 +335,19 @@ func main() {
 		fatalf("admin listener: %v", err)
 	}
 
+	serveTLS := *certFile != "" || *keyFile != ""
+	if serveTLS && (*certFile == "" || *keyFile == "") {
+		fatalf("-tls-cert and -tls-key go together")
+	}
+	if !serveTLS && !*devAllowPlaintext {
+		fatalf("refusing to serve keys over plaintext: pass -tls-cert and -tls-key, " +
+			"or -dev-allow-plaintext on a single-host test environment")
+	}
+	tlsCfg, err := serverTLS(*clientCA)
+	if err != nil {
+		fatalf("%v", err)
+	}
+
 	srv := &http.Server{
 		Addr: *addr,
 		Handler: api.Routes(api.Options{
@@ -285,6 +356,7 @@ func main() {
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		TLSConfig:         tlsCfg,
 	}
 
 	go func() {
@@ -294,12 +366,48 @@ func main() {
 		_ = srv.Shutdown(shutdown)
 	}()
 
-	infof("keyring keyvault on %s (KEK version %d, retention classes %s)",
-		*addr, *kekVersion, *classSpec)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	how := "plaintext"
+	if serveTLS {
+		how = "TLS"
+		if *clientCA != "" {
+			how = "mutual TLS"
+		}
+	}
+	infof("keyring keyvault on %s over %s (KEK version %d, retention classes %s)",
+		*addr, how, *kekVersion, *classSpec)
+	if serveTLS {
+		err = srv.ListenAndServeTLS(*certFile, *keyFile)
+	} else {
+		err = srv.ListenAndServe()
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fatalf("%v", err)
 	}
 	infof("stopped")
+}
+
+// serverTLS is the listener's configuration: TLS 1.2 as a floor, and client
+// certificates when a CA is named.
+//
+// The API token authenticates the caller. The certificate is a second, earlier
+// question — whether the thing connecting belongs on this estate — and it is
+// asked before any request body is read, which is where a token check happens.
+func serverTLS(clientCA string) (*tls.Config, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if clientCA == "" {
+		return cfg, nil
+	}
+	pem, err := os.ReadFile(clientCA)
+	if err != nil {
+		return nil, fmt.Errorf("reading client CA: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("client CA %s contains no usable certificates", clientCA)
+	}
+	cfg.ClientCAs = pool
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	return cfg, nil
 }
 
 // logger is the process logger; the request path logs through api.Options.
