@@ -404,9 +404,13 @@ than merely invalid.
 ## Licence
 
 **Business Source License 1.1**, converting to Apache-2.0 on 2030-08-31. You may
-read the source, audit it, modify it, and run it in production for any internal
-purpose at any scale — including processing your customers' data. What the
-licence withholds is offering it to third parties as a hosted service.
+read the source, audit it, modify it, and run it anywhere for development,
+testing and evaluation. Production use is free for an organization that,
+with its affiliates, has fewer than 50 employees and less than US$50 million
+in annual revenue, including processing its customers' data; any other
+production deployment needs a commercial licence from Xogta Technologies
+Limited. No one may offer it to third parties as a hosted service under the
+grant.
 
 One licence for the whole repository, deliberately. A per-package split reads
 well and is a maintenance tax: every new package becomes a decision, and the
