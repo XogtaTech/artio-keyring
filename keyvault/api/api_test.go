@@ -90,7 +90,7 @@ func testServiceWithStore(t *testing.T) (http.Handler, *pgstore.Store) {
 		t.Fatal(err)
 	}
 	return Routes(Options{
-		Store: store, RestrictedCapability: "test-cap",
+		Store: store, RestrictedCapability: "test-cap", APIToken: testToken,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}), store
 }
@@ -110,6 +110,7 @@ func call(t *testing.T, h http.Handler, method, path, body, cap string) (int, ma
 	} else {
 		r = httptest.NewRequest(method, path, bytes.NewBufferString(body))
 	}
+	r.Header.Set("authorization", testToken)
 	if cap != "" {
 		r.Header.Set("x-restricted-capability", cap)
 	}

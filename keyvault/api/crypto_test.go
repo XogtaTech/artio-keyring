@@ -16,6 +16,7 @@ import (
 func callRaw(t *testing.T, h http.Handler, method, path, body, cap string) (int, string) {
 	t.Helper()
 	r := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+	r.Header.Set("authorization", testToken)
 	if cap != "" {
 		r.Header.Set("x-restricted-capability", cap)
 	}

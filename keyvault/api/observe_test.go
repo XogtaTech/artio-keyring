@@ -22,13 +22,14 @@ func TestRoutesCarryRequestIdsAndRouteMetrics(t *testing.T) {
 	}
 	reg := metrics.NewRegistry()
 	h := Routes(Options{
-		Store: store, RestrictedCapability: "test-cap",
+		Store: store, RestrictedCapability: "test-cap", APIToken: testToken,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Metrics: reg,
 	})
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
 	subReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/subject?subject=nobody", nil)
+	subReq.Header.Set("authorization", testToken)
 	subReq.Header.Set("x-restricted-capability", "test-cap")
 	resp, err := http.DefaultClient.Do(subReq)
 	if err != nil {
@@ -39,6 +40,7 @@ func TestRoutesCarryRequestIdsAndRouteMetrics(t *testing.T) {
 		t.Fatalf("no request id echoed: %q", resp.Header.Get("X-Request-Id"))
 	}
 	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/holds", nil)
+	req.Header.Set("authorization", testToken)
 	resp, _ = http.DefaultClient.Do(req)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
