@@ -79,8 +79,9 @@ func (s *server) encrypt(w http.ResponseWriter, r *http.Request) {
 
 	out := cryptoResponse{Values: make([]string, len(keys)), Stats: map[string]int{}}
 	minted := 0
+	batch := envelope.NewBatch(len(keys))
 	for i, k := range keys {
-		sealed, err := envelope.Encrypt(k.DEK, k.KeyID, req.Values[i], det)
+		sealed, err := batch.Encrypt(k.DEK, k.KeyID, req.Values[i], det)
 		if err != nil {
 			s.log.ErrorContext(r.Context(), "encrypt failed", "error", err)
 			writeErr(w, http.StatusInternalServerError, "encryption failed")
@@ -134,8 +135,9 @@ func (s *server) decrypt(w http.ResponseWriter, r *http.Request) {
 	defer pgstore.Zero(keys)
 
 	out := cryptoResponse{Values: make([]string, len(keys)), Stats: map[string]int{}}
+	batch := envelope.NewBatch(0)
 	for i, k := range keys {
-		plain, err := envelope.Decrypt(k.DEK, req.Values[i])
+		plain, err := batch.Decrypt(k.DEK, req.Values[i])
 		if err != nil {
 			// Not logged with the value: a failure to open is reported by
 			// position, never by content.

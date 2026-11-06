@@ -63,35 +63,55 @@ func Encrypt(dek []byte, keyID, plaintext string, d Determinism) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if strings.Contains(keyID, ":") {
-		return "", fmt.Errorf("envelope: key id %q contains a colon", keyID)
-	}
-	if strings.TrimSpace(keyID) == "" {
-		return "", errors.New("envelope: key id is required")
+	if err := checkKeyID(keyID); err != nil {
+		return "", err
 	}
 
-	nonce := make([]byte, aead.NonceSize())
+	var nonce []byte
 	switch d {
 	case Subject:
-		// The nonce is a MAC of the plaintext under the subject's own key.
-		// Deriving it from the key as well as the value is what keeps the
-		// determinism inside one person: two people holding different keys
-		// produce different nonces for the same value, so equality does not
-		// leak across the subject boundary.
-		mac := hmac.New(sha256.New, dek)
-		mac.Write([]byte("keyring/envelope/nonce\x00"))
-		mac.Write([]byte(plaintext))
-		copy(nonce, mac.Sum(nil))
+		nonce = subjectNonce(dek, plaintext, aead.NonceSize())
 	case None, "":
+		nonce = make([]byte, aead.NonceSize())
 		if _, err := rand.Read(nonce); err != nil {
 			return "", fmt.Errorf("envelope: generating nonce: %w", err)
 		}
 	default:
 		return "", fmt.Errorf("envelope: unknown determinism %q", d)
 	}
+	return seal(aead, nonce, keyID, plaintext), nil
+}
 
-	ct := aead.Seal(nil, nonce, []byte(plaintext), []byte(keyID))
-	return Prefix + keyID + ":" + enc.EncodeToString(append(nonce, ct...)), nil
+func checkKeyID(keyID string) error {
+	if strings.Contains(keyID, ":") {
+		return fmt.Errorf("envelope: key id %q contains a colon", keyID)
+	}
+	if strings.TrimSpace(keyID) == "" {
+		return errors.New("envelope: key id is required")
+	}
+	return nil
+}
+
+// subjectNonce is the deterministic nonce: a MAC of the plaintext under the
+// subject's own key. Deriving it from the key as well as the value is what
+// keeps the determinism inside one person: two people holding different keys
+// produce different nonces for the same value, so equality does not leak
+// across the subject boundary.
+func subjectNonce(dek []byte, plaintext string, size int) []byte {
+	mac := hmac.New(sha256.New, dek)
+	mac.Write([]byte("keyring/envelope/nonce\x00"))
+	mac.Write([]byte(plaintext))
+	sum := mac.Sum(nil)
+	return sum[:size]
+}
+
+// seal is the ciphertext's wire form: one allocation holds nonce and
+// ciphertext, encoded after the key id.
+func seal(aead cipher.AEAD, nonce []byte, keyID, plaintext string) string {
+	buf := make([]byte, len(nonce), len(nonce)+len(plaintext)+aead.Overhead())
+	copy(buf, nonce)
+	buf = aead.Seal(buf, nonce, []byte(plaintext), []byte(keyID))
+	return Prefix + keyID + ":" + enc.EncodeToString(buf)
 }
 
 // Decrypt opens a value produced by Encrypt.
@@ -104,6 +124,10 @@ func Decrypt(dek []byte, encoded string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return open(aead, keyID, body)
+}
+
+func open(aead cipher.AEAD, keyID, body string) (string, error) {
 	raw, err := enc.DecodeString(body)
 	if err != nil {
 		return "", fmt.Errorf("envelope: %w", ErrNotEnciphered)
