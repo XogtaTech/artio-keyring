@@ -36,7 +36,11 @@ func (c *Client) Decrypt(ctx context.Context, subjects, values []string) ([]stri
 		mu       sync.Mutex
 		firstErr error
 	)
-	sem := make(chan struct{}, c.concurrency)
+	// The client's semaphore, not a fresh one: see Client.sem.
+	sem := c.sem
+	if sem == nil {
+		sem = make(chan struct{}, c.concurrency)
+	}
 
 	bounds := c.plan(len(values))
 	for b := 0; b+1 < len(bounds); b++ {

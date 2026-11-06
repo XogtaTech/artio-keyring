@@ -111,7 +111,14 @@ type Options struct {
 
 	Window      int
 	Concurrency int
-	Attempts    int
+
+	// MinPerRequest is the least work a divided part may carry. Zero means
+	// the package MinPerRequest. It is the real ceiling on concurrency:
+	// plan() never makes more parts than n/MinPerRequest, so a caller handing
+	// over 8192 values gets at most eight requests in flight however high
+	// Concurrency is set.
+	MinPerRequest int
+	Attempts      int
 	// MaxElapsed bounds a whole batch. Zero means DefaultMaxElapsed.
 	MaxElapsed time.Duration
 	HTTPClient *http.Client
@@ -125,9 +132,22 @@ type Client struct {
 	capability  string
 	window      int
 	concurrency int
-	attempts    int
-	maxElapsed  time.Duration
-	http        *http.Client
+	// minPerRequest floors a divided part. Zero means MinPerRequest.
+	minPerRequest int
+	attempts      int
+	maxElapsed    time.Duration
+	http          *http.Client
+
+	// sem bounds requests in flight across the client, not per call.
+	//
+	// It was created inside Encrypt, which bounded one call and nothing else.
+	// A caller with N concurrent workers therefore ran N x concurrency requests
+	// at once: 64 decode workers at -keyring-concurrency 64 put 3,382 requests
+	// in flight against a keyvaultd whose pool holds 600. Every connection ends
+	// up inside a transaction, the per-request replication gate can never get
+	// one of its own, and the whole extract deadlocks with every goroutine in
+	// IO wait. snook-tokstage's client has always had it here, for this reason.
+	sem chan struct{}
 }
 
 var errRedirect = errors.New("keyring: vault redirects are not permitted")
@@ -144,8 +164,9 @@ func New(o Options) (*Client, error) {
 	c := &Client{
 		endpoint: ep, dataset: o.Dataset, auth: o.Auth, capability: o.RestrictedCapability,
 		window: o.Window, concurrency: o.Concurrency, attempts: o.Attempts,
-		maxElapsed: o.MaxElapsed,
-		http:       o.HTTPClient,
+		minPerRequest: o.MinPerRequest,
+		maxElapsed:    o.MaxElapsed,
+		http:          o.HTTPClient,
 	}
 	if c.window <= 0 {
 		c.window = DefaultWindow
@@ -153,6 +174,7 @@ func New(o Options) (*Client, error) {
 	if c.concurrency <= 0 {
 		c.concurrency = DefaultConcurrency
 	}
+	c.sem = make(chan struct{}, c.concurrency)
 	if c.attempts <= 0 {
 		c.attempts = DefaultAttempts
 	}
@@ -160,7 +182,14 @@ func New(o Options) (*Client, error) {
 		c.maxElapsed = DefaultMaxElapsed
 	}
 	if c.http == nil {
-		c.http = &http.Client{Timeout: 60 * time.Second}
+		// Not a bare http.Client: that uses http.DefaultTransport, which keeps
+		// two idle connections per host. With this client's concurrency that
+		// means a fresh socket per request and, at volume, an exhausted
+		// ephemeral port range. Size the pool to the concurrency it is allowed.
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.MaxIdleConnsPerHost = c.concurrency
+		tr.MaxIdleConns = c.concurrency * 2
+		c.http = &http.Client{Timeout: 60 * time.Second, Transport: tr}
 	}
 	// A 307/308 replays plaintext and a 301/302 can forward credentials.
 	// Endpoint changes require configuration, not an upstream Location header.
@@ -182,7 +211,11 @@ func (c *Client) plan(n int) []int {
 	}
 	parts := (n + c.window - 1) / c.window
 	if parts < c.concurrency {
-		if want := n / MinPerRequest; want > parts {
+		minPer := c.minPerRequest
+		if minPer <= 0 {
+			minPer = MinPerRequest
+		}
+		if want := n / minPer; want > parts {
 			parts = want
 		}
 		if parts > c.concurrency {
