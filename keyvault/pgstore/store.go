@@ -660,9 +660,21 @@ func (s *Store) aliasBatch(ctx context.Context, tx pgx.Tx, aliases, targets []st
 
 // sightingBatch records which datasets hold this batch's subjects.
 func (s *Store) sightingBatch(ctx context.Context, tx pgx.Tx, subjects []string, dataset string) error {
+	// The anti-join is what makes a warm batch cheap. On a resolve run every
+	// subject already has its sighting, and ON CONFLICT DO NOTHING alone
+	// still attempts the insert for each one: a speculative insertion, a
+	// primary-key probe and a heap check, 20 µs and five buffers per subject
+	// (165 ms for a batch of 8,192 on the 9 November estate). Filtering with
+	// NOT EXISTS first turns the already-seen subjects into an index-only
+	// probe, 4.4 µs and four buffers, and only the new ones reach the insert.
+	// That statement was most of 33 cores of Postgres on the keyring box at
+	// 1.06M rows/s, and the box's ceiling. ON CONFLICT stays for the race
+	// between two batches first sighting the same subject.
 	_, err := tx.Exec(ctx, `
 		INSERT INTO dataset_sighting (subject_id, dataset)
 		SELECT u.sid, $2 FROM unnest($1::text[]) AS u(sid)
+		 WHERE NOT EXISTS (SELECT 1 FROM dataset_sighting d
+		                    WHERE d.subject_id = u.sid AND d.dataset = $2)
 		ON CONFLICT DO NOTHING`, subjects, dataset)
 	if err != nil {
 		return fmt.Errorf("pgstore: recording sightings: %w", err)
