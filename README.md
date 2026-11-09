@@ -403,7 +403,7 @@ than merely invalid.
 
 ## Licence
 
-**Business Source License 1.1**, converting to Apache-2.0 on 2030-08-31. You may
+**Business Source License 1.1**, converting to Apache-2.0 four years after each version's first public release. You may
 read the source, audit it, modify it, and run it anywhere for development,
 testing and evaluation. Production use is free for an organization that,
 with its affiliates, has fewer than 50 employees and less than US$50 million
