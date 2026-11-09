@@ -342,6 +342,9 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 				return nil, &ErrShredded{Subject: sub, ShreddedAt: at}
 			}
 		}
+		if err := s.recheckVaultIdentity(ctx); err != nil {
+			return nil, err
+		}
 		return s.unwrapBatch(ctx, nil, subjects, subjects, wrapped, keyIDs, versions, fromMemory, nil)
 	}
 
@@ -813,6 +816,42 @@ func (s *Store) sightingBatch(ctx context.Context, tx pgx.Tx, subjects []string,
 	return nil
 }
 
+// IdentityRecheckInterval bounds how long a process may keep answering from
+// memory without asking the database whether it is still the one the index was
+// built from.
+//
+// A batch answered wholly from memory opens no transaction and so would never
+// notice a replaced database; a stale process once served ten million subjects
+// that way and wrote none of them. One second keeps that window short, and the
+// cost is a single one-row query per process per second while traffic flows,
+// and none at all while it is idle, because the check is made by the request
+// that finds the interval elapsed.
+const IdentityRecheckInterval = time.Second
+
+// recheckVaultIdentity is the memory path's identity check: it asks the
+// database only when IdentityRecheckInterval has passed since the last
+// successful check, and goes through the pool because no transaction is open.
+func (s *Store) recheckVaultIdentity(ctx context.Context) error {
+	now := time.Now()
+	if now.UnixNano()-s.index.checkedAt.Load() < int64(IdentityRecheckInterval) {
+		return nil
+	}
+	want := s.index.VaultID()
+	if want == "" {
+		return nil
+	}
+	var got string
+	if err := s.pool.QueryRow(ctx, `SELECT vault_id FROM vault_state`).Scan(&got); err != nil {
+		return fmt.Errorf("pgstore: reading vault identity: %w", err)
+	}
+	if got != want {
+		s.index.Invalidate()
+		return fmt.Errorf("%w: loaded from %s, now talking to %s", ErrVaultReplaced, want, got)
+	}
+	s.index.checkedAt.Store(now.UnixNano())
+	return nil
+}
+
 // checkVaultIdentity refuses to proceed if the database is not the one this
 // process built its index from.
 func (s *Store) checkVaultIdentity(ctx context.Context, tx pgx.Tx) error {
@@ -828,6 +867,7 @@ func (s *Store) checkVaultIdentity(ctx context.Context, tx pgx.Tx) error {
 		s.index.Invalidate()
 		return fmt.Errorf("%w: loaded from %s, now talking to %s", ErrVaultReplaced, want, got)
 	}
+	s.index.checkedAt.Store(time.Now().UnixNano())
 	return nil
 }
 

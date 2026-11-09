@@ -92,6 +92,11 @@ type Index struct {
 	// Atomic rather than under mu: a resolve answered from memory should take
 	// the read lock once, not a write lock for its own accounting.
 	hits, misses atomic.Uint64
+
+	// checkedAt is when the database last confirmed the vault identity this
+	// index was built from, as unix nanoseconds. Atomic because the memory
+	// path reads it on every batch and must not take a write lock to do so.
+	checkedAt atomic.Int64
 }
 
 // wrappedKey is one subject's key as the table holds it.
@@ -283,6 +288,7 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	ix.keys, ix.sightings = keys, sightings
 	ix.syncedTo = loadedAt
 	ix.vaultID = vaultID
+	ix.checkedAt.Store(loadedAt.UnixNano())
 	ix.mu.Unlock()
 	return nil
 }

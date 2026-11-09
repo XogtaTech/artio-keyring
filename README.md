@@ -179,7 +179,7 @@ the shape Custody uses, whose logs read `resolved_from_db=0` on essentially
 every batch. The index is rebuilt by a full scan at startup:
 
 ```
-resolve index: 12000000 live, 0 erased, loaded in 8.608s
+resolve index: 12000000 live, 0 erased, 12000000 wrapped keys, 12000000 sightings, loaded in 8.608s
 keyvaultd RSS: 0.82 GB   (73 bytes per subject)
 ```
 

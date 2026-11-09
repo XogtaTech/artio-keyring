@@ -231,3 +231,26 @@ func TestUnwrapFailureOnTheRowIsAnError(t *testing.T) {
 		t.Fatal("want an unwrap error")
 	}
 }
+
+// A batch that needs the database notices a replaced vault at once, whatever
+// the recheck clock says; one that does not notices within the interval.
+func TestVaultReplacementIsRefusedForAnUnseenSubject(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "d", []string{"customer:1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE vault_state SET vault_id = gen_random_uuid()`); err != nil {
+		t.Fatal(err)
+	}
+	// Inside the interval the held subject is still served, by design.
+	if _, err := s.Keys(ctx, "d", []string{"customer:1"}); err != nil {
+		t.Fatalf("recheck fired early: %v", err)
+	}
+	if _, err := s.Keys(ctx, "d", []string{"customer:1", "customer:2"}); !errors.Is(err, ErrVaultReplaced) {
+		t.Fatalf("err = %v, want ErrVaultReplaced", err)
+	}
+}

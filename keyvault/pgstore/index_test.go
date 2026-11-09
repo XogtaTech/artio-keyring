@@ -192,10 +192,10 @@ func TestVaultReplacementIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A batch wholly answered from memory touches no database and so cannot
-	// notice; the first batch that needs one — here, a subject the index has
-	// never seen — must. That is the trade the in-memory key map makes.
-	_, err := s.Keys(ctx, "d", []string{"customer:1", "customer:2"})
+	// A batch wholly answered from memory checks the identity only once the
+	// recheck interval has passed, so make it pass.
+	s.index.checkedAt.Store(0)
+	_, err := s.Keys(ctx, "d", []string{"customer:1"})
 	if !errors.Is(err, ErrVaultReplaced) {
 		t.Fatalf("err = %v, want ErrVaultReplaced — the vault served keys from an "+
 			"index describing a database that is gone", err)
