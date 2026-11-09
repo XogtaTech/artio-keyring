@@ -112,6 +112,10 @@ func (s *Store) UseMappedIndex(path string) { s.index.UseMappedFile(path) }
 // the delta carries on top of it.
 func (s *Store) IndexCoverage() (mapped, delta int) { return s.index.Mapped() }
 
+// IndexHeld reports how many wrapped keys and dataset sightings the index
+// holds in memory.
+func (s *Store) IndexHeld() (keys, sightings int) { return s.index.Held() }
+
 // IndexStats reports the index's size and how much traffic it absorbs.
 func (s *Store) IndexStats() (live, erased int, hits, misses uint64) {
 	return s.index.Stats()
@@ -252,6 +256,95 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 		days = d
 	}
 
+	// The index answers first. Custody resolves from shards and reaches
+	// Postgres only to assign; this is the same, and like Custody's it is a
+	// correctness dependency rather than a cache — see Index.
+	canonical := make(map[string]string, len(subjects))
+	shredded := map[string]time.Time{}
+	wrapped := make(map[string][]byte, len(subjects))
+	keyIDs := make(map[string]string, len(subjects))
+	versions := make(map[string]int, len(subjects))
+	// The subjects whose key came from memory, so a failed unwrap knows which
+	// ones to doubt and re-read.
+	fromMemory := map[string]struct{}{}
+
+	var ask []string
+	loaded := s.index.Loaded()
+	if loaded {
+		seen := make(map[string]struct{}, len(subjects))
+		for _, sub := range subjects {
+			if _, dup := seen[sub]; dup {
+				continue
+			}
+			seen[sub] = struct{}{}
+			// An erased subject is refused from memory, and early: it must
+			// not be answered while a query is in flight, and a nightly load
+			// should not re-ask the table on every batch.
+			//
+			// A subject holding a key as its own canonical is answered from
+			// the entry. Anything else — absent, aliased, keyless — is asked
+			// of the table: absence means ask, never mint from a guess.
+			k, at, ok, gone := s.index.ResolveKey(sub)
+			switch {
+			case gone:
+				shredded[sub] = at
+				canonical[sub] = sub
+			case ok:
+				canonical[sub] = sub
+				wrapped[sub], keyIDs[sub], versions[sub] = k.ct, k.keyID, k.version
+				fromMemory[sub] = struct{}{}
+			default:
+				ask = append(ask, sub)
+			}
+		}
+		if len(ask) > 0 {
+			s.index.miss()
+		} else {
+			s.index.hit()
+		}
+	} else {
+		ask = subjects
+	}
+
+	// Which subjects still need a sighting row. The set sits in front of the
+	// anti-join in sightingBatch: it spares the statement, not just its scan.
+	var sightPending, distinct []string
+	if dataset != "" && s.role != RoleReadOnly {
+		distinct = make([]string, 0, len(subjects))
+		seenSub := make(map[string]struct{}, len(subjects))
+		for _, sub := range subjects {
+			if _, dup := seenSub[sub]; dup {
+				continue
+			}
+			seenSub[sub] = struct{}{}
+			distinct = append(distinct, sub)
+		}
+		sightPending = distinct
+		if loaded {
+			// Not for a batch about to be refused: it records nothing, and
+			// asking would open a transaction just to fail.
+			if len(shredded) > 0 {
+				sightPending = nil
+			} else {
+				sightPending = s.index.Unsighted(dataset, distinct)
+			}
+		}
+	}
+
+	var tx pgx.Tx
+	if len(ask) == 0 && days == 0 && len(sightPending) == 0 {
+		// A pure resolve: every subject is known, holds its own key, and has
+		// nothing to record. No transaction, no identity check and no query —
+		// nothing here touches the database, so there is nothing for the
+		// check to protect. Erased subjects are refused just below.
+		for _, sub := range subjects {
+			if at, gone := shredded[sub]; gone {
+				return nil, &ErrShredded{Subject: sub, ShreddedAt: at}
+			}
+		}
+		return s.unwrapBatch(ctx, nil, subjects, subjects, wrapped, keyIDs, versions, fromMemory, nil)
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: begin: %w", err)
@@ -263,48 +356,6 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 	// transaction we are opening anyway.
 	if err := s.checkVaultIdentity(ctx, tx); err != nil {
 		return nil, err
-	}
-
-	// The index answers first. Custody resolves from shards and reaches
-	// Postgres only to assign; this is the same, and like Custody's it is a
-	// correctness dependency rather than a cache — see Index.
-	canonical := make(map[string]string, len(subjects))
-	shredded := map[string]time.Time{}
-	wrapped := map[string][]byte{}
-	keyIDs := map[string]string{}
-	versions := map[string]int{}
-
-	var ask []string
-	if s.index.Loaded() {
-		seen := make(map[string]struct{}, len(subjects))
-		for _, sub := range subjects {
-			if _, dup := seen[sub]; dup {
-				continue
-			}
-			seen[sub] = struct{}{}
-			// The index answers whether a subject was erased, and that is
-			// the answer worth having without a query: an erased subject
-			// must be refused rather than minted for, and refusing it early
-			// keeps a nightly load from re-asking on every batch.
-			//
-			// A live subject still goes to the table. The index holds
-			// identifiers rather than key material, deliberately, so the
-			// wrapped DEK is read from the row it lives in.
-			_, at, _, gone := s.index.Lookup(sub)
-			if gone {
-				shredded[sub] = at
-				canonical[sub] = sub
-				continue
-			}
-			ask = append(ask, sub)
-		}
-		if len(ask) > 0 {
-			s.index.miss()
-		} else {
-			s.index.hit()
-		}
-	} else {
-		ask = subjects
 	}
 
 	if len(ask) > 0 {
@@ -446,17 +497,8 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 	// where ciphertext was written, established at ingestion; the decrypting
 	// side reads that ciphertext and has nothing to add to it. Skipping the
 	// write is also what makes a pure resolve possible on a standby at all.
-	if dataset != "" && s.role != RoleReadOnly {
-		distinct := make([]string, 0, len(seenTarget))
-		seenSub := make(map[string]struct{}, len(subjects))
-		for _, sub := range subjects {
-			if _, dup := seenSub[sub]; dup {
-				continue
-			}
-			seenSub[sub] = struct{}{}
-			distinct = append(distinct, sub)
-		}
-		if err := s.sightingBatch(ctx, tx, distinct, dataset); err != nil {
+	if len(sightPending) > 0 {
+		if err := s.sightingBatch(ctx, tx, sightPending, dataset); err != nil {
 			return nil, err
 		}
 	}
@@ -469,8 +511,51 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 		}
 	}
 
+	out, err := s.unwrapBatch(ctx, tx, subjects, targets, wrapped, keyIDs, versions, fromMemory, fresh)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("pgstore: commit: %w", err)
+	}
+
+	// Into memory only now the transaction has committed: a key noted for a
+	// mint that then rolled back would be served for a row that does not
+	// exist, and everything encrypted under it would be unreadable.
+	for t := range seenTarget {
+		if _, mem := fromMemory[t]; !mem && targetIsSelf(t, canonical) &&
+			wrapped[t] != nil && keyIDs[t] != "" {
+			s.index.NoteKey(t, keyIDs[t], versions[t], wrapped[t])
+		}
+	}
+	if len(sightPending) > 0 {
+		s.index.NoteSightings(dataset, sightPending)
+	}
+	return out, nil
+}
+
+// targetIsSelf reports whether t was requested as itself and resolved to
+// itself, which is the only shape the key map holds.
+func targetIsSelf(t string, canonical map[string]string) bool {
+	c, ok := canonical[t]
+	return ok && c == t
+}
+
+// unwrapBatch opens the key of each subject and builds the result.
+//
+// A key served from memory that will not open is doubted rather than trusted:
+// the entry is dropped, the row is read again through the database inside a
+// transaction (tx, or one begun here for a pure resolve) with the identity
+// check, and the unwrap is retried once. A rotation that retired a KEK
+// version in another process is the ordinary cause. Only a failure on the
+// fresh row is an error.
+func (s *Store) unwrapBatch(ctx context.Context, tx pgx.Tx, subjects []string,
+	targets []string, wrapped map[string][]byte, keyIDs map[string]string,
+	versions map[string]int, fromMemory map[string]struct{}, fresh map[string]bool) ([]Key, error) {
+
 	out := make([]Key, len(subjects))
-	unwrapped := make(map[string][]byte, len(seenTarget))
+	unwrapped := make(map[string][]byte, len(subjects))
 	for i, sub := range subjects {
 		target := targets[i]
 		dek, done := unwrapped[target]
@@ -478,18 +563,58 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 			var err error
 			// The version the row recorded, not a guess: during a rotation
 			// the estate holds rows under both keys at once.
-			if dek, err = s.op.Unwrap(target, versions[target], wrapped[target]); err != nil {
-				return nil, fmt.Errorf("pgstore: unwrapping key for %s: %w", target, err)
+			dek, err = s.op.Unwrap(target, versions[target], wrapped[target])
+			if err != nil {
+				if _, mem := fromMemory[target]; !mem {
+					return nil, fmt.Errorf("pgstore: unwrapping key for %s: %w", target, err)
+				}
+				s.index.DropKey(target)
+				delete(fromMemory, target)
+				if dek, err = s.rereadAndUnwrap(ctx, &tx, target, wrapped, keyIDs, versions); err != nil {
+					return nil, err
+				}
 			}
 			unwrapped[target] = dek
 		}
 		out[i] = Key{Subject: sub, KeyID: keyIDs[target], DEK: dek, Minted: fresh[target]}
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("pgstore: commit: %w", err)
-	}
 	return out, nil
+}
+
+// rereadAndUnwrap is the fallback for a stale memory entry. When called
+// without a transaction it opens a short read-only one, and closes it again.
+func (s *Store) rereadAndUnwrap(ctx context.Context, txp *pgx.Tx, target string,
+	wrapped map[string][]byte, keyIDs map[string]string, versions map[string]int) ([]byte, error) {
+
+	tx := *txp
+	if tx == nil {
+		var err error
+		if tx, err = s.pool.Begin(ctx); err != nil {
+			return nil, fmt.Errorf("pgstore: begin: %w", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := s.checkVaultIdentity(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
+	_, sh, w, k, v, err := s.loadSubjects(ctx, tx, []string{target})
+	if err != nil {
+		return nil, err
+	}
+	if at, gone := sh[target]; gone {
+		return nil, &ErrShredded{Subject: target, ShreddedAt: at}
+	}
+	ct, ok := w[target]
+	if !ok {
+		return nil, fmt.Errorf("pgstore: key for %s is gone from the table", target)
+	}
+	wrapped[target], keyIDs[target], versions[target] = ct, k[target], v[target]
+	dek, err := s.op.Unwrap(target, v[target], ct)
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: unwrapping key for %s: %w", target, err)
+	}
+	s.index.NoteKey(target, k[target], v[target], ct)
+	return dek, nil
 }
 
 func (s *Store) loadSubjects(ctx context.Context, tx pgx.Tx, subjects []string) (
@@ -619,7 +744,7 @@ func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 		       minted_unreplicated = CASE WHEN subject.dek_ct IS NULL
 		                                  THEN EXCLUDED.minted_unreplicated
 		                                  ELSE subject.minted_unreplicated END
-		RETURNING subject_id, key_id, dek_ct`,
+		RETURNING subject_id, key_id, dek_ct, dek_version`,
 		targets, ids, cts, s.op.Version(), unreplicated)
 	if err != nil {
 		return fmt.Errorf("pgstore: minting %d keys: %w", len(targets), err)
@@ -629,11 +754,17 @@ func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 	for rows.Next() {
 		var id, keyID string
 		var ct []byte
-		if err := rows.Scan(&id, &keyID, &ct); err != nil {
+		var version *int
+		if err := rows.Scan(&id, &keyID, &ct, &version); err != nil {
 			return err
 		}
 		wrapped[id], keyIDs[id] = ct, keyID
+		// The version the row holds, which differs from ours when this call
+		// adopted a key a concurrent batch minted under another KEK version.
 		versions[id] = s.op.Version()
+		if version != nil {
+			versions[id] = *version
+		}
 		fresh[id] = keyID == mine[id]
 		if fresh[id] {
 			s.minted.Inc()

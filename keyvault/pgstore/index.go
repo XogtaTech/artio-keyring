@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xogtatech/keyring/core/shardidx"
@@ -67,12 +68,45 @@ type Index struct {
 	// path is where the built file lives, empty when none is configured.
 	path string
 
-	hits, misses uint64
+	// keys holds the wrapped DEK of every live subject that is its own
+	// canonical, so a warm resolve is a map lookup and never a query.
+	//
+	// Ciphertext only, exactly the bytes of subject.dek_ct. The KEK stays in
+	// the operational set and the plaintext DEK exists only for the length of
+	// a request, so a heap dump of this process shows what a dump of the table
+	// would: keys that cannot be opened without the KEK. Process memory only;
+	// the mapped file stays identifiers.
+	//
+	// An entry means "this subject holds this key and is its own canonical as
+	// of the last time the row was read". It is dropped, never patched, by
+	// anything that cannot say what the row now holds: a link, a listener
+	// note, an unwrap that failed.
+	keys map[string]wrappedKey
+
+	// sightings is, per dataset, the subjects that already have a
+	// dataset_sighting row, so a warm batch does not ask the database to
+	// confirm what it wrote last time. A fact about where ciphertext lives
+	// and never revoked by anything but the subject's erasure.
+	sightings map[string]map[string]struct{}
+
+	// Atomic rather than under mu: a resolve answered from memory should take
+	// the read lock once, not a write lock for its own accounting.
+	hits, misses atomic.Uint64
+}
+
+// wrappedKey is one subject's key as the table holds it.
+type wrappedKey struct {
+	keyID   string
+	version int
+	ct      []byte
 }
 
 // NewIndex returns an index that has not been loaded, and so claims nothing.
 func NewIndex() *Index {
-	return &Index{delta: map[string]string{}, erased: map[string]time.Time{}}
+	return &Index{
+		delta: map[string]string{}, erased: map[string]time.Time{},
+		keys: map[string]wrappedKey{}, sightings: map[string]map[string]struct{}{},
+	}
 }
 
 // UseMappedFile points the index at a built file. Called before Load; an empty
@@ -143,9 +177,10 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 		}
 	}
 
-	// Two scans, and neither reads key material. Tombstones in full, because
-	// an erasure must be authoritative however old it is; live subjects only
-	// past the watermark, because the file covers the rest.
+	// Tombstones in full, because an erasure must be authoritative however old
+	// it is; live identifiers only past the watermark, because the file covers
+	// the rest. Wrapped keys and sightings follow, and those are read for every
+	// live subject: the file holds identifiers only and says nothing of keys.
 	erased := map[string]time.Time{}
 	rows, err := s.pool.Query(ctx,
 		`SELECT subject_id, shredded_at FROM subject WHERE shredded_at IS NOT NULL`)
@@ -186,11 +221,66 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 		return err
 	}
 
+	// Streamed row by row into the final maps, never collected into a slice:
+	// production holds tens of millions of rows. Only a subject that is its own
+	// canonical is kept, since a linked identifier resolves through another
+	// row and its own key must not be served as the group's. The ciphertext is
+	// copied because pgx may reuse the buffer under the next row.
+	keys := map[string]wrappedKey{}
+	rows, err = s.pool.Query(ctx, `
+		SELECT subject_id, key_id, dek_ct, dek_version FROM subject
+		 WHERE shredded_at IS NULL AND dek_ct IS NOT NULL AND canonical_id = subject_id`)
+	if err != nil {
+		return fmt.Errorf("pgstore: loading wrapped keys: %w", err)
+	}
+	for rows.Next() {
+		var id string
+		var keyID *string
+		var ct []byte
+		var version *int
+		if err := rows.Scan(&id, &keyID, &ct, &version); err != nil {
+			rows.Close()
+			return fmt.Errorf("pgstore: scanning wrapped key: %w", err)
+		}
+		if keyID == nil || version == nil {
+			continue // incomplete rows are asked about, never guessed at
+		}
+		keys[id] = wrappedKey{keyID: *keyID, version: *version, ct: append([]byte(nil), ct...)}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	sightings := map[string]map[string]struct{}{}
+	rows, err = s.pool.Query(ctx, `SELECT subject_id, dataset FROM dataset_sighting`)
+	if err != nil {
+		return fmt.Errorf("pgstore: loading sightings: %w", err)
+	}
+	for rows.Next() {
+		var id, dataset string
+		if err := rows.Scan(&id, &dataset); err != nil {
+			rows.Close()
+			return fmt.Errorf("pgstore: scanning sighting: %w", err)
+		}
+		set := sightings[dataset]
+		if set == nil {
+			set = map[string]struct{}{}
+			sightings[dataset] = set
+		}
+		set[id] = struct{}{}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
 	ix.mu.Lock()
 	if ix.mapped != nil {
 		ix.mapped.Close()
 	}
 	ix.mapped, ix.delta, ix.erased, ix.loaded = mapped, delta, erased, true
+	ix.keys, ix.sightings = keys, sightings
 	ix.syncedTo = loadedAt
 	ix.vaultID = vaultID
 	ix.mu.Unlock()
@@ -241,6 +331,8 @@ func (ix *Index) Invalidate() {
 	ix.loaded = false
 	ix.delta = map[string]string{}
 	ix.erased = map[string]time.Time{}
+	ix.keys = map[string]wrappedKey{}
+	ix.sightings = map[string]map[string]struct{}{}
 	ix.vaultID = ""
 }
 
@@ -275,11 +367,15 @@ func (ix *Index) Lookup(subject string) (canonical string, erasedAt time.Time, f
 }
 
 // Note records a subject the vault has just minted or resolved. Identifiers
-// only: the key it holds is read from the row when it is needed.
+// only: a caller that has key material records it separately with NoteKey,
+// after its transaction commits. Any key entry already held is dropped, since a
+// note that carries no key cannot say the old one is still right (a listener
+// hearing of another process's change is the case that matters).
 func (ix *Index) Note(subject, canonical string) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	delete(ix.erased, subject)
+	delete(ix.keys, subject)
 	ix.delta[subject] = canonical
 }
 
@@ -293,6 +389,10 @@ func (ix *Index) NoteErased(subjects []string, at time.Time) {
 	defer ix.mu.Unlock()
 	for _, s := range subjects {
 		delete(ix.delta, s)
+		delete(ix.keys, s)
+		for _, set := range ix.sightings {
+			delete(set, s)
+		}
 		ix.erased[s] = at
 	}
 }
@@ -306,18 +406,114 @@ func (ix *Index) Forget(subjects []string) {
 	defer ix.mu.Unlock()
 	for _, s := range subjects {
 		delete(ix.delta, s)
+		delete(ix.keys, s)
 	}
+}
+
+// ResolveKey answers a resolve from memory when it can. gone says the subject
+// is erased and must be refused; ok says a wrapped key is held for it, as its
+// own canonical, and no query is needed. Neither means ask the database.
+func (ix *Index) ResolveKey(subject string) (k wrappedKey, erasedAt time.Time, ok, gone bool) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	if at, was := ix.erased[subject]; was {
+		return wrappedKey{}, at, false, true
+	}
+	k, ok = ix.keys[subject]
+	return k, time.Time{}, ok, false
+}
+
+// NoteKey records the wrapped key a committed row holds. Refused for an
+// erased subject, and while the index is not loaded: an erasure that landed
+// between the read and this call must win, and an index that has not looked
+// has no business accumulating entries a later Load will replace. The
+// ciphertext is copied, so the caller's buffer stays its own.
+func (ix *Index) NoteKey(subject, keyID string, version int, ct []byte) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if !ix.loaded {
+		return
+	}
+	if _, gone := ix.erased[subject]; gone {
+		return
+	}
+	ix.keys[subject] = wrappedKey{keyID: keyID, version: version, ct: append([]byte(nil), ct...)}
+}
+
+// DropKey forgets one subject's wrapped key so the next request reads the row.
+func (ix *Index) DropKey(subject string) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	delete(ix.keys, subject)
+}
+
+// RewrapKeys follows a rotation: a held entry takes the new ciphertext and
+// version, an absent one stays absent. The key id is untouched because a
+// re-wrap gives the same DEK a new envelope, not a new identity.
+func (ix *Index) RewrapKeys(subjects []string, cts [][]byte, version int) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	for i, s := range subjects {
+		if k, ok := ix.keys[s]; ok {
+			k.version, k.ct = version, append([]byte(nil), cts[i]...)
+			ix.keys[s] = k
+		}
+	}
+}
+
+// Unsighted returns the subjects that do not yet have a sighting row for the
+// dataset, as far as memory knows.
+func (ix *Index) Unsighted(dataset string, subjects []string) []string {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	set := ix.sightings[dataset]
+	out := make([]string, 0, len(subjects))
+	for _, s := range subjects {
+		if _, have := set[s]; !have {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// NoteSightings records subjects whose sighting row has committed.
+func (ix *Index) NoteSightings(dataset string, subjects []string) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if !ix.loaded {
+		return
+	}
+	set := ix.sightings[dataset]
+	if set == nil {
+		set = make(map[string]struct{}, len(subjects))
+		ix.sightings[dataset] = set
+	}
+	for _, s := range subjects {
+		if _, gone := ix.erased[s]; !gone {
+			set[s] = struct{}{}
+		}
+	}
+}
+
+// Held reports how many wrapped keys and sightings the index holds.
+func (ix *Index) Held() (keys, sightings int) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	for _, set := range ix.sightings {
+		sightings += len(set)
+	}
+	return len(ix.keys), sightings
 }
 
 // Stats reports how much traffic the index is absorbing.
 func (ix *Index) Stats() (live, erased int, hits, misses uint64) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	return ix.liveCount(), len(ix.erased), ix.hits, ix.misses
+	return ix.liveCount(), len(ix.erased), ix.hits.Load(), ix.misses.Load()
 }
 
-func (ix *Index) hit()  { ix.mu.Lock(); ix.hits++; ix.mu.Unlock() }
-func (ix *Index) miss() { ix.mu.Lock(); ix.misses++; ix.mu.Unlock() }
+func (ix *Index) hit()  { ix.hits.Add(1) }
+func (ix *Index) miss() { ix.misses.Add(1) }
 
 // liveCount is how many subjects the index can answer for: the built file plus
 // whatever the delta carries on top of it. Called with the lock held.

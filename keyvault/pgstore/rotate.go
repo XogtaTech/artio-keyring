@@ -236,6 +236,10 @@ func (s *Store) rotateBatch(ctx context.Context, from, batch int) (int, error) {
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("pgstore: committing rotation batch: %w", err)
 	}
+	// Held keys follow the rows. Without this a rotation would leave this
+	// process serving the old envelope until its KEK version was retired, and
+	// then failing on it.
+	s.index.RewrapKeys(ids, news, s.op.Version())
 	return len(ids), nil
 }
 

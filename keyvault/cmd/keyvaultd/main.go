@@ -305,8 +305,9 @@ func main() {
 		fatalf("loading the resolve index: %v", err)
 	}
 	live, erased, _, _ := store.IndexStats()
-	infof("resolve index: %d live, %d erased, loaded in %s",
-		live, erased, time.Since(start).Round(time.Millisecond))
+	keysHeld, sightingsHeld := store.IndexHeld()
+	infof("resolve index: %d live, %d erased, %d wrapped keys, %d sightings, loaded in %s",
+		live, erased, keysHeld, sightingsHeld, time.Since(start).Round(time.Millisecond))
 
 	// Keep this process's index in step with erasures made by other vault
 	// processes. Without it a second process would go on serving keys for
