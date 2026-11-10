@@ -306,8 +306,10 @@ func main() {
 	}
 	live, erased, _, _ := store.IndexStats()
 	keysHeld, sightingsHeld := store.IndexHeld()
-	infof("resolve index: %d live, %d erased, %d wrapped keys, %d sightings, loaded in %s",
-		live, erased, keysHeld, sightingsHeld, time.Since(start).Round(time.Millisecond))
+	infof("resolve index: %d live, %d erased, %d wrapped keys in the mapped file, "+
+		"%d in the delta, %d sightings in the delta, loaded in %s",
+		live, erased, store.IndexMappedKeys(), keysHeld, sightingsHeld,
+		time.Since(start).Round(time.Millisecond))
 
 	// Keep this process's index in step with erasures made by other vault
 	// processes. Without it a second process would go on serving keys for
@@ -331,6 +333,9 @@ func main() {
 		infof("restricted access is disabled: /v1/link is closed on this deployment")
 	}
 
+	// The KEK-coverage readiness check reads this snapshot rather than scanning
+	// the subject table on every probe.
+	store.StartCoverageRefresh(ctx, 60*time.Second, 10*time.Minute)
 	rt.Ready = api.Readiness(store)
 	if err := rt.ServeAdmin(); err != nil {
 		fatalf("admin listener: %v", err)

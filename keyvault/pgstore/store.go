@@ -34,13 +34,17 @@ func (e *ErrShredded) Error() string {
 
 // Store is the durable key store.
 type Store struct {
-	pool                *pgxpool.Pool
-	op                  *subjectkey.Set
-	restricted          *subjectkey.Set
-	vaultName           string
-	rotationPolicy      rotation.Policy
-	classes             Classes
-	index               *Index
+	pool           *pgxpool.Pool
+	op             *subjectkey.Set
+	restricted     *subjectkey.Set
+	vaultName      string
+	rotationPolicy rotation.Policy
+	classes        Classes
+	index          *Index
+
+	// coverage is the cached answer to "which KEK versions hold live keys", so a
+	// readiness probe does not scan the subject table. See coverage.go.
+	coverage            coverageCache
 	propagationSLA      time.Duration
 	complianceWindow    time.Duration
 	role                Role
@@ -122,6 +126,9 @@ func (s *Store) IndexCoverage() (mapped, delta int) { return s.index.Mapped() }
 // IndexHeld reports how many wrapped keys and dataset sightings the index
 // holds in memory.
 func (s *Store) IndexHeld() (keys, sightings int) { return s.index.Held() }
+
+// IndexMappedKeys reports how many wrapped keys the mapped file holds.
+func (s *Store) IndexMappedKeys() int { return s.index.MappedKeys() }
 
 // IndexStats reports the index's size and how much traffic it absorbs.
 func (s *Store) IndexStats() (live, erased int, hits, misses uint64) {

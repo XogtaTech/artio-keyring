@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"sort"
 )
 
 // Liveness and readiness, which answer different questions and must not be
@@ -55,23 +56,27 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 		out.Reasons = append(out.Reasons, "the resolve index has not loaded")
 	}
 
-	coverage, err := s.store.Coverage(r.Context())
+	// Two cheap reads, because a probe runs every few seconds on every box:
+	// the database is asked SELECT 1, and the KEK coverage is the snapshot a
+	// background loop refreshes, never a scan of the subject table.
+	err := s.store.Ping(r.Context())
 	out.Database = err == nil
 	if err != nil {
 		out.Reasons = append(out.Reasons, "the database is not answering")
+	} else if coverage, cerr := s.store.CachedCoverage(r.Context()); cerr != nil {
+		out.Reasons = append(out.Reasons, "the KEK coverage could not be read")
 	} else {
-		if retirable, rerr := s.store.RetirableKEKVersions(r.Context()); rerr == nil {
-			out.Retirable = retirable
-		}
+		out.Retirable = s.store.RetirableFrom(coverage)
 		held := map[int]bool{}
 		for _, version := range s.store.UnwrappableVersions() {
 			held[version] = true
 		}
-		for version, count := range coverage.ByVersion {
-			if count > 0 && !held[version] {
+		for version := range coverage.Versions {
+			if !held[version] {
 				out.Unopenable = append(out.Unopenable, version)
 			}
 		}
+		sort.Ints(out.Unopenable)
 		if len(out.Unopenable) > 0 {
 			out.Reasons = append(out.Reasons,
 				"keys exist under a KEK version this vault was not given")

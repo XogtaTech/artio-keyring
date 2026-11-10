@@ -166,12 +166,11 @@ func Readiness(store *pgstore.Store) *health.Checker {
 		}
 		return nil
 	})
-	c.Add("database", func(ctx context.Context) error {
-		_, err := store.Coverage(ctx)
-		return err
-	})
+	// A SELECT 1, not a scan of the estate: this runs on every probe.
+	c.Add("database", store.Ping)
+	// Read from the snapshot a background loop keeps, for the same reason.
 	c.Add("kek_coverage", func(ctx context.Context) error {
-		coverage, err := store.Coverage(ctx)
+		coverage, err := store.CachedCoverage(ctx)
 		if err != nil {
 			return err
 		}
@@ -179,8 +178,8 @@ func Readiness(store *pgstore.Store) *health.Checker {
 		for _, v := range store.UnwrappableVersions() {
 			held[v] = true
 		}
-		for v, n := range coverage.ByVersion {
-			if n > 0 && !held[v] {
+		for v := range coverage.Versions {
+			if !held[v] {
 				return errors.New("keys exist under a KEK version this vault was not given")
 			}
 		}

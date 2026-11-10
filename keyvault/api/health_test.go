@@ -101,3 +101,28 @@ func TestAVaultMissingAKeyForItsRowsIsNotReady(t *testing.T) {
 		t.Error("readyz refused without saying why")
 	}
 }
+
+// Probes run every few seconds on every box. They must not each scan the
+// estate: the database check is a SELECT 1 and the KEK coverage is read from a
+// cached snapshot, so a burst of probes costs one coverage read, not one each.
+func TestReadinessProbesShareOneCoverageRead(t *testing.T) {
+	h, store := testServiceWithStore(t)
+	if err := store.LoadIndex(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	call(t, h, "POST", "/v1/encrypt",
+		`{"dataset":"d","subjects":["a:1"],"values":["x"]}`, "")
+	before := store.CoverageReads()
+	for i := 0; i < 30; i++ {
+		if code, body := call(t, h, "GET", "/readyz", "", ""); code != http.StatusOK {
+			t.Fatalf("readyz = %d: %v", code, body)
+		}
+		rep := Readiness(store).Run(context.Background())
+		if !rep.Ready || !rep.Components["database"].OK || !rep.Components["kek_coverage"].OK {
+			t.Fatalf("component readiness = %+v", rep)
+		}
+	}
+	if n := store.CoverageReads() - before; n > 1 {
+		t.Errorf("30 probes read coverage %d times, want at most one", n)
+	}
+}
