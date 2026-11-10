@@ -526,12 +526,14 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 	// Into memory only now the transaction has committed: a key noted for a
 	// mint that then rolled back would be served for a row that does not
 	// exist, and everything encrypted under it would be unreadable.
+	var entries []KeyEntry
 	for t := range seenTarget {
 		if _, mem := fromMemory[t]; !mem && targetIsSelf(t, canonical) &&
 			wrapped[t] != nil && keyIDs[t] != "" {
-			s.index.NoteKey(t, keyIDs[t], versions[t], wrapped[t])
+			entries = append(entries, KeyEntry{t, keyIDs[t], versions[t], wrapped[t]})
 		}
 	}
+	s.index.NoteKeys(entries)
 	if len(sightPending) > 0 {
 		s.index.NoteSightings(dataset, sightPending)
 	}
@@ -754,6 +756,7 @@ func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 	}
 	defer rows.Close()
 
+	var noted []string
 	for rows.Next() {
 		var id, keyID string
 		var ct []byte
@@ -774,9 +777,15 @@ func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 		} else {
 			s.existing.Inc()
 		}
-		s.index.Note(id, id)
+		noted = append(noted, id)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	// One call for the batch, each shard locked once, rather than a lock per
+	// minted subject while the rows are still streaming.
+	s.index.NoteBatch(noted, noted)
+	return nil
 }
 
 // aliasBatch records identifiers that resolve elsewhere and hold no key.

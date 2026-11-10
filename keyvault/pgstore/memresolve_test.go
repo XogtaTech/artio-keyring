@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -252,5 +254,93 @@ func TestVaultReplacementIsRefusedForAnUnseenSubject(t *testing.T) {
 	}
 	if _, err := s.Keys(ctx, "d", []string{"customer:1", "customer:2"}); !errors.Is(err, ErrVaultReplaced) {
 		t.Fatalf("err = %v, want ErrVaultReplaced", err)
+	}
+}
+
+// NoteBatch must leave the index exactly as noting each subject would.
+func TestNoteBatchMatchesNote(t *testing.T) {
+	a, b := NewIndex(), NewIndex()
+	for _, ix := range []*Index{a, b} {
+		ix.loaded.Store(true)
+		ix.NoteErased([]string{"gone"}, time.Unix(100, 0))
+		ix.NoteKey("s1", "k1", 1, []byte("ct"))
+	}
+	subs := []string{"s1", "s2", "gone", "s3", "s2"}
+	cans := []string{"s1", "s2", "gone", "m", "s2"}
+	for i := range subs {
+		a.Note(subs[i], cans[i])
+	}
+	b.NoteBatch(subs, cans)
+	for _, s := range append(subs, "absent") {
+		c1, e1, f1, g1 := a.Lookup(s)
+		c2, e2, f2, g2 := b.Lookup(s)
+		if c1 != c2 || !e1.Equal(e2) || f1 != f2 || g1 != g2 {
+			t.Errorf("%s: Note %v/%v/%v/%v, NoteBatch %v/%v/%v/%v", s, c1, e1, f1, g1, c2, e2, f2, g2)
+		}
+		_, _, k1, _ := a.ResolveKey(s)
+		_, _, k2, _ := b.ResolveKey(s)
+		if k1 != k2 {
+			t.Errorf("%s: key presence differs", s)
+		}
+	}
+	l1, e1, _, _ := a.Stats()
+	l2, e2, _, _ := b.Stats()
+	if l1 != l2 || e1 != e2 {
+		t.Errorf("stats differ: %d/%d vs %d/%d", l1, e1, l2, e2)
+	}
+}
+
+// One goroutine mints while several resolve; run under -race.
+func TestConcurrentMintAndResolve(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	warm := []string{"warm:1", "warm:2", "warm:3"}
+	if _, err := s.Keys(ctx, "d", warm); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 8)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 30; i++ {
+			subs := make([]string, 50)
+			for j := range subs {
+				subs[j] = fmt.Sprintf("new:%d:%d", i, j)
+			}
+			if _, err := s.Keys(ctx, "d", subs); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if _, err := s.Keys(ctx, "d", warm); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	select {
+	case err := <-errs:
+		t.Fatal(err)
+	default:
+	}
+	if k, _ := s.IndexHeld(); k != 3+30*50 {
+		t.Errorf("held %d keys, want %d", k, 3+30*50)
 	}
 }
