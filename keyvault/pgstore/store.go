@@ -53,6 +53,13 @@ type Store struct {
 	// benchmark produce the same number and neither can be told apart.
 	// The zero Counter records nowhere.
 	minted, existing metrics.Counter
+
+	// Which path each batch took, and why a batch left memory. Without these a
+	// resolve that has quietly fallen back to the database looks the same on
+	// /metrics as one that has not, and the only symptom is throughput.
+	memBatches                                metrics.Counter
+	dbAsk, dbSighting, dbRetention            metrics.Counter
+	recheckOK, recheckReplaced, recheckFailed metrics.Counter
 }
 
 // Options configures a Store.
@@ -190,10 +197,21 @@ func New(o Options) (*Store, error) {
 	}
 	keys := reg.NewCounter("keyring_subject_keys_total",
 		"Subject keys by whether this vault created them or found them.", "outcome")
+	batches := reg.NewCounter("keyring_resolve_batches_total",
+		"Key batches by the path that answered them: memory, or database with the reason.",
+		"path", "reason")
+	rechecks := reg.NewCounter("keyring_identity_rechecks_total",
+		"Vault identity rechecks made by the memory path, by outcome.", "outcome")
 	return &Store{
-		minted:   keys.With("minted"),
-		existing: keys.With("existing"),
-		pool:     o.Pool, op: o.Operational, restricted: o.Restricted,
+		minted:      keys.With("minted"),
+		existing:    keys.With("existing"),
+		memBatches:  batches.With("memory", ""),
+		dbAsk:       batches.With("database", "key_not_held"),
+		dbSighting:  batches.With("database", "sighting_needed"),
+		dbRetention: batches.With("database", "retention_class"),
+		recheckOK:   rechecks.With("ok"), recheckReplaced: rechecks.With("replaced"),
+		recheckFailed: rechecks.With("error"),
+		pool:          o.Pool, op: o.Operational, restricted: o.Restricted,
 		vaultName: o.VaultName, rotationPolicy: policyOr(o.RotationPolicy),
 		classes:          o.Classes,
 		index:            NewIndex(),
@@ -345,9 +363,18 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 		if err := s.recheckVaultIdentity(ctx); err != nil {
 			return nil, err
 		}
+		s.memBatches.Inc()
 		return s.unwrapBatch(ctx, nil, subjects, subjects, wrapped, keyIDs, versions, fromMemory, nil)
 	}
 
+	switch {
+	case len(ask) > 0:
+		s.dbAsk.Inc()
+	case len(sightPending) > 0:
+		s.dbSighting.Inc()
+	default:
+		s.dbRetention.Inc()
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: begin: %w", err)
@@ -842,7 +869,15 @@ const IdentityRecheckInterval = time.Second
 // successful check, and goes through the pool because no transaction is open.
 func (s *Store) recheckVaultIdentity(ctx context.Context) error {
 	now := time.Now()
-	if now.UnixNano()-s.index.checkedAt.Load() < int64(IdentityRecheckInterval) {
+	last := s.index.checkedAt.Load()
+	if now.UnixNano()-last < int64(IdentityRecheckInterval) {
+		return nil
+	}
+	// Whoever moves the clock forward does the check; every other batch that
+	// finds the interval elapsed in the same instant goes on from memory. Left
+	// to race, a thousand concurrent batches would each ask, and the pool
+	// would grow a connection per batch at every interval boundary.
+	if !s.index.checkedAt.CompareAndSwap(last, now.UnixNano()) {
 		return nil
 	}
 	want := s.index.VaultID()
@@ -851,13 +886,17 @@ func (s *Store) recheckVaultIdentity(ctx context.Context) error {
 	}
 	var got string
 	if err := s.pool.QueryRow(ctx, `SELECT vault_id FROM vault_state`).Scan(&got); err != nil {
+		// Not confirmed, so the clock goes back and the next batch asks again.
+		s.index.checkedAt.Store(last)
+		s.recheckFailed.Inc()
 		return fmt.Errorf("pgstore: reading vault identity: %w", err)
 	}
 	if got != want {
 		s.index.Invalidate()
+		s.recheckReplaced.Inc()
 		return fmt.Errorf("%w: loaded from %s, now talking to %s", ErrVaultReplaced, want, got)
 	}
-	s.index.checkedAt.Store(now.UnixNano())
+	s.recheckOK.Inc()
 	return nil
 }
 

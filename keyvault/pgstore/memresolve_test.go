@@ -344,3 +344,48 @@ func TestConcurrentMintAndResolve(t *testing.T) {
 		t.Errorf("held %d keys, want %d", k, 3+30*50)
 	}
 }
+
+// Every subject Load put in the index must be found again by the lookups,
+// whichever shard it landed in: a resolve of the whole population with the
+// database closed must succeed and count as hits only.
+func TestLoadedPopulationResolvesWithoutDatabase(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	const n = 3000
+	subs := make([]string, n)
+	for i := range subs {
+		subs[i] = fmt.Sprintf("customer:%d", i)
+	}
+	for i := 0; i < n; i += 500 {
+		if _, err := s.Keys(ctx, "d", subs[i:i+500]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := secondStore(t, s)
+	if err := other.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := other.index.Unsighted("d", subs); len(got) != 0 {
+		t.Fatalf("%d of %d subjects missing from the sighting set after Load", len(got), n)
+	}
+	used := map[int]bool{}
+	for _, sub := range subs {
+		used[shardOf(sub)] = true
+		if _, _, ok, _ := other.index.ResolveKey(sub); !ok {
+			t.Fatalf("%s missing from the key map after Load", sub)
+		}
+	}
+	if len(used) < 200 {
+		t.Errorf("only %d shards exercised", len(used))
+	}
+	_, _, _, misses0 := other.IndexStats()
+	pool.Close()
+	for i := 0; i < n; i += 500 {
+		if _, err := other.Keys(ctx, "d", subs[i:i+500]); err != nil {
+			t.Fatalf("batch at %d needed the database: %v", i, err)
+		}
+	}
+	if _, _, hits, misses := other.IndexStats(); misses != misses0 || hits != n/500 {
+		t.Errorf("hits %d misses %d, want %d and %d", hits, misses, n/500, misses0)
+	}
+}
