@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,18 +30,51 @@ import (
 // removal, so this carries a tombstone layer: an erased subject is remembered
 // as erased rather than forgotten, because forgetting it would let the next
 // batch mint a fresh key for someone the estate has attested is gone.
+//
+// # Two layers: a mapped file, and a small delta
+//
+// The wrapped keys and dataset sightings of everything that existed at the last
+// build live in a memory-mapped file (core/shardidx, version 2), 100 bytes a
+// subject, so loading is an open and the kernel owns residency. Everything
+// since lives in the delta, the sharded Go maps below: subjects minted after
+// the file's watermark, keys and sightings noted by this process, tombstones,
+// and the few file records known to be wrong. Reads consult the delta first and
+// the file second. Writes go to the delta only, never the file, so a mint no
+// longer inserts into a map the size of the estate; the one exception is that
+// an erasure zeroes the subject's record and a rotation rewrites it in place,
+// both so the file is never the thing that outlives them.
+//
+// The previous design held every wrapped key in those maps. Measured on ten
+// boxes against 259M subjects it cost 540-625 bytes a subject, loaded in twelve
+// minutes, and capped minting near 100k rows/s because new subjects were
+// inserted under locks. Resolves from memory scaled well (3.75M rows/s on six
+// boxes); the file keeps that and drops the rest.
+//
+// # mlockall
+//
+// The process locks its pages with mlockall(MCL_CURRENT|MCL_FUTURE) (see
+// core/hygiene), and with MCL_FUTURE a file mapped afterwards is locked too:
+// about 100 bytes a subject, 26 GB at 259M, plus the 8 bytes per 256 records of
+// sparse prefixes. That is the residency the kernel would otherwise decide, and
+// it is accounted against RLIMIT_MEMLOCK. Size the limit for it, or the open
+// fails rather than the process paging key material out.
 type Index struct {
-	// mu guards the small, rarely written state: the mapped file, the sync
-	// watermark, the vault identity and the path. The subject maps are not
+	// mu guards the small, rarely written state: the sync watermark, the vault
+	// identity and the path. The subject maps are not
 	// under it; they are split across shards, each with its own lock, so a
 	// mint batch noting thousands of subjects does not stall every resolve
 	// behind one writer.
 	mu sync.RWMutex
 
 	// mapped is the built index: every subject the database held when it was
-	// written, as identifiers on disk. Nil when no file has been built, in
-	// which case the delta carries everything.
-	mapped *shardidx.Reader
+	// written, with the wrapped keys and sightings of the key-bearing ones. Nil
+	// when no file has been built, in which case the delta carries everything.
+	//
+	// Atomic rather than under mu, so the read path takes no lock at all: a
+	// reader loads the pointer once and the file does the rest. A replaced
+	// reader is unmapped by the collector once nothing can still be reading it,
+	// not at the swap, because a lookup in flight holds slices into the mapping.
+	mapped atomic.Pointer[shardidx.Reader]
 
 	// set is the sharded state: per shard, the delta (what the mapped file does
 	// not cover, and everything minted since this process started — a
@@ -93,6 +127,12 @@ type shard struct {
 	erased    map[string]time.Time
 	keys      map[string]wrappedKey
 	sightings map[string]map[string]struct{}
+
+	// stale names subjects whose record in the mapped file must not be
+	// believed: a link rewrote their canonical, an unwrap of their key failed,
+	// or a rotation could not rewrite the file. Not a copy of the file, only the
+	// exceptions to it, and an entry sends the subject to the database.
+	stale map[string]struct{}
 }
 
 type shardSet [indexShards]shard
@@ -189,7 +229,16 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	var mapped *shardidx.Reader
 	watermark := time.Unix(0, 0).UTC()
 	if path != "" {
-		r, err := shardidx.Open(path)
+		// Read-write so an erasure can zero a record and a rotation can rewrite
+		// one. A file that cannot be opened for writing is still served: its
+		// tombstones refuse erased subjects and its rotated records are sent to
+		// the database, which is slower and no less correct.
+		r, err := shardidx.OpenRW(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if ro, roErr := shardidx.Open(path); roErr == nil {
+				r, err = ro, nil
+			}
+		}
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			// Not built yet. Everything goes in the delta, which is correct
@@ -210,21 +259,31 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	}
 
 	// Tombstones in full, because an erasure must be authoritative however old
-	// it is; live identifiers only past the watermark, because the file covers
-	// the rest. Wrapped keys and sightings follow, and those are read for every
-	// live subject: the file holds identifiers only and says nothing of keys.
+	// it is; live identifiers, wrapped keys and sightings only past the
+	// watermark, because the file covers the rest.
+	//
+	// The exception is a file with no keyed section — a version 1 file, or none
+	// at all — which says nothing about keys or sightings, so those are read
+	// for every live subject as they always were.
 	//
 	// Filled straight into a fresh shard set that nobody can see yet, so the
-	// load takes no lock per row. The key maps are sized from the planner's
-	// row estimate divided across the shards, which is a free catalogue read
-	// where a count(*) over fifty million rows would be a scan; an estimate of
-	// nothing just means the maps grow, as they would have anyway.
+	// load takes no lock per row. With no keyed file the key maps are sized from
+	// the planner's row estimate divided across the shards, which is a free
+	// catalogue read where a count(*) over fifty million rows would be a scan;
+	// with one they hold only what came after the build and are left to grow.
+	keyWatermark := time.Unix(0, 0).UTC()
+	if mapped != nil && mapped.HasKeys() {
+		keyWatermark = watermark
+	}
 	set := new(shardSet)
-	keyHint := s.rowEstimate(ctx, "subject")
-	for n := range set {
-		set[n].keys = make(map[string]wrappedKey, keyHint/indexShards)
+	if keyWatermark.Unix() == 0 {
+		keyHint := s.rowEstimate(ctx, "subject")
+		for n := range set {
+			set[n].keys = make(map[string]wrappedKey, keyHint/indexShards)
+		}
 	}
 
+	var tombstoned []string
 	rows, err := s.pool.Query(ctx,
 		`SELECT subject_id, shredded_at FROM subject WHERE shredded_at IS NOT NULL`)
 	if err != nil {
@@ -242,10 +301,22 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 			sh.erased = map[string]time.Time{}
 		}
 		sh.erased[id] = at
+		tombstoned = append(tombstoned, id)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	// A subject shredded while this process was down, or after the file was
+	// built, still has its wrapped key in the file. The tombstone refuses it
+	// either way; zeroing the record is so the ciphertext does not outlive the
+	// erasure on disk.
+	if mapped != nil && mapped.Writable() {
+		for _, id := range tombstoned {
+			if _, err := mapped.Erase(id); err != nil {
+				return fmt.Errorf("pgstore: zeroing the record of an erased subject: %w", err)
+			}
+		}
 	}
 
 	rows, err = s.pool.Query(ctx, `
@@ -278,7 +349,8 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	// may reuse the buffer under the next row.
 	rows, err = s.pool.Query(ctx, `
 		SELECT subject_id, key_id, dek_ct, dek_version FROM subject
-		 WHERE shredded_at IS NULL AND dek_ct IS NOT NULL AND canonical_id = subject_id`)
+		 WHERE shredded_at IS NULL AND dek_ct IS NOT NULL AND canonical_id = subject_id
+		   AND created_at > $1`, keyWatermark)
 	if err != nil {
 		return fmt.Errorf("pgstore: loading wrapped keys: %w", err)
 	}
@@ -294,14 +366,19 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 		if keyID == nil || version == nil {
 			continue // incomplete rows are asked about, never guessed at
 		}
-		set[shardOf(id)].keys[id] = wrappedKey{keyID: *keyID, version: *version, ct: append([]byte(nil), ct...)}
+		sh := &set[shardOf(id)]
+		if sh.keys == nil {
+			sh.keys = map[string]wrappedKey{}
+		}
+		sh.keys[id] = wrappedKey{keyID: *keyID, version: *version, ct: append([]byte(nil), ct...)}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
 
-	rows, err = s.pool.Query(ctx, `SELECT subject_id, dataset FROM dataset_sighting`)
+	rows, err = s.pool.Query(ctx,
+		`SELECT subject_id, dataset FROM dataset_sighting WHERE first_seen > $1`, keyWatermark)
 	if err != nil {
 		return fmt.Errorf("pgstore: loading sightings: %w", err)
 	}
@@ -327,11 +404,37 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 		return err
 	}
 
-	ix.mu.Lock()
-	if ix.mapped != nil {
-		ix.mapped.Close()
+	// Groups linked since the file was built. The file holds each subject as its
+	// own canonical, which a link since then may have changed; the link
+	// listener only hears of links made while it was attached.
+	if mapped != nil && mapped.HasKeys() {
+		rows, err = s.pool.Query(ctx, `
+			SELECT subject_id FROM subject
+			 WHERE canonical_id IN (SELECT master_id FROM identity_link WHERE linked_at > $1)`,
+			watermark)
+		if err != nil {
+			return fmt.Errorf("pgstore: reading links since the build: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return fmt.Errorf("pgstore: scanning linked subject: %w", err)
+			}
+			sh := &set[shardOf(id)]
+			if sh.stale == nil {
+				sh.stale = map[string]struct{}{}
+			}
+			sh.stale[id] = struct{}{}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 	}
-	ix.mapped = mapped
+
+	ix.mu.Lock()
+	ix.retire(ix.mapped.Swap(mapped))
 	ix.set.Store(set)
 	ix.loaded.Store(true)
 	ix.syncedTo = loadedAt
@@ -339,6 +442,15 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	ix.checkedAt.Store(loadedAt.UnixNano())
 	ix.mu.Unlock()
 	return nil
+}
+
+// retire lets go of a replaced reader. It is not unmapped here: a lookup that
+// loaded the pointer before the swap may still be reading it, so the unmap waits
+// for the collector to find nothing referring to the reader.
+func (ix *Index) retire(old *shardidx.Reader) {
+	if old != nil {
+		runtime.SetFinalizer(old, func(r *shardidx.Reader) { _ = r.Close() })
+	}
 }
 
 // rowEstimate is the planner's row count for a table, or zero when it has
@@ -362,10 +474,8 @@ func (ix *Index) Mapped() (mapped, delta int) {
 		delta += len(set[n].delta)
 		set[n].mu.RUnlock()
 	}
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	if ix.mapped != nil {
-		mapped = ix.mapped.Count()
+	if m := ix.mapped.Load(); m != nil {
+		mapped = m.Total()
 	}
 	return mapped, delta
 }
@@ -401,6 +511,7 @@ func (ix *Index) Invalidate() {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.loaded.Store(false)
+	ix.retire(ix.mapped.Swap(nil))
 	ix.set.Store(new(shardSet))
 	ix.vaultID = ""
 }
@@ -422,14 +533,16 @@ func (ix *Index) Lookup(subject string) (canonical string, erasedAt time.Time, f
 		return "", at, false, true
 	}
 	c, ok := sh.delta[subject]
+	_, stale := sh.stale[subject]
 	sh.mu.RUnlock()
 	if ok {
 		return c, time.Time{}, true, false
 	}
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	if ix.mapped != nil {
-		if e, ok := ix.mapped.Lookup(subject); ok {
+	if stale {
+		return "", time.Time{}, false, false
+	}
+	if m := ix.mapped.Load(); m != nil {
+		if e, ok := m.Lookup(subject); ok {
 			return e.Canonical, time.Time{}, true, false
 		}
 	}
@@ -441,11 +554,24 @@ func (ix *Index) Lookup(subject string) (canonical string, erasedAt time.Time, f
 // after its transaction commits. Any key entry already held is dropped, since a
 // note that carries no key cannot say the old one is still right (a listener
 // hearing of another process's change is the case that matters).
+//
+// The file's record for the subject, if it has one, is distrusted as well: a
+// note here usually means the subject now resolves elsewhere (an alias), and
+// the file still says it is its own canonical with a key of its own.
 func (ix *Index) Note(subject, canonical string) {
 	sh := &ix.set.Load()[shardOf(subject)]
 	sh.mu.Lock()
 	sh.note(subject, canonical)
+	sh.distrust(subject)
 	sh.mu.Unlock()
+}
+
+// distrust marks a subject's file record as not to be believed.
+func (sh *shard) distrust(subject string) {
+	if sh.stale == nil {
+		sh.stale = map[string]struct{}{}
+	}
+	sh.stale[subject] = struct{}{}
 }
 
 func (sh *shard) note(subject, canonical string) {
@@ -503,6 +629,16 @@ func (ix *Index) NoteErased(subjects []string, at time.Time) {
 		}
 		sh.mu.Unlock()
 	}
+	// Zero the records after the tombstones are in place, so there is no moment
+	// at which neither refuses the subject. The tombstone is what refuses; this
+	// is so the wrapped key does not outlive the erasure in the file, which the
+	// shred schedule treats as one of the three places key material lives. A
+	// file opened read-only cannot be zeroed and is cleared by the next build.
+	if m := ix.mapped.Load(); m != nil && m.Writable() {
+		for _, s := range subjects {
+			_, _ = m.Erase(s)
+		}
+	}
 }
 
 // Forget drops a subject so the next lookup falls through to the database.
@@ -521,23 +657,37 @@ func (ix *Index) Forget(subjects []string) {
 		for _, i := range g[n] {
 			delete(sh.delta, subjects[i])
 			delete(sh.keys, subjects[i])
+			sh.distrust(subjects[i])
 		}
 		sh.mu.Unlock()
 	}
 }
 
-// ResolveKey answers a resolve from memory when it can. gone says the subject
+// ResolveKey answers a resolve from memory when it can: the delta first, then
+// the mapped file. gone says the subject
 // is erased and must be refused; ok says a wrapped key is held for it, as its
 // own canonical, and no query is needed. Neither means ask the database.
 func (ix *Index) ResolveKey(subject string) (k wrappedKey, erasedAt time.Time, ok, gone bool) {
 	sh := &ix.set.Load()[shardOf(subject)]
 	sh.mu.RLock()
-	defer sh.mu.RUnlock()
 	if at, was := sh.erased[subject]; was {
+		sh.mu.RUnlock()
 		return wrappedKey{}, at, false, true
 	}
 	k, ok = sh.keys[subject]
-	return k, time.Time{}, ok, false
+	_, stale := sh.stale[subject]
+	sh.mu.RUnlock()
+	if ok || stale {
+		return k, time.Time{}, ok, false
+	}
+	// The delta had nothing, so the file is asked, with no lock held: it is
+	// mapped and read-only to this path.
+	if m := ix.mapped.Load(); m != nil && m.HasKeys() {
+		if rec, st := m.LookupKeyed(subject); st == shardidx.KeyedLive {
+			return wrappedKey{keyID: rec.KeyID, version: rec.Version, ct: rec.CT}, time.Time{}, true, false
+		}
+	}
+	return wrappedKey{}, time.Time{}, false, false
 }
 
 // NoteKey records the wrapped key a committed row holds.
@@ -550,6 +700,8 @@ func (ix *Index) NoteKey(subject, keyID string, version int, ct []byte) {
 // erasure that landed between the read and this call must win, and an index
 // that has not looked has no business accumulating entries a later Load will
 // replace. The ciphertext is copied, so the caller's buffer stays its own.
+// Written to the delta only: the file is built, not appended to, and a mint
+// must not touch a structure the size of the estate.
 func (ix *Index) NoteKeys(entries []KeyEntry) {
 	if !ix.loaded.Load() {
 		return
@@ -577,17 +729,29 @@ func (ix *Index) NoteKeys(entries []KeyEntry) {
 }
 
 // DropKey forgets one subject's wrapped key so the next request reads the row.
+// The file's record is distrusted too, or the next request would be handed the
+// same ciphertext that just failed to open.
 func (ix *Index) DropKey(subject string) {
 	sh := &ix.set.Load()[shardOf(subject)]
 	sh.mu.Lock()
 	delete(sh.keys, subject)
+	sh.distrust(subject)
 	sh.mu.Unlock()
 }
 
 // RewrapKeys follows a rotation: a held entry takes the new ciphertext and
 // version, an absent one stays absent. The key id is untouched because a
 // re-wrap gives the same DEK a new envelope, not a new identity.
+//
+// A subject whose record is in the mapped file has it rewritten in place, so
+// the file stays authoritative and a restart does not hand out the old
+// envelope. That is the choice over marking such records stale: a rotation
+// covers the whole estate, and a stale set the size of the estate is the heap
+// cost this file exists to remove. Where the file cannot be written (opened
+// read-only, or a version or wrap that does not fit a record) the record is
+// marked stale instead and the next resolve reads the row.
 func (ix *Index) RewrapKeys(subjects []string, cts [][]byte, version int) {
+	m := ix.mapped.Load()
 	set := ix.set.Load()
 	g := byShard(len(subjects), func(i int) string { return subjects[i] })
 	for n := range g {
@@ -601,21 +765,47 @@ func (ix *Index) RewrapKeys(subjects []string, cts [][]byte, version int) {
 				k.version, k.ct = version, append([]byte(nil), cts[i]...)
 				sh.keys[subjects[i]] = k
 			}
+			if m != nil && m.HasKeys() {
+				done, err := false, error(nil)
+				if m.Writable() {
+					done, err = m.Rewrap(subjects[i], version, cts[i])
+				}
+				if !m.Writable() || err != nil || (!done && fileHolds(m, subjects[i])) {
+					sh.distrust(subjects[i])
+				}
+			}
 		}
 		sh.mu.Unlock()
 	}
+}
+
+// fileHolds reports whether the file has a live record for a subject.
+func fileHolds(m *shardidx.Reader, subject string) bool {
+	_, st := m.LookupKeyed(subject)
+	return st == shardidx.KeyedLive
 }
 
 // Unsighted returns the subjects that do not yet have a sighting row for the
 // dataset, as far as memory knows.
 func (ix *Index) Unsighted(dataset string, subjects []string) []string {
 	set := ix.set.Load()
+	m := ix.mapped.Load()
+	bit := -1
+	if m != nil {
+		bit = m.DatasetBit(dataset)
+	}
 	out := make([]string, 0, len(subjects))
 	for _, s := range subjects {
 		sh := &set[shardOf(s)]
 		sh.mu.RLock()
 		_, have := sh.sightings[dataset][s]
 		sh.mu.RUnlock()
+		if !have && bit >= 0 {
+			// The file's bitmap, for a subject that existed at the build and
+			// a dataset the file names. Anything else is not claimed sighted
+			// here and goes to the anti-join, which is always right.
+			have = m.SightedIn(s, bit)
+		}
 		if !have {
 			out = append(out, s)
 		}
@@ -653,7 +843,8 @@ func (ix *Index) NoteSightings(dataset string, subjects []string) {
 	}
 }
 
-// Held reports how many wrapped keys and sightings the index holds.
+// Held reports how many wrapped keys and sightings the index holds in the heap:
+// the delta, not the mapped file, which MappedKeys counts.
 func (ix *Index) Held() (keys, sightings int) {
 	set := ix.set.Load()
 	for n := range set {
@@ -676,13 +867,20 @@ func (ix *Index) Stats() (live, erased int, hits, misses uint64) {
 		erased += len(set[n].erased)
 		set[n].mu.RUnlock()
 	}
-	ix.mu.RLock()
-	if ix.mapped != nil {
-		live += ix.mapped.Count()
+	if m := ix.mapped.Load(); m != nil {
+		live += m.Total()
 	}
-	ix.mu.RUnlock()
 	return live, erased, ix.hits.Load(), ix.misses.Load()
 }
 
 func (ix *Index) hit()  { ix.hits.Add(1) }
 func (ix *Index) miss() { ix.misses.Add(1) }
+
+// MappedKeys is how many key-bearing records the mapped file holds, erased
+// ones included until the next build drops them.
+func (ix *Index) MappedKeys() int {
+	if m := ix.mapped.Load(); m != nil {
+		return m.KeyedCount()
+	}
+	return 0
+}
