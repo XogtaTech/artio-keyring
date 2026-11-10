@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
+	"sync"
 )
 
 // Reader answers subject lookups from a mapped index.
@@ -15,6 +17,17 @@ import (
 type Reader struct {
 	f         *os.File
 	data      []byte
+	version   byte
+	writable  bool
+	copied    bool // data is a heap copy, not a mapping
+	closeOnce sync.Once
+	closeErr  error
+
+	// keyed is the version 2 keyed section; nil for a version 1 file.
+	keyed *keyedView
+	// wmu serialises in-place writes. Reads take nothing.
+	wmu sync.Mutex
+
 	count     int
 	blobOff   uint64
 	vaultID   [16]byte
@@ -30,9 +43,19 @@ type sparseKey struct {
 	index int
 }
 
-// Open maps an index file.
-func Open(path string) (*Reader, error) {
-	f, err := os.Open(path)
+// Open maps an index file read-only. Version 1 and version 2 files both open.
+func Open(path string) (*Reader, error) { return open(path, false) }
+
+// OpenRW maps an index file for reading and opens it read-write so that Erase
+// and Rewrap can update records in place. The mapping itself stays read-only.
+func OpenRW(path string) (*Reader, error) { return open(path, true) }
+
+func open(path string, rw bool) (*Reader, error) {
+	flag := os.O_RDONLY
+	if rw {
+		flag = os.O_RDWR
+	}
+	f, err := os.OpenFile(path, flag, 0)
 	if err != nil {
 		return nil, fmt.Errorf("shardidx: open: %w", err)
 	}
@@ -41,12 +64,13 @@ func Open(path string) (*Reader, error) {
 		f.Close()
 		return nil, err
 	}
-	if len(data) < HeaderLen || !bytes.Equal(data[:8], magic[:]) {
+	if len(data) < HeaderLen || !bytes.Equal(data[:7], magicPrefix[:]) ||
+		(data[7] != 1 && data[7] != FormatVersion) {
 		unmapFile(data)
 		f.Close()
 		return nil, fmt.Errorf("shardidx: %s is not an index of this format", path)
 	}
-	r := &Reader{f: f, data: data}
+	r := &Reader{f: f, data: data, version: data[7], writable: rw, copied: mapCopies}
 	r.count = int(binary.LittleEndian.Uint64(data[8:16]))
 	r.blobOff = binary.LittleEndian.Uint64(data[16:24])
 	copy(r.vaultID[:], data[24:40])
@@ -57,6 +81,13 @@ func Open(path string) (*Reader, error) {
 		unmapFile(data)
 		f.Close()
 		return nil, fmt.Errorf("shardidx: %s is truncated", path)
+	}
+	if r.version >= 2 {
+		if err := r.openKeyed(); err != nil {
+			unmapFile(data)
+			f.Close()
+			return nil, fmt.Errorf("%w: %s", err, path)
+		}
 	}
 	r.buildSparse()
 	return r, nil
@@ -99,6 +130,18 @@ func (r *Reader) Watermark() int64 { return r.watermark }
 // everything up to the build, and anything minted since lives in the delta the
 // caller consults alongside it.
 func (r *Reader) Lookup(subject string) (Entry, bool) {
+	defer runtime.KeepAlive(r)
+	if e, ok := r.lookupIdentifier(subject); ok {
+		return e, true
+	}
+	// A key-bearing subject is its own canonical.
+	if _, st := r.LookupKeyed(subject); st == KeyedLive {
+		return Entry{Subject: subject, Canonical: subject}, true
+	}
+	return Entry{}, false
+}
+
+func (r *Reader) lookupIdentifier(subject string) (Entry, bool) {
 	if r.count == 0 {
 		return Entry{}, false
 	}
@@ -181,11 +224,22 @@ func (r *Reader) blobAt(off uint64) (Entry, bool) {
 }
 
 // Close unmaps and closes.
+//
+// Safe to call twice, and from a finalizer: a caller that swaps readers cannot
+// know when the last in-flight lookup on the old one finishes, so it lets the
+// collector decide and the unmap happens once nothing can reach the reader.
 func (r *Reader) Close() error {
-	if err := unmapFile(r.data); err != nil {
-		r.f.Close()
-		return err
-	}
-	r.data = nil
-	return r.f.Close()
+	r.closeOnce.Do(func() {
+		if err := unmapFile(r.data); err != nil {
+			r.f.Close()
+			r.closeErr = err
+			return
+		}
+		r.data = nil
+		r.closeErr = r.f.Close()
+	})
+	return r.closeErr
 }
+
+// Version is the file's format version.
+func (r *Reader) Version() int { return int(r.version) }

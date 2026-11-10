@@ -54,6 +54,12 @@ type Writer struct {
 	vaultID   [16]byte
 	watermark int64
 	seen      map[[HashLen]byte]bool
+
+	// datasets is the sighting bitmap's table, and spool and keyed are the
+	// keyed records awaiting Close. See AddKeyed.
+	datasets []string
+	spool    [256]spool
+	keyed    int
 }
 
 // Create starts an index at path.
@@ -114,6 +120,14 @@ func (w *Writer) Add(e Entry) error {
 // Close sorts the entries and writes the file.
 func (w *Writer) Close() error {
 	defer os.Remove(w.tmp.Name())
+	defer func() {
+		for i := range w.spool {
+			if f := w.spool[i].f; f != nil {
+				f.Close()
+				os.Remove(f.Name())
+			}
+		}
+	}()
 	if err := w.buf.Flush(); err != nil {
 		return fmt.Errorf("shardidx: flushing blob: %w", err)
 	}
@@ -121,7 +135,7 @@ func (w *Writer) Close() error {
 		return lessHash(w.placed[i].hash, w.placed[j].hash)
 	})
 
-	out, err := os.Create(w.path)
+	out, err := os.OpenFile(w.path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("shardidx: create: %w", err)
 	}
@@ -133,7 +147,8 @@ func (w *Writer) Close() error {
 		Count: uint64(len(w.placed)), BlobOffset: blobStart,
 		VaultID: w.vaultID, Watermark: w.watermark,
 	}
-	if _, err := bw.Write(h.marshal()); err != nil {
+	hdr := h.marshal()
+	if _, err := bw.Write(hdr); err != nil {
 		return fmt.Errorf("shardidx: header: %w", err)
 	}
 	entry := make([]byte, EntryLen)
@@ -150,6 +165,13 @@ func (w *Writer) Close() error {
 	if _, err := io.Copy(bw, w.tmp); err != nil {
 		return fmt.Errorf("shardidx: blob: %w", err)
 	}
+	blobLen, err := w.tmp.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return fmt.Errorf("shardidx: blob length: %w", err)
+	}
+	if _, err := w.writeKeyed(out, bw, blobStart+uint64(blobLen), hdr); err != nil {
+		return fmt.Errorf("shardidx: keyed section: %w", err)
+	}
 	if err := bw.Flush(); err != nil {
 		return fmt.Errorf("shardidx: flush: %w", err)
 	}
@@ -162,6 +184,13 @@ func (w *Writer) Close() error {
 		return fmt.Errorf("shardidx: sync: %w", err)
 	}
 	return nil
+}
+
+func newSpoolWriter(f *os.File) interface {
+	io.Writer
+	Flush() error
+} {
+	return bufio.NewWriterSize(f, 64<<10)
 }
 
 func lessHash(a, b [HashLen]byte) bool {

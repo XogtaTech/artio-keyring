@@ -45,3 +45,7 @@ func unmapFile(b []byte) error {
 	}
 	return nil
 }
+
+// mapCopies says the mapping is a private heap copy; on unix it is the page
+// cache itself and a positional write shows through.
+const mapCopies = false

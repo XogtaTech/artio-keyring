@@ -24,3 +24,7 @@ func mapFile(f *os.File) ([]byte, error) {
 }
 
 func unmapFile(b []byte) error { return nil }
+
+// mapCopies says the mapping is a private heap copy, so in-place writes must
+// also update it.
+const mapCopies = true
