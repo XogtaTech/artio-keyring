@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"runtime"
 	"sort"
 )
 
@@ -371,6 +372,9 @@ func recordValid(rec []byte) bool {
 // either the old record, the new one, or a torn one that fails its checksum
 // and reads as absent.
 func (r *Reader) LookupKeyed(subject string) (KeyedRecord, KeyedState) {
+	// The record is a slice into the mapping; the reader must outlive the read
+	// even if its owner has already replaced it and let go.
+	defer runtime.KeepAlive(r)
 	i, _ := r.findKeyed(subject)
 	if i < 0 {
 		return KeyedRecord{}, KeyedAbsent
@@ -526,3 +530,22 @@ func (r *Reader) HasKeys() bool { return r.keyed != nil }
 
 // Writable says whether Erase and Rewrap will work.
 func (r *Reader) Writable() bool { return r.writable }
+
+// SightedIn reports whether a live record has the dataset's bit set. A lighter
+// read than LookupKeyed for the sighting check, which runs on every batch and
+// has no use for the ciphertext.
+func (r *Reader) SightedIn(subject string, bit int) bool {
+	defer runtime.KeepAlive(r)
+	if bit < 0 || bit >= MaxDatasets {
+		return false
+	}
+	i, _ := r.findKeyed(subject)
+	if i < 0 {
+		return false
+	}
+	rec := r.recordAt(i)
+	if rec[recFlags] != flagLive || !recordValid(rec) {
+		return false
+	}
+	return binary.LittleEndian.Uint64(rec[recBitmap:])>>uint(bit)&1 == 1
+}

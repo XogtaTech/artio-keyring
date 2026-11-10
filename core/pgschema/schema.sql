@@ -98,6 +98,24 @@ CREATE INDEX IF NOT EXISTS subject_rotation_idx
     ON subject (dek_version, subject_id)
  WHERE dek_ct IS NOT NULL AND shredded_at IS NULL;
 
+-- The indexes the resolve index's load reads by.
+--
+-- Load keeps a built file for everything up to its watermark and reads only
+-- what came after: subjects and sightings created since, and every tombstone.
+-- Without an index each of those is a sequential scan of the whole table, which
+-- at 259M subjects is minutes of startup spent finding a few thousand rows.
+--
+-- BRIN for the two time columns, because rows are appended in time order, so a
+-- block range's min and max are tight and the index is a few hundred kilobytes
+-- however large the table grows. A btree on created_at would be the size of the
+-- table's keys and would add a write to every mint, which is the rate this
+-- design is trying to raise. The shredded index is partial and btree: it
+-- holds only erased rows, so it is small and costs nothing to a mint.
+CREATE INDEX IF NOT EXISTS subject_created_brin
+    ON subject USING brin (created_at);
+CREATE INDEX IF NOT EXISTS subject_shredded_idx
+    ON subject (shredded_at) WHERE shredded_at IS NOT NULL;
+
 -- Erasure is not reversible, and the database is where that is enforced.
 --
 -- Every re-mint path, present and future, has to pass through an UPDATE that
@@ -197,6 +215,10 @@ CREATE TABLE IF NOT EXISTS dataset_sighting (
 
     CONSTRAINT dataset_sighting_pkey PRIMARY KEY (subject_id, dataset)
 );
+
+-- See subject_created_brin: Load reads the sightings since the file's watermark.
+CREATE INDEX IF NOT EXISTS dataset_sighting_first_seen_brin
+    ON dataset_sighting USING brin (first_seen);
 
 -- The attestation itself, kept because it is evidence.
 --
