@@ -13,12 +13,10 @@ import (
 // Entry is one subject's row in the index: who it is, and which group's key
 // opens its data.
 //
-// Deliberately not the key. Nobody looks a subject up by its wrapped DEK —
-// a caller sends a subject id and the data, and the key is fetched by that id
-// — so caching key material here would buy a round trip and cost the property
-// that makes this file ordinary: it holds identifiers only. A stolen index
-// yields no key material, wrapped or otherwise, which is why it needs neither
-// locking nor the handling a secret does.
+// An Entry is the identifier-only form, kept for subjects that are not
+// key-bearing: an identifier that resolves to another, or a subject with no key
+// of its own. Key-bearing subjects are KeyedRecords (see AddKeyed), and the
+// package comment says where that puts key material and how it is cleared.
 type Entry struct {
 	Subject   string
 	Canonical string

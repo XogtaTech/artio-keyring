@@ -183,6 +183,41 @@ resolve index: 12000000 live, 0 erased, 12000000 wrapped keys, 12000000 sighting
 keyvaultd RSS: 0.82 GB   (73 bytes per subject)
 ```
 
+That scan is what a vault with no built file does. At 259M subjects holding
+every wrapped key in the Go heap cost 540-625 bytes a subject, took twelve
+minutes to load, and capped minting near 100k rows/s because each new subject
+was inserted into those maps under a lock. So a vault can instead point
+`-index` at a **mapped file** (`keyvaultd -build-index -index resolve.idx`
+writes it from one REPEATABLE READ snapshot):
+
+- the file holds, per live subject that is its own canonical, a 100-byte
+  record: the wrapped DEK exactly as the row holds it, its KEK version, its key
+  id, and a 64-bit bitmap of the datasets it has been sighted in (the first 64
+  the build meets; sightings in any other dataset are answered by the delta and
+  the database). Loading is an open, a header checksum and a read of whatever
+  came after the file's watermark, with the kernel owning residency;
+- reads consult the **delta** (post-watermark subjects, tombstones, the few
+  records known to be wrong) first and the file second, with no lock on the file;
+- writes go to the delta only, so a mint never touches a structure the size of
+  the estate. Three things reach the file because they must outrun it: an
+  erasure zeroes the subject's record, a rotation rewrites it in place, and a
+  link, an unwrap failure or an unwritable file marks it stale so the row is
+  read instead;
+- a file written by an earlier version still opens, and its keys are read from
+  the table as before.
+
+**Where key material exists.** A subject's wrapped DEK is in the database row,
+in the database's WAL and backups, and in this file. All three hold the same
+ciphertext under the same KEK, never a plaintext DEK, and all three clear on
+the existing 30-day shred schedule: the erasure nulls the row and zeroes the
+record, and the WAL and backups age out. The file is written mode 0600 and
+should be handled like a backup. The process locks its pages
+(`mlockall(MCL_FUTURE)`), which locks the mapped file too, about 100 bytes a
+subject; size `RLIMIT_MEMLOCK` for it.
+
+Readiness no longer scans the estate: `database` is a `SELECT 1`, and
+`kek_coverage` reads a snapshot refreshed every 60 s.
+
 It carries the warning Custody's shard code carries: **a correctness
 dependency, not a cache.** A false "this subject is new" there costs a
 duplicate token; here it costs a duplicate key, and every row already written
@@ -391,7 +426,7 @@ than merely invalid.
 |---|---|
 | `core/subjectkey` | the KEK sets, and wrapping keys under them |
 | `core/envelope` | the `enc:<key id>:<…>` value format |
-| `core/shardidx` | the resolve index as a mapped file: identifiers, never keys |
+| `core/shardidx` | the resolve index as a mapped file: identifiers and fixed-width wrapped-key records |
 | `core/rotation` | whether an approved pull request permits a rotation |
 | `core/hygiene` | the memory protections a process holding keys applies |
 | `core/pgschema` | the schema, embedded so it cannot drift from the binary |
