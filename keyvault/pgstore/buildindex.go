@@ -8,7 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/xogtatech/keyring/core/shardidx"
+	"github.com/xogtatech/artio-keyring/core/shardidx"
 )
 
 // BuildIndex writes the mapped resolve index from the database.

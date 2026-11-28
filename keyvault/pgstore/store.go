@@ -1,4 +1,4 @@
-// Package pgstore is Keyring's durable storage.
+// Package pgstore is Artio Keyring's durable storage.
 //
 // Every invariant that matters is a constraint in the schema rather than a
 // convention in this file. The service is the thing most likely to be wrong;
@@ -15,9 +15,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/xogtatech/keyring/core/obs/metrics"
-	"github.com/xogtatech/keyring/core/rotation"
-	"github.com/xogtatech/keyring/core/subjectkey"
+	"github.com/xogtatech/artio-keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-keyring/core/rotation"
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
 )
 
 // ErrShredded is returned for any request that would issue a key for a subject
@@ -202,12 +202,12 @@ func New(o Options) (*Store, error) {
 	if reg == nil {
 		reg = metrics.Default
 	}
-	keys := reg.NewCounter("keyring_subject_keys_total",
+	keys := reg.NewCounter("artio_keyring_subject_keys_total",
 		"Subject keys by whether this vault created them or found them.", "outcome")
-	batches := reg.NewCounter("keyring_resolve_batches_total",
+	batches := reg.NewCounter("artio_keyring_resolve_batches_total",
 		"Key batches by the path that answered them: memory, or database with the reason.",
 		"path", "reason")
-	rechecks := reg.NewCounter("keyring_identity_rechecks_total",
+	rechecks := reg.NewCounter("artio_keyring_identity_rechecks_total",
 		"Vault identity rechecks made by the memory path, by outcome.", "outcome")
 	return &Store{
 		minted:      keys.With("minted"),
@@ -281,8 +281,8 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 		days = d
 	}
 
-	// The index answers first. Custody resolves from shards and reaches
-	// Postgres only to assign; this is the same, and like Custody's it is a
+	// The index answers first. Artio Custody resolves from shards and reaches
+	// Postgres only to assign; this is the same, and like Artio Custody's it is a
 	// correctness dependency rather than a cache — see Index.
 	canonical := make(map[string]string, len(subjects))
 	shredded := map[string]time.Time{}
@@ -464,7 +464,7 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 	if needMint {
 		// On tx, never through s.pool: this request already holds a pooled
 		// connection inside an open transaction, and asking the pool for a
-		// second one is how keyvaultd deadlocked once concurrent callers
+		// second one is how artio-keyringd deadlocked once concurrent callers
 		// passed half the pool. One request, one connection, start to finish.
 		e, err := s.replicationGate(ctx, tx)
 		if err != nil {

@@ -18,21 +18,21 @@ import (
 
 // A local throughput run through the handler in process: N subjects with one
 // value each, posted in batches on W goroutines; first pass mints, the next
-// two resolve. KEYRING_LOAD=1 enables it; KEYRING_LOAD_ROWS (200000),
-// KEYRING_LOAD_BATCH (5000), KEYRING_LOAD_WORKERS (8). Not a correctness test.
+// two resolve. ARTIO_KEYRING_LOAD=1 enables it; ARTIO_KEYRING_LOAD_ROWS (200000),
+// ARTIO_KEYRING_LOAD_BATCH (5000), ARTIO_KEYRING_LOAD_WORKERS (8). Not a correctness test.
 func TestLoadEncrypt(t *testing.T) {
-	if os.Getenv("KEYRING_LOAD") == "" {
-		t.Skip("set KEYRING_LOAD=1")
+	if os.Getenv("ARTIO_KEYRING_LOAD") == "" {
+		t.Skip("set ARTIO_KEYRING_LOAD=1")
 	}
-	n, _ := strconv.Atoi(os.Getenv("KEYRING_LOAD_ROWS"))
+	n, _ := strconv.Atoi(os.Getenv("ARTIO_KEYRING_LOAD_ROWS"))
 	if n == 0 {
 		n = 200000
 	}
-	bs, _ := strconv.Atoi(os.Getenv("KEYRING_LOAD_BATCH"))
+	bs, _ := strconv.Atoi(os.Getenv("ARTIO_KEYRING_LOAD_BATCH"))
 	if bs == 0 {
 		bs = 5000
 	}
-	workers, _ := strconv.Atoi(os.Getenv("KEYRING_LOAD_WORKERS"))
+	workers, _ := strconv.Atoi(os.Getenv("ARTIO_KEYRING_LOAD_WORKERS"))
 	if workers == 0 {
 		workers = 8
 	}

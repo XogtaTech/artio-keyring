@@ -1,4 +1,4 @@
-// Copied from snook/snook-obs; keep the copies identical. This module carries
+// Copied from artio-ingest/artio-obs; keep the copies identical. This module carries
 // no third-party code, so it cannot depend on that one.
 // Package obs composes the request-scoped instrumentation every HTTP service
 // applies: a request id, a server span, and request metrics.
@@ -16,9 +16,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/xogtatech/keyring/core/obs/metrics"
-	"github.com/xogtatech/keyring/core/obs/trace"
-	"github.com/xogtatech/keyring/core/reqid"
+	"github.com/xogtatech/artio-keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-keyring/core/obs/trace"
+	"github.com/xogtatech/artio-keyring/core/reqid"
 )
 
 // Options select what the middleware does. Nil fields are skipped.

@@ -20,7 +20,7 @@ import (
 // recovers a key somebody asked to have destroyed.
 //
 // No database is needed, which matters: the rest of the suite skips without
-// KEYRING_TEST_DSN, and a test that skips is not a test of anything.
+// ARTIO_KEYRING_TEST_DSN, and a test that skips is not a test of anything.
 func TestAnUnconfiguredCapabilityRefuses(t *testing.T) {
 	var s server // cap is empty: nothing configured
 

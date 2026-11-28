@@ -32,7 +32,7 @@ import (
 func (c *Client) Encrypt(ctx context.Context, subjects, values []string, determinism string) ([]string, error) {
 	if len(subjects) != len(values) {
 		return nil, fmt.Errorf(
-			"keyring: %d subjects for %d values; they are positional", len(subjects), len(values))
+			"artio-keyring: %d subjects for %d values; they are positional", len(subjects), len(values))
 	}
 	if len(values) == 0 {
 		return nil, nil
@@ -114,7 +114,7 @@ func (c *Client) sealBatch(ctx context.Context, subjects, values []string, deter
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("keyring: %d attempts: %w", c.attempts, lastErr)
+	return nil, fmt.Errorf("artio-keyring: %d attempts: %w", c.attempts, lastErr)
 }
 
 func (c *Client) sealAttempt(ctx context.Context, body []byte, want int) ([]string, bool, error) {
@@ -134,7 +134,7 @@ func (c *Client) sealAttempt(ctx context.Context, body []byte, want int) ([]stri
 		if errors.Is(err, errRedirect) {
 			return nil, false, errRedirect
 		}
-		return nil, true, fmt.Errorf("keyring: %w", err)
+		return nil, true, fmt.Errorf("artio-keyring: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -172,7 +172,7 @@ func (c *Client) sealAttempt(ctx context.Context, body []byte, want int) ([]stri
 		}
 		// A proxy or backend may echo the plaintext request in its error body.
 		// Even the reason phrase is remote-controlled; retain only the status.
-		err := fmt.Errorf("keyring: vault returned HTTP %d", resp.StatusCode)
+		err := fmt.Errorf("artio-keyring: vault returned HTTP %d", resp.StatusCode)
 		retryable := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
 		return nil, retryable, err
 	}
@@ -181,11 +181,11 @@ func (c *Client) sealAttempt(ctx context.Context, body []byte, want int) ([]stri
 		Values []string `json:"values"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, false, fmt.Errorf("keyring: decoding response: %w", err)
+		return nil, false, fmt.Errorf("artio-keyring: decoding response: %w", err)
 	}
 	if len(out.Values) != want {
 		return nil, false, fmt.Errorf(
-			"keyring: vault returned %d values for %d subjects: the answer is "+
+			"artio-keyring: vault returned %d values for %d subjects: the answer is "+
 				"not positional", len(out.Values), want)
 	}
 	return out.Values, false, nil

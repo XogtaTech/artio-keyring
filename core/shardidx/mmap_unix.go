@@ -12,7 +12,7 @@ import (
 //
 // Sorted immutable regions mean the kernel page cache decides residency, Go's
 // GC never walks the structure, and restart is instant rather than a load
-// proportional to the estate. Copied from Custody's core/shard, which says the
+// proportional to the estate. Copied from Artio Custody's core/shard, which says the
 // same thing about the same three syscalls; the two products keep their own
 // copies rather than sharing a module, since their lifecycles are opposite.
 func mapFile(f *os.File) ([]byte, error) {

@@ -5,7 +5,7 @@ import (
 	"crypto/rand"
 	"testing"
 
-	"github.com/xogtatech/keyring/core/subjectkey"
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
 )
 
 // A key minted under one KEK version still opens after a newer version becomes

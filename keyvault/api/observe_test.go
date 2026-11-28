@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xogtatech/keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-keyring/core/obs/metrics"
 )
 
 // Every route, including the ungated ones, carries a request id and lands
@@ -61,7 +61,7 @@ func TestRoutesCarryRequestIdsAndRouteMetrics(t *testing.T) {
 	for _, line := range []string{
 		`http_requests_total{method="GET",route="GET /v1/subject",code="200"} 1`,
 		`http_requests_total{method="GET",route="GET /v1/holds",code="403"} 1`,
-		`keyring_refusals_total{reason="capability"} 1`,
+		`artio_keyring_refusals_total{reason="capability"} 1`,
 	} {
 		if !strings.Contains(out, line+"\n") {
 			t.Errorf("missing %q in\n%s", line, out)

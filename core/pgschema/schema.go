@@ -1,4 +1,4 @@
-// Package pgschema carries Keyring's database schema.
+// Package pgschema carries Artio Keyring's database schema.
 //
 // Embedded rather than shipped as a loose file so the binary and the schema it
 // expects cannot drift apart, and so a test can stand up a real database

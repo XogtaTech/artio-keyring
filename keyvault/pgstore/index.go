@@ -11,22 +11,22 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xogtatech/keyring/core/shardidx"
+	"github.com/xogtatech/artio-keyring/core/shardidx"
 )
 
 // Index answers "does this subject already hold a key" without going to the
 // database.
 //
-// Custody resolves from shards and touches Postgres only to assign; its logs
+// Artio Custody resolves from shards and touches Postgres only to assign; its logs
 // read resolved_from_db=0 on essentially every batch. This is the same idea at
-// Keyring's scale, and it is subject to the same warning Custody's shard code
+// Artio Keyring's scale, and it is subject to the same warning Artio Custody's shard code
 // carries: it is a correctness dependency and not a cache. A false "this
 // subject is new" verdict there costs a duplicate token; here it costs a
 // duplicate key, and every row already written under the first becomes
 // unreadable.
 //
-// What Custody does not have to solve is deletion. Its mappings are never
-// removed, so its structure can be append-only. Keyring's whole purpose is
+// What Artio Custody does not have to solve is deletion. Its mappings are never
+// removed, so its structure can be append-only. Artio Keyring's whole purpose is
 // removal, so this carries a tombstone layer: an erased subject is remembered
 // as erased rather than forgotten, because forgetting it would let the next
 // batch mint a fresh key for someone the estate has attested is gone.
@@ -78,7 +78,7 @@ type Index struct {
 
 	// set is the sharded state: per shard, the delta (what the mapped file does
 	// not cover, and everything minted since this process started — a
-	// correctness dependency rather than a cache, in Custody's phrase), the
+	// correctness dependency rather than a cache, in Artio Custody's phrase), the
 	// erased tombstones (separate from live rather than an absence from it,
 	// because absence means "ask the database" and erasure means "refuse"),
 	// the wrapped keys, and the dataset sightings. Swapped whole by Load and
@@ -203,7 +203,7 @@ func vaultMarker(vaultID string) [16]byte {
 // Load rebuilds the index from the database.
 //
 // A full scan at startup, which is what makes the structure complete enough to
-// be trusted. Custody's delta does the same on restart, and for the same
+// be trusted. Artio Custody's delta does the same on restart, and for the same
 // reason: a partially-populated lookup that reports "new" for something the
 // database already holds is worse than no lookup at all.
 func (ix *Index) Load(ctx context.Context, s *Store) error {

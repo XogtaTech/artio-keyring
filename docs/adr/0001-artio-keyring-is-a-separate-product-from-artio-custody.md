@@ -1,13 +1,13 @@
-# ADR 0001 — Keyring is a separate product from Custody
+# ADR 0001 — Artio Keyring is a separate product from Artio Custody
 
 **Status:** accepted
 **Date:** 2026-08-30
 
 ## Context
 
-Custody tokenises cardholder data. A token-to-PAN mapping there must never be
+Artio Custody tokenises cardholder data. A token-to-PAN mapping there must never be
 lost: a PAN whose mapping is gone cannot be recovered by backfill, because the
-mapping never existed anywhere else. Custody's whole design follows from that —
+mapping never existed anywhere else. Artio Custody's whole design follows from that —
 synchronous replication gating assignment, a global uniqueness constraint on
 the token, online DEK rotation with both versions live.
 
@@ -21,13 +21,13 @@ contradictory rules at once.
 
 ## Decision
 
-**Two products.** Custody keeps PCI tokenisation. Keyring holds per-subject data
+**Two products.** Artio Custody keeps PCI tokenisation. Artio Keyring holds per-subject data
 encryption keys and destroys them. Different repositories, different schemas,
 different operational lifecycles, and — because the network zones differ —
 different deployments. PII may need exposure to a cloud that cardholder data
 must not reach.
 
-Keyring is Apache 2.0. The claim it makes is that a key is gone; that claim is
+Artio Keyring is Apache 2.0. The claim it makes is that a key is gone; that claim is
 worth more when the implementation can be read.
 
 ### 1. The subject identifier
@@ -62,7 +62,7 @@ The cost is stated in §3.
 Not by how sensitive it looks.
 
 **The default is cardinality.** An attribute that identifies an individual —
-name, email, address line, account number, date of birth — is a Keyring column:
+name, email, address line, account number, date of birth — is a Artio Keyring column:
 it is read back for that person and erased with them. An attribute shared by
 many people — city, state, country, product code, diagnosis category — is a
 pseudonymize column: it is what analytics groups by, so it needs one key and
@@ -104,7 +104,7 @@ and leaves an enciphered phone number behind that is reversible under a column
 key someone still holds.
 
 So a contract that claims erasability has to put the identifying attributes in
-Keyring, and treat whatever remains under `fpe` or `pseudonymize` as data that
+Artio Keyring, and treat whatever remains under `fpe` or `pseudonymize` as data that
 must be non-identifying once separated from the identity — or be deleted with
 the row. Whichever it is, it is a decision to make when the contract is
 authored, not one to discover when the first deletion request arrives.
@@ -113,7 +113,7 @@ authored, not one to discover when the first deletion request arrives.
 |---|---|---|
 | grouped, joined or counted **across people** | `pseudonymize` | one key, deterministic everywhere |
 | read back by an authorised consumer, and erasable per person | `encrypt` | the key is the subject's |
-| a PAN that must leave scope | `vault-token` (Custody) | irreversible |
+| a PAN that must leave scope | `vault-token` (Artio Custody) | irreversible |
 | needed in original shape by a downstream validator | `fpe` | length and check digit survive |
 
 **Never aggregate on an enciphered column.** `encrypt` with `determinism:
@@ -164,7 +164,7 @@ Minting is gated on synchronous replication. Resolving is not: keys that already
 exist release nothing new, so a batch of known subjects proceeds during a
 standby outage while new subjects are refused with a retryable 503.
 
-Custody's `Enforcing()` accepts `remote_write`. Keyring does not. `remote_write`
+Artio Custody's `Enforcing()` accepts `remote_write`. Artio Keyring does not. `remote_write`
 guarantees only that the standby's operating system has the WAL in its buffers;
 a standby OS crash loses it. The 50M measurement report reached the same
 conclusion for the token path and recorded it as an open finding. A key is worse
@@ -252,7 +252,7 @@ justify; against a bound it is arithmetic.
 - A pipeline needs both when a table has PANs *and* erasable PII. They are
   separate endpoints in separate zones, which is the point rather than an
   inconvenience.
-- Keyring being open source means the erasure logic is auditable, and that the
+- Artio Keyring being open source means the erasure logic is auditable, and that the
   benchmark and walkthrough in the article are reproducible by a reader.
-- Custody's `remote_write` finding remains open in Custody. Keyring diverging
+- Artio Custody's `remote_write` finding remains open in Artio Custody. Artio Keyring diverging
   does not fix it there.

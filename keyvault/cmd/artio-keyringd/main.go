@@ -1,4 +1,4 @@
-// keyvaultd serves per-subject data encryption keys and destroys them on
+// artio-keyringd serves per-subject data encryption keys and destroys them on
 // request.
 //
 // The two KEKs come from the environment and never from a flag: a flag is in
@@ -26,48 +26,48 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/xogtatech/keyring/core/hygiene"
-	"github.com/xogtatech/keyring/core/obs"
-	"github.com/xogtatech/keyring/core/pgschema"
-	"github.com/xogtatech/keyring/core/subjectkey"
-	"github.com/xogtatech/keyring/keyvault/api"
-	"github.com/xogtatech/keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/core/hygiene"
+	"github.com/xogtatech/artio-keyring/core/obs"
+	"github.com/xogtatech/artio-keyring/core/pgschema"
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
+	"github.com/xogtatech/artio-keyring/keyvault/api"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 
 const (
 	// The operational KEK wraps the keys the estate uses nightly.
-	OperationalKEKEnv = "KEYRING_KEK"
+	OperationalKEKEnv = "ARTIO_KEYRING_KEK"
 
 	// The restricted KEK wraps copies retained past an erasure under a
 	// retention obligation. Different custodians, different blast radius.
-	RestrictedKEKEnv = "KEYRING_KEK_RESTRICTED"
+	RestrictedKEKEnv = "ARTIO_KEYRING_KEK_RESTRICTED"
 
 	// The prior versions each set can still unwrap with, as version:hex pairs.
 	// A rotation needs them: until every row has moved, some are under a key
 	// that is no longer current.
-	OperationalPriorKEKEnv = "KEYRING_KEK_PRIOR"
-	RestrictedPriorKEKEnv  = "KEYRING_KEK_RESTRICTED_PRIOR"
+	OperationalPriorKEKEnv = "ARTIO_KEYRING_KEK_PRIOR"
+	RestrictedPriorKEKEnv  = "ARTIO_KEYRING_KEK_RESTRICTED_PRIOR"
 
 	// The credential for endpoints that expose or alter identity.
-	RestrictedCapabilityEnv = "KEYRING_RESTRICTED_CAPABILITY"
+	RestrictedCapabilityEnv = "ARTIO_KEYRING_RESTRICTED_CAPABILITY"
 
 	// The credential for reaching the vault at all. Unset refuses every data
 	// endpoint, encrypt included; api.Options.APIToken says why writing is not
 	// the harmless direction it looks like.
-	APITokenEnv = "KEYRING_API_TOKEN"
+	APITokenEnv = "ARTIO_KEYRING_API_TOKEN"
 
-	DSNEnv = "KEYRING_DSN"
+	DSNEnv = "ARTIO_KEYRING_DSN"
 
 	// AckEnvName is named here only so the flag's help text can mention it.
-	AckEnvName = "KEYRING_ACCEPT_UNREPLICATED_KEYS"
+	AckEnvName = "ARTIO_KEYRING_ACCEPT_UNREPLICATED_KEYS"
 
 	// ExpectedCallersEnv names how many requests the estate will have in
 	// flight at once (sources x per-source keyring concurrency). Set, it
 	// replaces PoolFloor in the startup check.
-	ExpectedCallersEnv = "KEYRING_EXPECTED_CALLERS"
+	ExpectedCallersEnv = "ARTIO_KEYRING_EXPECTED_CALLERS"
 )
 
-// PoolFloor is the pool_max_conns below which keyvaultd warns at startup.
+// PoolFloor is the pool_max_conns below which artio-keyringd warns at startup.
 //
 // The rule is that the pool must exceed the number of concurrent callers: each
 // request holds exactly one connection from Begin to Commit, so a pool smaller
@@ -151,7 +151,7 @@ func main() {
 		rt.Shutdown(ctx)
 	}()
 
-	dsn := strings.TrimSpace(os.Getenv(DSNEnv))
+	dsn := strings.TrimSpace(getenv(DSNEnv))
 	if dsn == "" {
 		fatalf("%s is required", DSNEnv)
 	}
@@ -164,7 +164,7 @@ func main() {
 		fatalf("connecting: %v", err)
 	}
 	defer pool.Close()
-	if msg, warn := checkPoolSize(pool.Config().MaxConns, os.Getenv(ExpectedCallersEnv)); warn {
+	if msg, warn := checkPoolSize(pool.Config().MaxConns, getenv(ExpectedCallersEnv)); warn {
 		warnf("%s", msg)
 	}
 
@@ -177,7 +177,7 @@ func main() {
 	}
 
 	// Before either KEK is read, and before any request can put a plaintext
-	// value in this process's memory. Custody applies the same three
+	// value in this process's memory. Artio Custody applies the same three
 	// protections in every service that holds key material; this vault now
 	// holds more than that — under the data-in endpoints it holds the values
 	// themselves for the length of a request — so it applies them too.
@@ -216,7 +216,7 @@ func main() {
 	// standby in sync, which no flag can un-say.
 	if *skipRepGate != "" {
 		if err := store.AuthoriseSkip(ctx, *skipRepGate,
-			os.Getenv(pgstore.AckEnv), *skipFor); err != nil {
+			getenv(pgstore.AckEnv), *skipFor); err != nil {
 			fatalf("%v", err)
 		}
 	}
@@ -320,8 +320,8 @@ func main() {
 		}
 	}()
 
-	cap := os.Getenv(RestrictedCapabilityEnv)
-	token := os.Getenv(APITokenEnv)
+	cap := getenv(RestrictedCapabilityEnv)
+	token := getenv(APITokenEnv)
 	if token == "" {
 		// Said once, loudly, at startup rather than only per refused request:
 		// a vault that answers nothing is a confusing thing to debug from the
@@ -379,7 +379,7 @@ func main() {
 			how = "mutual TLS"
 		}
 	}
-	infof("keyring keyvault on %s over %s (KEK version %d, retention classes %s)",
+	infof("artio-keyringd on %s over %s (KEK version %d, retention classes %s)",
 		*addr, how, *kekVersion, *classSpec)
 	if serveTLS {
 		err = srv.ListenAndServeTLS(*certFile, *keyFile)
@@ -427,7 +427,7 @@ func fatalf(format string, a ...any) {
 }
 
 func kekFrom(env string, version int, label string) (*subjectkey.KEK, error) {
-	raw := strings.TrimSpace(os.Getenv(env))
+	raw := strings.TrimSpace(getenv(env))
 	if raw == "" {
 		return nil, fmt.Errorf("%s is required: a KEK generated at boot would "+
 			"make every key written by the previous process unreadable", env)
@@ -455,7 +455,7 @@ func parseKEK(env, raw string, version int, label string) (*subjectkey.KEK, erro
 // under a previous key, and a vault started without it would report them
 // unreadable rather than merely unopened.
 //
-//	KEYRING_KEK_PRIOR="1:9f3a...,2:c40b..."
+//	ARTIO_KEYRING_KEK_PRIOR="1:9f3a...,2:c40b..."
 //
 // Retiring a key means removing it from that list, and it is the last step of a
 // rotation rather than the first: while any row still records a version, the
@@ -467,7 +467,7 @@ func kekSetFrom(env, priorEnv string, version int, label string) (*subjectkey.Se
 	}
 	keks := []*subjectkey.KEK{current}
 
-	for _, entry := range strings.Split(os.Getenv(priorEnv), ",") {
+	for _, entry := range strings.Split(getenv(priorEnv), ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue

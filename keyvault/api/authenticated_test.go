@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xogtatech/keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-keyring/core/obs/metrics"
 )
 
 // The vault requires a token on every data endpoint, and encrypt is one.

@@ -1,4 +1,4 @@
-// Package api is Keyring's wire surface.
+// Package api is Artio Keyring's wire surface.
 //
 // Every handler is registered on a mux this package returns, rather than on the
 // package-global one, so a test can stand the whole service up in process. The
@@ -20,11 +20,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xogtatech/keyring/core/obs"
-	"github.com/xogtatech/keyring/core/obs/health"
-	"github.com/xogtatech/keyring/core/obs/metrics"
-	"github.com/xogtatech/keyring/core/obs/trace"
-	"github.com/xogtatech/keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/core/obs"
+	"github.com/xogtatech/artio-keyring/core/obs/health"
+	"github.com/xogtatech/artio-keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-keyring/core/obs/trace"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 
 // Options configures the service.
@@ -84,22 +84,22 @@ type server struct {
 // product exists to evidence, and a dashboard that shows them stopping is
 // a dashboard that shows the product has stopped.
 type vaultMetrics struct {
-	values    *metrics.CounterVec // keyring_values_total{op}
-	minted    *metrics.CounterVec // keyring_keys_minted_total
-	erasures  *metrics.CounterVec // keyring_erasures_total
-	destroyed *metrics.CounterVec // keyring_keys_destroyed_total
-	rewrapped *metrics.CounterVec // keyring_keys_rewrapped_total
-	refused   *metrics.CounterVec // keyring_refusals_total{reason}
+	values    *metrics.CounterVec // artio_keyring_values_total{op}
+	minted    *metrics.CounterVec // artio_keyring_keys_minted_total
+	erasures  *metrics.CounterVec // artio_keyring_erasures_total
+	destroyed *metrics.CounterVec // artio_keyring_keys_destroyed_total
+	rewrapped *metrics.CounterVec // artio_keyring_keys_rewrapped_total
+	refused   *metrics.CounterVec // artio_keyring_refusals_total{reason}
 }
 
 func newVaultMetrics(reg *metrics.Registry) *vaultMetrics {
 	return &vaultMetrics{
-		values:    reg.NewCounter("keyring_values_total", "Values encrypted and decrypted, by operation.", "op"),
-		minted:    reg.NewCounter("keyring_keys_minted_total", "Data encryption keys minted for new subjects."),
-		erasures:  reg.NewCounter("keyring_erasures_total", "Subjects erased."),
-		destroyed: reg.NewCounter("keyring_keys_destroyed_total", "Keys destroyed by erasure."),
-		rewrapped: reg.NewCounter("keyring_keys_rewrapped_total", "Keys re-wrapped onto a new KEK version by rotation."),
-		refused:   reg.NewCounter("keyring_refusals_total", "Requests refused, by reason.", "reason"),
+		values:    reg.NewCounter("artio_keyring_values_total", "Values encrypted and decrypted, by operation.", "op"),
+		minted:    reg.NewCounter("artio_keyring_keys_minted_total", "Data encryption keys minted for new subjects."),
+		erasures:  reg.NewCounter("artio_keyring_erasures_total", "Subjects erased."),
+		destroyed: reg.NewCounter("artio_keyring_keys_destroyed_total", "Keys destroyed by erasure."),
+		rewrapped: reg.NewCounter("artio_keyring_keys_rewrapped_total", "Keys re-wrapped onto a new KEK version by rotation."),
+		refused:   reg.NewCounter("artio_keyring_refusals_total", "Requests refused, by reason.", "reason"),
 	}
 }
 
@@ -116,8 +116,8 @@ func Routes(o Options) http.Handler {
 		s.log = slog.Default()
 	}
 	mux := http.NewServeMux()
-	// Data-in endpoints, Custody's shape: the key never leaves. Decrypting is
-	// gated like Custody's detokenize, because reading protected values back is
+	// Data-in endpoints, Artio Custody's shape: the key never leaves. Decrypting is
+	// gated like Artio Custody's detokenize, because reading protected values back is
 	// the privileged direction.
 	//
 	// Every one of them is behind s.authenticated as well, encrypt included.

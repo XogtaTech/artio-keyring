@@ -16,7 +16,7 @@ import (
 //
 // The read direction, and gated: the vault requires a restricted capability
 // here where encryption needs none, so a client built without one can protect
-// data and cannot read it back. That asymmetry is Custody's — tokenizing is
+// data and cannot read it back. That asymmetry is Artio Custody's — tokenizing is
 // ordinary, detokenizing is privileged — and it is the reason the capability is
 // a separate option rather than folded into Auth.
 //
@@ -24,7 +24,7 @@ import (
 func (c *Client) Decrypt(ctx context.Context, subjects, values []string) ([]string, error) {
 	if len(subjects) != len(values) {
 		return nil, fmt.Errorf(
-			"keyring: %d subjects for %d values; they are positional", len(subjects), len(values))
+			"artio-keyring: %d subjects for %d values; they are positional", len(subjects), len(values))
 	}
 	if len(values) == 0 {
 		return nil, nil
@@ -101,7 +101,7 @@ func (c *Client) openBatch(ctx context.Context, subjects, values []string) ([]st
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("keyring: %d attempts: %w", c.attempts, lastErr)
+	return nil, fmt.Errorf("artio-keyring: %d attempts: %w", c.attempts, lastErr)
 }
 
 func (c *Client) openAttempt(ctx context.Context, body []byte, want int) ([]string, bool, error) {
@@ -123,7 +123,7 @@ func (c *Client) openAttempt(ctx context.Context, body []byte, want int) ([]stri
 		if errors.Is(err, errRedirect) {
 			return nil, false, errRedirect
 		}
-		return nil, true, fmt.Errorf("keyring: %w", err)
+		return nil, true, fmt.Errorf("artio-keyring: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -144,18 +144,18 @@ func (c *Client) openAttempt(ctx context.Context, body []byte, want int) ([]stri
 		// 403 is a missing capability and 404 a subject this vault never
 		// protected. Neither is helped by asking again.
 		retryable := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
-		return nil, retryable, fmt.Errorf("keyring: vault returned HTTP %d", resp.StatusCode)
+		return nil, retryable, fmt.Errorf("artio-keyring: vault returned HTTP %d", resp.StatusCode)
 	}
 
 	var out struct {
 		Values []string `json:"values"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, false, fmt.Errorf("keyring: decoding response: %w", err)
+		return nil, false, fmt.Errorf("artio-keyring: decoding response: %w", err)
 	}
 	if len(out.Values) != want {
 		return nil, false, fmt.Errorf(
-			"keyring: vault returned %d values for %d subjects: the answer is "+
+			"artio-keyring: vault returned %d values for %d subjects: the answer is "+
 				"not positional", len(out.Values), want)
 	}
 	return out.Values, false, nil

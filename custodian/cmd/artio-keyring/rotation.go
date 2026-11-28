@@ -70,7 +70,7 @@ func cmdRotation(c *client, args []string) int {
 		// Not an error: the operator asked what the state is, and this is the
 		// state. It is a non-zero exit so a check running this notices.
 		fmt.Fprintln(os.Stderr,
-			"\nkeys exist under a version this vault cannot open; supply it in KEYRING_KEK_PRIOR")
+			"\nkeys exist under a version this vault cannot open; supply it in ARTIO_KEYRING_KEK_PRIOR")
 		return 1
 	}
 	return 0

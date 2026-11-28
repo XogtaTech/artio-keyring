@@ -143,7 +143,7 @@ func (s *Store) AuthoriseSkip(ctx context.Context, reason, acknowledgement strin
 const MaxSkipDuration = 12 * time.Hour
 
 // AckEnv names the variable carrying the acknowledgement phrase.
-const AckEnv = "KEYRING_ACCEPT_UNREPLICATED_KEYS"
+const AckEnv = "ARTIO_KEYRING_ACCEPT_UNREPLICATED_KEYS"
 
 // skipActive reports whether an authorised, unexpired skip is in force.
 func (s *Store) skipActive() (bool, error) {

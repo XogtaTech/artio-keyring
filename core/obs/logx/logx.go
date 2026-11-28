@@ -13,8 +13,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/xogtatech/keyring/core/obs/trace"
-	"github.com/xogtatech/keyring/core/reqid"
+	"github.com/xogtatech/artio-keyring/core/obs/trace"
+	"github.com/xogtatech/artio-keyring/core/reqid"
 )
 
 // Format selects the line encoding.

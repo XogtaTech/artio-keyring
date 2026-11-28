@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/xogtatech/keyring/core/subjectkey"
-	"github.com/xogtatech/keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 
 // swapToVersionOnly leaves the store holding one KEK version and no other, as
@@ -71,7 +71,7 @@ func TestReadinessReportsWhatItChecked(t *testing.T) {
 
 // The check worth having: a vault holding rows under a KEK version it was not
 // given can be running, connected and replicated, and still fail every request
-// that touches those rows. That is a missing entry in KEYRING_KEK_PRIOR, and it
+// that touches those rows. That is a missing entry in ARTIO_KEYRING_KEK_PRIOR, and it
 // is invisible until a request happens to name one of those subjects.
 func TestAVaultMissingAKeyForItsRowsIsNotReady(t *testing.T) {
 	h, store := testServiceWithStore(t)

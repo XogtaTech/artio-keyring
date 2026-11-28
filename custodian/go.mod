@@ -1,3 +1,3 @@
-module github.com/xogtatech/keyring/custodian
+module github.com/xogtatech/artio-keyring/custodian
 
 go 1.26.8

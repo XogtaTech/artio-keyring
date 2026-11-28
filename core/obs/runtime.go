@@ -6,10 +6,10 @@ import (
 	"log/slog"
 	"os"
 
-	"github.com/xogtatech/keyring/core/obs/health"
-	"github.com/xogtatech/keyring/core/obs/logx"
-	"github.com/xogtatech/keyring/core/obs/metrics"
-	"github.com/xogtatech/keyring/core/obs/trace"
+	"github.com/xogtatech/artio-keyring/core/obs/health"
+	"github.com/xogtatech/artio-keyring/core/obs/logx"
+	"github.com/xogtatech/artio-keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-keyring/core/obs/trace"
 )
 
 // Runtime is the observability a service process carries: its logger, its

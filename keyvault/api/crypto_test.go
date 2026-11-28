@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xogtatech/keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 
 func callRaw(t *testing.T, h http.Handler, method, path, body, cap string) (int, string) {
@@ -109,7 +109,7 @@ func TestNoResponseCarriesKeyMaterial(t *testing.T) {
 }
 
 // Reading protected values back is the privileged direction, gated the way
-// Custody gates detokenize.
+// Artio Custody gates detokenize.
 func TestDecryptRequiresTheCapability(t *testing.T) {
 	h := testService(t)
 	code, _ := call(t, h, "POST", "/v1/decrypt",

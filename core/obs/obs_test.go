@@ -8,9 +8,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/xogtatech/keyring/core/obs/metrics"
-	"github.com/xogtatech/keyring/core/obs/trace"
-	"github.com/xogtatech/keyring/core/reqid"
+	"github.com/xogtatech/artio-keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-keyring/core/obs/trace"
+	"github.com/xogtatech/artio-keyring/core/reqid"
 )
 
 type memExporter struct {

@@ -374,8 +374,8 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	// for a transaction that then rolled back would refuse keys to someone who
 	// was never erased, and no amount of retrying would fix it.
 	//
-	// This is the part Custody does not have. Its mappings are never removed,
-	// so its lookup structure can be append-only; Keyring exists to remove
+	// This is the part Artio Custody does not have. Its mappings are never removed,
+	// so its lookup structure can be append-only; Artio Keyring exists to remove
 	// them, so every identifier in the group is remembered as erased rather
 	// than dropped. Dropping would mean absence, and absence means "ask the
 	// database", which on the next batch means minting a fresh key for someone

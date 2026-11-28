@@ -203,13 +203,13 @@ func TestPushPutsToTheGroupedPushgatewayPath(t *testing.T) {
 	defer gw.Close()
 	r := NewRegistry()
 	r.NewCounter("rows_total", "").With().Add(42)
-	if err := r.Push(context.Background(), gw.URL, "snook-run", map[string]string{"pipeline": "claims/daily", "instance": ""}); err != nil {
+	if err := r.Push(context.Background(), gw.URL, "artio-run", map[string]string{"pipeline": "claims/daily", "instance": ""}); err != nil {
 		t.Fatal(err)
 	}
 	if gotMethod != http.MethodPut {
 		t.Fatalf("method %s, want PUT so the group is replaced", gotMethod)
 	}
-	if want := "/metrics/job/snook-run/instance@base64/=/pipeline@base64/Y2xhaW1zL2RhaWx5"; gotPath != want {
+	if want := "/metrics/job/artio-run/instance@base64/=/pipeline@base64/Y2xhaW1zL2RhaWx5"; gotPath != want {
 		t.Fatalf("path %q, want %q", gotPath, want)
 	}
 	if !strings.Contains(gotBody, "rows_total 42\n") {

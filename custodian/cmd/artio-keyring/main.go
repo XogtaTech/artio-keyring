@@ -1,4 +1,4 @@
-// keyring-custodian is the operator's side of an erasure.
+// artio-keyring is the operator's side of an erasure.
 //
 // It is a separate binary from the vault because the people who run it are not
 // the people who run that: a custodian acts on a legal instruction — a deletion
@@ -25,8 +25,11 @@ import (
 )
 
 const (
-	EndpointEnv   = "KEYRING_URI"
-	CapabilityEnv = "KEYRING_RESTRICTED_CAPABILITY"
+	EndpointEnv   = "ARTIO_KEYRING_URI"
+	CapabilityEnv = "ARTIO_KEYRING_RESTRICTED_CAPABILITY"
+	// The bearer every data endpoint requires, the same value artio-keyringd
+	// reads. Identity operations need it as well as the capability.
+	APITokenEnv = "ARTIO_KEYRING_API_TOKEN"
 )
 
 func main() {
@@ -34,14 +37,15 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-	endpoint := strings.TrimRight(strings.TrimSpace(os.Getenv(EndpointEnv)), "/")
+	endpoint := strings.TrimRight(strings.TrimSpace(getenv(EndpointEnv)), "/")
 	if endpoint == "" {
 		fmt.Fprintf(os.Stderr, "%s is required\n", EndpointEnv)
 		os.Exit(2)
 	}
 	c := &client{
 		endpoint: endpoint,
-		cap:      os.Getenv(CapabilityEnv),
+		cap:      getenv(CapabilityEnv),
+		token:    getenv(APITokenEnv),
 		http:     &http.Client{Timeout: 30 * time.Second},
 	}
 
@@ -74,7 +78,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `keyring-custodian — the operator's side of an erasure
+	fmt.Fprint(os.Stderr, `artio-keyring — the operator's side of an erasure
 
   status       what is known about a person, changing nothing
   erase        destroy operational access to a person's data
@@ -86,14 +90,15 @@ func usage() {
   rotate       move keys onto the current KEK, given an approved authorization
 
 Environment:
-  KEYRING_URI                      vault endpoint (required)
-  KEYRING_RESTRICTED_CAPABILITY    credential for identity operations
+  ARTIO_KEYRING_URI                      vault endpoint (required)
+  ARTIO_KEYRING_RESTRICTED_CAPABILITY    credential for identity operations
+  ARTIO_KEYRING_API_TOKEN                the vault's bearer token (required)
 
 A rotation is approved before it runs. Propose it as a pull request, and once
 that has merged with the reviews your branch protection requires, hand the
 record of it to the vault:
 
-  keyring-custodian rotate -from 1 -authorization approved.json
+  artio-keyring rotate -from 1 -authorization approved.json
 `)
 }
 
@@ -310,6 +315,7 @@ func writeEvidence(dir, verb, subject string, body map[string]any) (string, erro
 type client struct {
 	endpoint string
 	cap      string
+	token    string
 	http     *http.Client
 }
 
@@ -329,6 +335,10 @@ func (c *client) do(method, path string, payload any, restricted bool) (map[stri
 	if payload != nil {
 		req.Header.Set("content-type", "application/json")
 	}
+	if c.token == "" {
+		return nil, 0, errors.New(APITokenEnv + " is required: the vault refuses every data call without it")
+	}
+	req.Header.Set("authorization", "Bearer "+c.token)
 	if restricted {
 		if c.cap == "" {
 			return nil, 0, errors.New("this operation needs " + CapabilityEnv)

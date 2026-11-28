@@ -9,7 +9,7 @@ import (
 // The built file and the delta together answer for everything, and the split
 // between them is the watermark. A subject minted after the build must still
 // resolve, or the vault would mint a second key for someone who already has
-// one — the failure Custody's shard comment calls out as worse than a slow
+// one — the failure Artio Custody's shard comment calls out as worse than a slow
 // lookup.
 func TestTheMappedIndexAndDeltaCoverEverything(t *testing.T) {
 	s, _ := testStore(t)

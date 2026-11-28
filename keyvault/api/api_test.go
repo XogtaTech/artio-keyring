@@ -16,16 +16,16 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/xogtatech/keyring/core/pgschema"
-	"github.com/xogtatech/keyring/core/subjectkey"
-	"github.com/xogtatech/keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/core/pgschema"
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 
 func testServiceWithStore(t *testing.T) (http.Handler, *pgstore.Store) {
 	t.Helper()
-	dsn := os.Getenv("KEYRING_TEST_DSN")
+	dsn := os.Getenv("ARTIO_KEYRING_TEST_DSN")
 	if dsn == "" {
-		t.Skip("KEYRING_TEST_DSN is not set; run `make test-db` first")
+		t.Skip("ARTIO_KEYRING_TEST_DSN is not set; run `make test-db` first")
 	}
 	ctx := context.Background()
 	schema := "t_" + strings.ToLower(strings.NewReplacer("/", "_", "-", "_").Replace(t.Name()))

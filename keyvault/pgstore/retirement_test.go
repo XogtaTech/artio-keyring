@@ -11,7 +11,7 @@ import (
 // restore old enough puts that row back — but what comes back is ciphertext,
 // and it opens only if the KEK that sealed it is still loadable. So how long
 // an erasure survives a restore is decided by how long a prior KEK stays in
-// KEYRING_KEK_PRIOR, and nothing was saying when one could go. They
+// ARTIO_KEYRING_KEK_PRIOR, and nothing was saying when one could go. They
 // accumulated, and every one kept was time in which an erasure could be
 // undone by restoring a backup from before it.
 //
@@ -40,7 +40,7 @@ func TestAKEKIsRetirableOnceNothingLiveNeedsIt(t *testing.T) {
 	grow(t, s, 2)
 
 	// Mid-rotation: version 2 is current, version 1 still covers rows. The
-	// prior key is exactly what KEYRING_KEK_PRIOR is for and must not be
+	// prior key is exactly what ARTIO_KEYRING_KEK_PRIOR is for and must not be
 	// reported as finished with.
 	if _, err := s.Rotate(ctx, 1, approved(1, 2), 2, 1, nil); err != nil {
 		t.Fatal(err)

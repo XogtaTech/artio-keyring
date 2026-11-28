@@ -1,6 +1,6 @@
 #!/bin/zsh
 # A primary with a synchronous standby, which is the only configuration in
-# which Keyring will mint a key.
+# which Artio Keyring will mint a key.
 #
 # Every test until this script existed ran with -skip-replication-gate, so the
 # gate itself had never been exercised against a real standby. A gate nobody
@@ -11,10 +11,10 @@
 # needs to make.
 set -eu
 
-NET=${NET:-keyring-dr}
-PRIMARY=${PRIMARY:-keyring-pg-primary}
-STANDBY=${STANDBY:-keyring-pg-standby}
-VOLUME=${VOLUME:-keyring-standby-data}
+NET=${NET:-artio-keyring-dr}
+PRIMARY=${PRIMARY:-artio-keyring-pg-primary}
+STANDBY=${STANDBY:-artio-keyring-pg-standby}
+VOLUME=${VOLUME:-artio-keyring-standby-data}
 PORT=${PORT:-5456}
 PORT_STANDBY=${PORT_STANDBY:-5457}
 IMAGE=${IMAGE:-postgres:17-alpine}
@@ -28,7 +28,7 @@ docker network create "$NET" >/dev/null
 
 say "primary on :$PORT"
 docker run -d --name "$PRIMARY" --network "$NET" \
-  -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=keyring -p "$PORT":5432 \
+  -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=artio_keyring -p "127.0.0.1:$PORT":5432 \
   "$IMAGE" \
   -c wal_level=replica -c max_wal_senders=8 -c hot_standby=on \
   -c synchronous_commit=on >/dev/null
@@ -57,7 +57,7 @@ docker run --rm -v "$VOLUME":/d "$IMAGE" \
 
 say "standby on :$PORT_STANDBY"
 docker run -d --name "$STANDBY" --network "$NET" --user postgres \
-  -v "$VOLUME":/var/lib/postgresql/data -p "$PORT_STANDBY":5432 "$IMAGE" >/dev/null
+  -v "$VOLUME":/var/lib/postgresql/data -p "127.0.0.1:$PORT_STANDBY":5432 "$IMAGE" >/dev/null
 printf "waiting for standby"
 for _ in $(seq 1 60); do
   docker exec "$STANDBY" pg_isready -U postgres -q 2>/dev/null && break
@@ -91,9 +91,9 @@ docker exec "$PRIMARY" psql -U postgres -tA -c \
 
 cat <<EOF
 
-  KEYRING_DSN=postgres://postgres:dev@localhost:$PORT/keyring?sslmode=disable
+  ARTIO_KEYRING_DSN=postgres://postgres:dev@localhost:$PORT/artio_keyring?sslmode=disable
 
-  keyvaultd will mint against this. To watch the gate refuse:
+  artio-keyringd will mint against this. To watch the gate refuse:
     docker stop $STANDBY     # new subjects now get 503; known ones still resolve
     docker start $STANDBY
 EOF

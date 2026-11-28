@@ -1,10 +1,10 @@
-module github.com/xogtatech/keyring/keyvault
+module github.com/xogtatech/artio-keyring/keyvault
 
 go 1.26.6
 
 require (
 	github.com/jackc/pgx/v5 v5.11.0
-	github.com/xogtatech/keyring/core v0.0.0-00010101000000-000000000000
+	github.com/xogtatech/artio-keyring/core v0.0.0-00010101000000-000000000000
 )
 
 require (
@@ -15,4 +15,4 @@ require (
 	golang.org/x/text v0.39.0 // indirect
 )
 
-replace github.com/xogtatech/keyring/core => ../core
+replace github.com/xogtatech/artio-keyring/core => ../core

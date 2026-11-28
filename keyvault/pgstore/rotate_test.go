@@ -5,8 +5,8 @@ import (
 	"crypto/rand"
 	"testing"
 
-	"github.com/xogtatech/keyring/core/rotation"
-	"github.com/xogtatech/keyring/core/subjectkey"
+	"github.com/xogtatech/artio-keyring/core/rotation"
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
 )
 
 // approved is the authorization a properly reviewed rotation carries. The

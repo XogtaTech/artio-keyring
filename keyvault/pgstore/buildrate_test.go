@@ -11,14 +11,14 @@ import (
 
 // Numbers, not assertions: how fast BuildIndex turns table rows into a file,
 // how big the file is per subject, and how long a Load from it takes. Skipped
-// unless KEYRING_BENCH_ROWS is set, because it fills the table with synthetic
+// unless ARTIO_KEYRING_BENCH_ROWS is set, because it fills the table with synthetic
 // rows (a 60-byte wrap, a key id in the derived form, two sightings each).
 //
-//	KEYRING_BENCH_ROWS=1000000 go test ./pgstore -run BuildRate -v
+//	ARTIO_KEYRING_BENCH_ROWS=1000000 go test ./pgstore -run BuildRate -v
 func TestBuildRateAndLoadTime(t *testing.T) {
-	n, _ := strconv.Atoi(os.Getenv("KEYRING_BENCH_ROWS"))
+	n, _ := strconv.Atoi(os.Getenv("ARTIO_KEYRING_BENCH_ROWS"))
 	if n == 0 {
-		t.Skip("set KEYRING_BENCH_ROWS to run")
+		t.Skip("set ARTIO_KEYRING_BENCH_ROWS to run")
 	}
 	s, _ := testStore(t)
 	ctx := context.Background()

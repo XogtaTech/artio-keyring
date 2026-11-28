@@ -1,7 +1,7 @@
 // Package shardidx is the vault's resolve index as a sorted, memory-mapped
 // file rather than a map in the heap.
 //
-// The structure is Custody's, adapted for a variable-length record. Custody's
+// The structure is Artio Custody's, adapted for a variable-length record. Artio Custody's
 // shards hold a fixed 20 bytes per row and can address them arithmetically;
 // a subject id and the canonical id of its group are both variable. So the
 // layout splits in two: a sorted array of fixed-width entries that can be
@@ -19,7 +19,7 @@
 // cost 540-625 bytes a subject, took twelve minutes to load, and — because a
 // new subject had to be inserted into those maps under locks — capped minting
 // near 100k rows a second whatever the box count. Version 2 moves the wrapped
-// keys into the mapped file, as Custody's shards do: load becomes an mmap,
+// keys into the mapped file, as Artio Custody's shards do: load becomes an mmap,
 // residency is the kernel's, and a mint writes only to a small delta kept by
 // the caller.
 //
@@ -84,7 +84,7 @@
 // The map version held every subject in the Go heap, which made the vault's
 // memory O(estate) and — once the process locks its pages, which a process
 // holding key material must — unpageable. A 10M-subject mint reached 4.57 GiB
-// resident and was killed at 10 GB across several sources, where Custody's
+// resident and was killed at 10 GB across several sources, where Artio Custody's
 // tokenize service serves its whole index in 41 MiB because the kernel owns
 // residency.
 //
@@ -117,7 +117,7 @@ const EntryLen = HashLen + 8
 const HeaderLen = 64
 
 // SparseStride is how often a hash is copied into the in-RAM sparse index.
-// Custody uses 1024 for the same reason: it keeps the resident structure small
+// Artio Custody uses 1024 for the same reason: it keeps the resident structure small
 // enough to search without faulting while narrowing the mapped search to a few
 // pages.
 const SparseStride = 1024

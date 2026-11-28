@@ -12,19 +12,19 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/xogtatech/keyring/core/pgschema"
-	"github.com/xogtatech/keyring/core/subjectkey"
+	"github.com/xogtatech/artio-keyring/core/pgschema"
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
 )
 
-// KEYRING_TEST_DSN points at a throwaway Postgres. `make test-db` starts one.
+// ARTIO_KEYRING_TEST_DSN points at a throwaway Postgres. `make test-db` starts one.
 //
 // These tests are not run against a mock. Every invariant this product claims
 // is a schema constraint or a trigger, and a mock would test the mock.
 func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 	t.Helper()
-	dsn := os.Getenv("KEYRING_TEST_DSN")
+	dsn := os.Getenv("ARTIO_KEYRING_TEST_DSN")
 	if dsn == "" {
-		t.Skip("KEYRING_TEST_DSN is not set; run `make test-db` first")
+		t.Skip("ARTIO_KEYRING_TEST_DSN is not set; run `make test-db` first")
 	}
 	ctx := context.Background()
 

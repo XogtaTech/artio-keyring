@@ -1,5 +1,5 @@
 #!/bin/sh
-# Everything Keyring claims, checked in one command.
+# Everything Artio Keyring claims, checked in one command.
 #
 # The claims are about keys and their destruction: that a rotation moves every
 # subject exactly once and can be interrupted anywhere, that an erased subject

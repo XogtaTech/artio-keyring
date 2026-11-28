@@ -6,7 +6,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/xogtatech/keyring/core/rotation"
+	"github.com/xogtatech/artio-keyring/core/rotation"
 )
 
 // Coverage is how many key-holding rows sit under each KEK version.
@@ -265,7 +265,7 @@ func (s *Store) UnwrappableVersions() []int { return s.op.Versions() }
 // and a restore old enough puts that row back — but what comes back is
 // ciphertext, and it opens only if the KEK that sealed it is still loadable.
 // So how long an erasure survives a restore is decided by how long a prior KEK
-// stays in KEYRING_KEK_PRIOR, and nothing was saying when one could go.
+// stays in ARTIO_KEYRING_KEK_PRIOR, and nothing was saying when one could go.
 //
 // A version covering no live rows is one the estate has finished with: every
 // subject still holding a key has been rotated past it, and the only thing it
@@ -274,7 +274,7 @@ func (s *Store) UnwrappableVersions() []int { return s.op.Versions() }
 //
 // The current version is never retirable, and neither is one still covering
 // rows — a rotation that has not finished needs its predecessor, which is what
-// KEYRING_KEK_PRIOR is for.
+// ARTIO_KEYRING_KEK_PRIOR is for.
 func (s *Store) RetirableKEKVersions(ctx context.Context) ([]int, error) {
 	coverage, err := s.Coverage(ctx)
 	if err != nil {

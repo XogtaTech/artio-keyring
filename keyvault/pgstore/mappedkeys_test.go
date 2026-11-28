@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xogtatech/keyring/core/shardidx"
+	"github.com/xogtatech/artio-keyring/core/shardidx"
 )
 
 // The tests here are about the version 2 file carrying wrapped keys: that a

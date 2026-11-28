@@ -1,3 +1,3 @@
-module github.com/xogtatech/keyring/core
+module github.com/xogtatech/artio-keyring/core
 
 go 1.26.8

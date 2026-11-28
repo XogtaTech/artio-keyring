@@ -213,6 +213,6 @@ func encode(spans []*Span) otlpRequest {
 	}
 	return otlpRequest{ResourceSpans: []otlpResourceSpans{{
 		Resource:   otlpResource{Attributes: res},
-		ScopeSpans: []otlpScopeSpans{{Scope: otlpScope{Name: "snook-obs/trace"}, Spans: out}},
+		ScopeSpans: []otlpScopeSpans{{Scope: otlpScope{Name: "artio-obs/trace"}, Spans: out}},
 	}}}
 }

@@ -7,8 +7,8 @@ import (
 	"log/slog"
 	"testing"
 
-	"github.com/xogtatech/keyring/core/obs/trace"
-	"github.com/xogtatech/keyring/core/reqid"
+	"github.com/xogtatech/artio-keyring/core/obs/trace"
+	"github.com/xogtatech/artio-keyring/core/reqid"
 )
 
 func TestLinesAreJSONWithServiceAndCorrelationIds(t *testing.T) {

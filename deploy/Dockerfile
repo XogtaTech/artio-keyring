@@ -1,10 +1,10 @@
 # The key vault, as a scratch image.
 #
-# The same shape Custody uses for the services that hold key material, and for
+# The same shape Artio Custody uses for the services that hold key material, and for
 # the same reason: a statically linked binary, a CA bundle, and nothing else.
 # There is no shell to pivot into and no package manager to install one with.
 #
-#   docker build -f deploy/Dockerfile -t keyring/keyvaultd .
+#   docker build -f deploy/Dockerfile -t xogtatech/artio-keyringd .
 #
 # It matters more here than it looks. Under the data-in endpoints this process
 # holds plaintext values for the length of a request as well as unwrapped keys,
@@ -38,7 +38,7 @@ COPY . .
 # table and the build path: a stack trace from a process that has held a DEK
 # should not carry the developer's directory layout.
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/keyvaultd ./keyvault/cmd/keyvaultd
+    go build -trimpath -ldflags="-s -w" -o /out/artio-keyringd ./keyvault/cmd/artio-keyringd
 
 # A CA bundle for Postgres TLS. Copied from the builder rather than installed at
 # runtime, because the runtime has no package manager.
@@ -47,12 +47,12 @@ RUN apk add --no-cache ca-certificates
 
 FROM scratch
 COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-COPY --from=build /out/keyvaultd /keyvaultd
+COPY --from=build /out/artio-keyringd /artio-keyringd
 
 # Non-root, numeric because there is no /etc/passwd in scratch.
 USER 65532:65532
 
-ENTRYPOINT ["/keyvaultd"]
+ENTRYPOINT ["/artio-keyringd"]
 
 # ---------------------------------------------------------------------------
 # Sizing, once the index is mapped.
@@ -75,7 +75,7 @@ ENTRYPOINT ["/keyvaultd"]
 # and a vault that never builds one keeps every subject in the heap — correct,
 # but back to sizing for the estate:
 #
-#   keyvaultd -index /idx/resolve.idx -build-index
+#   artio-keyringd -index /idx/resolve.idx -build-index
 #
 # The build needs CAP_IPC_LOCK too, because hygiene is applied before anything
 # else runs. A vault pointed at an index it has not written yet starts anyway

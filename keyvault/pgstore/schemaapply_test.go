@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/xogtatech/keyring/core/pgschema"
+	"github.com/xogtatech/artio-keyring/core/pgschema"
 )
 
 // A vault upgraded to a binary carrying a new table should gain it by starting.

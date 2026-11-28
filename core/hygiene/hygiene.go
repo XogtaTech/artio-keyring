@@ -1,7 +1,7 @@
 // Package hygiene applies the process-level memory protections required of any
 // process holding key material.
 //
-// Copied from Snook Custody rather than shared as a module. The two are
+// Copied from Artio Ingest Artio Custody rather than shared as a module. The two are
 // deliberately separate products with opposite lifecycles — a mapping that must
 // never be lost, and a key that must be destroyable — and a shared dependency
 // would couple their release cycles for 190 lines of syscalls that have not

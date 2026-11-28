@@ -1,4 +1,4 @@
-// Package client talks to a Keyring key vault.
+// Package client talks to a Artio Keyring key vault.
 //
 // It is its own module so that a pipeline linking against it does not also
 // link against the vault's database driver. The thing that encrypts a column
@@ -21,7 +21,7 @@ const (
 	DefaultWindow = 8192
 
 	// DefaultConcurrency is deliberately small, and deliberately the same as
-	// Custody's.
+	// Artio Custody's.
 	//
 	// A pipeline protecting a table that has both card numbers and erasable
 	// PII talks to two vaults at once. If each defaulted to what a single
@@ -67,7 +67,7 @@ type ErrErased struct {
 func (e *ErrErased) Error() string {
 	// Subject remains available to the authorized caller as structured data,
 	// but generic error logging must not duplicate that identity into logs.
-	return fmt.Sprintf("keyring: a subject was erased at %s", e.ErasedAt.Format(time.RFC3339))
+	return fmt.Sprintf("artio-keyring: a subject was erased at %s", e.ErasedAt.Format(time.RFC3339))
 }
 
 // ErrMintingPaused means the vault will not mint new keys because synchronous
@@ -81,7 +81,7 @@ type ErrMintingPaused struct {
 }
 
 func (e *ErrMintingPaused) Error() string {
-	return "keyring: minting is paused"
+	return "artio-keyring: minting is paused"
 }
 
 type Options struct {
@@ -104,7 +104,7 @@ type Options struct {
 	Auth string
 
 	// RestrictedCapability authorises the read direction. Decrypting is gated
-	// the way Custody gates detokenize, so a client that only protects data
+	// the way Artio Custody gates detokenize, so a client that only protects data
 	// needs no capability and a client that reads it back must be given one
 	// deliberately.
 	RestrictedCapability string
@@ -143,23 +143,23 @@ type Client struct {
 	// It was created inside Encrypt, which bounded one call and nothing else.
 	// A caller with N concurrent workers therefore ran N x concurrency requests
 	// at once: 64 decode workers at -keyring-concurrency 64 put 3,382 requests
-	// in flight against a keyvaultd whose pool holds 600. Every connection ends
+	// in flight against a artio-keyringd whose pool holds 600. Every connection ends
 	// up inside a transaction, the per-request replication gate can never get
 	// one of its own, and the whole extract deadlocks with every goroutine in
-	// IO wait. snook-tokstage's client has always had it here, for this reason.
+	// IO wait. artio-tokstage's client has always had it here, for this reason.
 	sem chan struct{}
 }
 
-var errRedirect = errors.New("keyring: vault redirects are not permitted")
+var errRedirect = errors.New("artio-keyring: vault redirects are not permitted")
 
 // New returns a Client.
 func New(o Options) (*Client, error) {
 	ep := strings.TrimRight(strings.TrimSpace(o.Endpoint), "/")
 	if ep == "" {
-		return nil, errors.New("keyring: endpoint is required")
+		return nil, errors.New("artio-keyring: endpoint is required")
 	}
 	if _, err := url.Parse(ep); err != nil {
-		return nil, fmt.Errorf("keyring: endpoint: %w", err)
+		return nil, fmt.Errorf("artio-keyring: endpoint: %w", err)
 	}
 	c := &Client{
 		endpoint: ep, dataset: o.Dataset, auth: o.Auth, capability: o.RestrictedCapability,

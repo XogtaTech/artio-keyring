@@ -16,8 +16,8 @@ import (
 // a refusal that must never be lost, and a merge is a cache invalidation that
 // merely has to happen eventually.
 const (
-	ShredChannel = "keyring_shred"
-	LinkChannel  = "keyring_link"
+	ShredChannel = "artio_keyring_shred"
+	LinkChannel  = "artio_keyring_link"
 )
 
 // notify announces a change to every other vault process.

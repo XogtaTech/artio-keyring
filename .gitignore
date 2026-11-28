@@ -1,15 +1,15 @@
 # Build output. Binaries are produced by `go build`; none belongs in the tree.
 #
 # Anchored to where a build actually drops them, and NOT written as
-# **/keyring-custodian: that pattern also matches the directory the command's
-# source lives in, and it silently kept cmd/keyring-custodian out of the
+# **/artio-keyring: that pattern also matches the directory the command's
+# source lives in, and it silently kept cmd/artio-keyring out of the
 # repository entirely. An ignore rule that swallows source is worse than a
 # stray binary, because nothing complains until the file is wanted.
-/keyvaultd
-/keyring-custodian
-/keyvault/keyvaultd
-/keyvault/cmd/keyvaultd/keyvaultd
-/custodian/keyring-custodian
+/artio-keyringd
+/artio-keyring
+/keyvault/artio-keyringd
+/keyvault/cmd/artio-keyringd/artio-keyringd
+/custodian/artio-keyring
 
 # Key material and connection strings never enter the repository. The KEKs come
 # from the environment or an HSM precisely so that they are not in a file

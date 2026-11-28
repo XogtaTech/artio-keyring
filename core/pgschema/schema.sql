@@ -13,9 +13,9 @@
 -- will say so. Adding a table is safe; altering one needs a migration, and this
 -- file is not one.
 --
--- Keyring: per-subject data encryption keys, and their destruction.
+-- Artio Keyring: per-subject data encryption keys, and their destruction.
 --
--- This schema is the opposite of Custody's in the one way that matters. There,
+-- This schema is the opposite of Artio Custody's in the one way that matters. There,
 -- a token-to-PAN mapping must never be lost: a PAN whose mapping is gone cannot
 -- be recovered by backfill, because the mapping never existed anywhere else.
 -- Here, a key must be destroyable on request and must stay destroyed, because
@@ -142,8 +142,8 @@ CREATE OR REPLACE TRIGGER subject_no_resurrection_trg
     BEFORE UPDATE ON subject
     FOR EACH ROW EXECUTE FUNCTION subject_no_resurrection();
 
--- No foreign keys anywhere, deliberately, and this is where Keyring follows
--- Custody rather than ordinary application-schema habit.
+-- No foreign keys anywhere, deliberately, and this is where Artio Keyring follows
+-- Artio Custody rather than ordinary application-schema habit.
 --
 -- Postgres implements a foreign key as a per-row after-trigger: every inserted
 -- row runs its own SELECT ... FOR KEY SHARE against the parent. Measured here
@@ -153,9 +153,9 @@ CREATE OR REPLACE TRIGGER subject_no_resurrection_trg
 -- executes as a cursor, which is what makes it easy to put on a hot path
 -- without noticing.
 --
--- Custody carries none for the same reason at its own scale, and gets its
+-- Artio Custody carries none for the same reason at its own scale, and gets its
 -- integrity from a global uniqueness backstop plus writing both sides of a
--- relationship in one transaction. Keyring does the same:
+-- relationship in one transaction. Artio Keyring does the same:
 --
 --   * every row below is written in the same transaction as the subject row it
 --     refers to, so it cannot be written for a subject that does not exist;
@@ -163,7 +163,7 @@ CREATE OR REPLACE TRIGGER subject_no_resurrection_trg
 --     is unreachable rather than merely invalid.
 --
 -- The integrity is therefore structural rather than declared. That is a weaker
--- guarantee against a careless future writer, and it is the trade Custody made
+-- guarantee against a careless future writer, and it is the trade Artio Custody made
 -- knowingly at 500M rows.
 
 -- The identity graph, as an audit trail rather than a cache.

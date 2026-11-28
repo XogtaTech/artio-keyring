@@ -12,8 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/xogtatech/keyring/core/pgschema"
-	"github.com/xogtatech/keyring/core/subjectkey"
+	"github.com/xogtatech/artio-keyring/core/pgschema"
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
 )
 
 // countingTracer counts the SQL statements a call actually issues.
@@ -38,9 +38,9 @@ func (t *countingTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQuer
 // fifty-two — a number that reads like the price of per-subject keys and is
 // the price of a loop.
 func TestKeysDoesNotIssueAStatementPerSubject(t *testing.T) {
-	dsn := os.Getenv("KEYRING_TEST_DSN")
+	dsn := os.Getenv("ARTIO_KEYRING_TEST_DSN")
 	if dsn == "" {
-		t.Skip("KEYRING_TEST_DSN is not set; run `make test-db` first")
+		t.Skip("ARTIO_KEYRING_TEST_DSN is not set; run `make test-db` first")
 	}
 	ctx := context.Background()
 	schema := "t_roundtrip"

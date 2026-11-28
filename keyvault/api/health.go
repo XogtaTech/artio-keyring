@@ -44,7 +44,7 @@ type readiness struct {
 // connected and replicated, and still be unable to open rows it holds: if the
 // estate has keys under a KEK version this process was not given, every request
 // touching them fails. That is a configuration mistake — a missing entry in
-// KEYRING_KEK_PRIOR — and it is invisible until a request happens to name one
+// ARTIO_KEYRING_KEK_PRIOR — and it is invisible until a request happens to name one
 // of those subjects. Checking it here turns a scattered, intermittent failure
 // into one that keeps the vault out of rotation until somebody supplies the key.
 func (s *server) ready(w http.ResponseWriter, r *http.Request) {

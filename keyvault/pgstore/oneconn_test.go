@@ -15,7 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// A mint must never need two pooled connections at once. keyvaultd hung under
+// A mint must never need two pooled connections at once. artio-keyringd hung under
 // load when it did: each request held a connection inside its transaction and
 // then asked the pool for another to run the replication gate, so once
 // concurrent callers passed half the pool every connection belonged to a
@@ -27,7 +27,7 @@ import (
 //   - TestReplicationGateUsesOnlyTheGivenQuerier runs everywhere. The gate is
 //     handed a recording querier on a Store with no pool at all: if any
 //     statement went through s.pool instead it would panic on the nil pool.
-//   - TestMintNeedsOneConnection* need KEYRING_TEST_DSN and skip without it.
+//   - TestMintNeedsOneConnection* need ARTIO_KEYRING_TEST_DSN and skip without it.
 //     They mint through a pool of exactly one connection, where a second
 //     acquire can only ever block, under a deadline.
 

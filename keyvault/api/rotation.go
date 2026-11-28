@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"github.com/xogtatech/keyring/core/rotation"
+	"github.com/xogtatech/artio-keyring/core/rotation"
 )
 
 // The rotation control surface: what is where, and move it.

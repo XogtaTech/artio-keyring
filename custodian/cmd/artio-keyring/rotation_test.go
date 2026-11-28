@@ -63,7 +63,7 @@ func (v *vault) start() *client {
 		})
 	}))
 	v.t.Cleanup(srv.Close)
-	return &client{endpoint: srv.URL, cap: "test-capability", http: srv.Client()}
+	return &client{token: "test-token", endpoint: srv.URL, cap: "test-capability", http: srv.Client()}
 }
 
 // authFile writes an authorization for the command to send. Its contents do

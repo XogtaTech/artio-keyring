@@ -37,7 +37,7 @@ type ReplicationStatus struct {
 // Enforcing reports whether a commit will actually wait for a standby.
 //
 // remote_write is deliberately absent from the accepted set, and this is where
-// Keyring departs from Custody's implementation. remote_write guarantees only
+// Artio Keyring departs from Artio Custody's implementation. remote_write guarantees only
 // that the standby's operating system has the WAL in its buffers; a standby OS
 // crash loses it. The 50M measurement report reached the same conclusion about
 // the token path and recorded it as an open finding — "on is the correct
@@ -156,7 +156,7 @@ func (s *Store) RequireSynchronousReplication(ctx context.Context) error {
 // from Begin to Commit. It used to run the gate and a second status read
 // through the pool while the transaction stayed open, which needed a second
 // connection per request: once concurrent callers exceeded half the pool,
-// every connection was held by a request waiting for another, and keyvaultd
+// every connection was held by a request waiting for another, and artio-keyringd
 // hung with every backend "idle in transaction" (MINT-FINDINGS, 25 Sep, arm 3).
 //
 // With an authorised skip in force the gate passes, but the status is still

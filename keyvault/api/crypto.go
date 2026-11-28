@@ -6,17 +6,17 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/xogtatech/keyring/core/envelope"
-	"github.com/xogtatech/keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/core/envelope"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 
 // The endpoints where the data comes to the key, rather than the key going to
 // the data.
 //
-// This is Custody's shape: /v1/encrypt answers /v1/tokenize, and /v1/decrypt
+// This is Artio Custody's shape: /v1/encrypt answers /v1/tokenize, and /v1/decrypt
 // answers /v1/detokenize and is gated the same way, because reading protected
 // values back is the privileged direction in both products. The one difference
-// is what a stolen database yields. Custody's mapping table holds real card
+// is what a stolen database yields. Artio Custody's mapping table holds real card
 // numbers; this one holds DEKs wrapped under a KEK that lives in Vault, so the
 // rows are inert without a second, separately-held secret.
 //

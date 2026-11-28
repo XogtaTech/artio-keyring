@@ -9,8 +9,8 @@ import (
 
 // The index must never let an erased person be issued a key.
 //
-// Custody's lookup structure can be append-only because its mappings are never
-// removed. Keyring's exists to remove them, so an erasure has to reach the
+// Artio Custody's lookup structure can be append-only because its mappings are never
+// removed. Artio Keyring's exists to remove them, so an erasure has to reach the
 // index — and it must land as a tombstone rather than a deletion, because
 // absence means "ask the database" and the database is exactly what a stale
 // index would be bypassing.
