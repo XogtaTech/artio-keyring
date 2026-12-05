@@ -392,14 +392,16 @@ func main() {
 	infof("stopped")
 }
 
-// serverTLS is the listener's configuration: TLS 1.2 as a floor, and client
-// certificates when a CA is named.
+// serverTLS is the listener's configuration: TLS 1.3 as a floor, and client
+// certificates when a CA is named. TLS 1.3 is where Go negotiates the hybrid
+// post-quantum key exchange (X25519MLKEM768); 1.2 has none, and a wrapped key
+// sent over it could be recorded now and decrypted later.
 //
 // The API token authenticates the caller. The certificate is a second, earlier
 // question — whether the thing connecting belongs on this estate — and it is
 // asked before any request body is read, which is where a token check happens.
 func serverTLS(clientCA string) (*tls.Config, error) {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13}
 	if clientCA == "" {
 		return cfg, nil
 	}
