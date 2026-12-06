@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/bin/sh
 # Tear the replicated pair down. Nothing here holds state worth keeping.
 set -u
 NET=${NET:-artio-keyring-dr}

@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/bin/sh
 # A primary with a synchronous standby, which is the only configuration in
 # which Artio Keyring will mint a key.
 #
@@ -19,7 +19,7 @@ PORT=${PORT:-5456}
 PORT_STANDBY=${PORT_STANDBY:-5457}
 IMAGE=${IMAGE:-postgres:17-alpine}
 
-say() { printf "\n\033[1m%s\033[0m\n" "$*" }
+say() { printf "\n\033[1m%s\033[0m\n" "$*"; }
 
 "$(dirname "$0")"/down.sh >/dev/null 2>&1 || true
 
