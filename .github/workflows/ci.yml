@@ -1,0 +1,55 @@
+# Runs on GitHub (XogtaTech/artio-keyring) on every push and pull request.
+# ci/check.sh is the gate; this workflow gives it what it needs and runs it.
+#
+# Siblings: none. Every replace in this repository points inside it
+# (keyvault/go.mod: replace .../artio-keyring/core => ../core), and go.work
+# names only its own four modules.
+#
+# Postgres is provided so the store's tests actually run: they read
+# ARTIO_KEYRING_TEST_DSN and skip without it, which would leave a green run
+# that checked only the in-memory paths. The service mirrors `make test-db`.
+
+name: ci
+
+on:
+  push:
+    branches: [main, "**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ci/check.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: dev
+          POSTGRES_DB: artio_keyring
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d artio_keyring"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      ARTIO_KEYRING_TEST_DSN: postgres://postgres:dev@127.0.0.1:5432/artio_keyring?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+
+      - name: ci/check.sh
+        run: sh ci/check.sh
