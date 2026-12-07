@@ -45,8 +45,11 @@ type Approval struct {
 
 // Authorization is what a merged pull request says.
 //
-// Assembled from the forge rather than trusted from a file: a document a
-// requester could write themselves would authorise nothing.
+// It arrives as a JSON document: the artio-keyring CLI reads it from the file
+// named by -authorization and sends it in the rotate request, and the vault
+// checks it against a Policy (Verify). Nothing here fetches it from the forge
+// or verifies that the forge produced it; Verify checks what the document
+// says, not where it came from.
 type Authorization struct {
 	Request     Request
 	Repository  string

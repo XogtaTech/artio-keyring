@@ -186,8 +186,11 @@ every batch. The index is rebuilt by a full scan at startup:
 
 ```
 resolve index: 12000000 live, 0 erased, 12000000 wrapped keys, 12000000 sightings, loaded in 8.608s
-artio-keyringd RSS: 0.82 GB   (73 bytes per subject)
 ```
+
+The whole artio-keyringd process then held 0.82 GB of RSS: 68 bytes per
+subject in decimal GB, 73 if the figure was GiB. That is process RSS, not the
+size of the index.
 
 That scan is what a vault with no built file does. At 259M subjects holding
 every wrapped key in the Go heap cost 540-625 bytes a subject, took twelve
