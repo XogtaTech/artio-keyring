@@ -9,6 +9,8 @@
 # Postgres is provided so the store's tests actually run: they read
 # ARTIO_KEYRING_TEST_DSN and skip without it, which would leave a green run
 # that checked only the in-memory paths. The service mirrors `make test-db`.
+# It runs twice: PostgreSQL 17, the version `make test-db` and deploy/testenv
+# start, and PostgreSQL 18, the current release.
 
 name: ci
 
@@ -26,12 +28,16 @@ concurrency:
 
 jobs:
   check:
-    name: ci/check.sh
+    name: ci/check.sh (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["17", "18"]
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:${{ matrix.postgres }}-alpine
         env:
           POSTGRES_PASSWORD: dev
           POSTGRES_DB: artio_keyring
