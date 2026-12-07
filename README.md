@@ -482,8 +482,9 @@ The counters are the product's own: `artio_keyring_values_total` by operation,
 `artio_keyring_keys_minted_total`, `artio_keyring_erasures_total`,
 `artio_keyring_keys_destroyed_total`, `artio_keyring_keys_rewrapped_total` and
 `artio_keyring_refusals_total` by reason, alongside the request metrics by route.
-`core/obs` is a dependency-free copy of `artio-ingest/artio-obs`; the stack that
-receives all of it is `artio-ingest/deploy/observability`.
+The instrumentation is `artio-ingest/artio-obs` (no dependencies beyond the
+standard library), required by version; the stack that receives all of it is
+`artio-ingest/deploy/observability`.
 
 ## Checks
 

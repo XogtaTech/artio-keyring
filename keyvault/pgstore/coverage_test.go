@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/xogtatech/artio-keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-ingest/artio-obs/metrics"
 )
 
 // sqlRecorder is a pgx tracer that keeps the text of every statement.

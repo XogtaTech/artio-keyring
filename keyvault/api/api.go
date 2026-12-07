@@ -20,10 +20,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/xogtatech/artio-keyring/core/obs"
-	"github.com/xogtatech/artio-keyring/core/obs/health"
-	"github.com/xogtatech/artio-keyring/core/obs/metrics"
-	"github.com/xogtatech/artio-keyring/core/obs/trace"
+	"github.com/xogtatech/artio-ingest/artio-obs"
+	"github.com/xogtatech/artio-ingest/artio-obs/health"
+	"github.com/xogtatech/artio-ingest/artio-obs/metrics"
+	"github.com/xogtatech/artio-ingest/artio-obs/trace"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 

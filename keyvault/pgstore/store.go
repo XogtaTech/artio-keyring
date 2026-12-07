@@ -15,7 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/xogtatech/artio-keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-ingest/artio-obs/metrics"
 	"github.com/xogtatech/artio-keyring/core/rotation"
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
 )

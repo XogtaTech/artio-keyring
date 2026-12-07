@@ -1,12 +1,10 @@
 // Package hygiene applies the process-level memory protections required of any
 // process holding key material.
 //
-// Copied from Artio Ingest Artio Custody rather than shared as a module. The two are
-// deliberately separate products with opposite lifecycles — a mapping that must
-// never be lost, and a key that must be destroyable — and a shared dependency
-// would couple their release cycles for 190 lines of syscalls that have not
-// changed. The copy is verbatim; if one gains a protection the other should
-// too.
+// The one copy. Artio Custody's services import this package rather than
+// carrying their own: it was a verbatim copy there, and a protection added to
+// one copy and not the other is a key-holding process left unprotected. Its
+// design notes (section 11 of the custody design) apply unchanged.
 //
 // Three things, all of which must succeed before a key is fetched:
 //

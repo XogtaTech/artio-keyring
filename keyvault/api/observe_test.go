@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xogtatech/artio-keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-ingest/artio-obs/metrics"
 )
 
 // Every route, including the ungated ones, carries a request id and lands

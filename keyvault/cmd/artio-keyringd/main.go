@@ -26,8 +26,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/xogtatech/artio-ingest/artio-obs"
 	"github.com/xogtatech/artio-keyring/core/hygiene"
-	"github.com/xogtatech/artio-keyring/core/obs"
 	"github.com/xogtatech/artio-keyring/core/pgschema"
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
 	"github.com/xogtatech/artio-keyring/keyvault/api"

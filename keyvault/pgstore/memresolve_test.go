@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xogtatech/artio-keyring/core/obs/metrics"
+	"github.com/xogtatech/artio-ingest/artio-obs/metrics"
 )
 
 // secondStore is another process over the same database and the same KEKs.
