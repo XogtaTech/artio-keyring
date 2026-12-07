@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	github.com/jackc/pgx/v5 v5.11.0
-	github.com/xogtatech/artio-keyring/core v0.0.0-00010101000000-000000000000
+	github.com/xogtatech/artio-keyring/core v0.0.0-20261207060235-221fb9dfdaec
 )
 
 require (
@@ -14,5 +14,3 @@ require (
 	golang.org/x/sync v0.22.0 // indirect
 	golang.org/x/text v0.41.0 // indirect
 )
-
-replace github.com/xogtatech/artio-keyring/core => ../core
