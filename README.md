@@ -496,3 +496,14 @@ plus what the repository has beyond Go. It prints, on success, the list of
 things it does not cover — the live databases, the cloud accounts, the
 fuzzers beyond their seed corpus. A gate that quietly covers less than the
 reader assumes is how a guarantee turns back into a habit.
+
+### What CI runs
+
+Every push and pull request (`.github/workflows/ci.yml`): `ci/check.sh`
+twice, once against a PostgreSQL 17 service and once against PostgreSQL 18,
+with `ARTIO_KEYRING_TEST_DSN` set, so the `keyvault/pgstore` and
+`keyvault/api` store tests run rather than skip.
+
+Not run in CI: the load rig and the build-rate measurement
+(`ARTIO_KEYRING_LOAD`, `ARTIO_KEYRING_BENCH_ROWS`; measurements, not checks),
+and the HSM and cloud KMS backends, which need credentials CI does not have.
