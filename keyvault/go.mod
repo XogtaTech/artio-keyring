@@ -5,7 +5,7 @@ go 1.26.11
 require (
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/xogtatech/artio-ingest/artio-obs v0.0.0-20261207135843-f4800a2f7082
-	github.com/xogtatech/artio-keyring/core v0.0.0-20261207060235-221fb9dfdaec
+	github.com/xogtatech/artio-keyring/core v0.0.0-20261207151206-87a4ec61efca
 )
 
 require (
