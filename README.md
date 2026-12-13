@@ -30,7 +30,7 @@ numbers. No file rewritten.
 | Resolve index (in-memory or mapped file) | Implemented |
 | Read-only vault on a standby | Implemented; see the threat model for what it can read |
 | KEK rotation | Implemented: online, resumable, approved by a merged pull request |
-| HSM / cloud KMS custody of the KEKs | Not implemented. KEKs come from owner-only files (or the environment) |
+| HSM / cloud KMS custody of the KEKs | Not implemented. KEKs come from owner-only files (or the environment, unless `-require-secret-files`) |
 | External security audit | None yet; see [SECURITY.md](SECURITY.md) |
 
 Pre-release; no tagged version yet. [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
@@ -88,17 +88,27 @@ export ARTIO_KEYRING_KEK_RESTRICTED_FILE=/run/keyring/kek-restricted
 export ARTIO_KEYRING_API_TOKEN_FILE=/run/keyring/api-token
 export ARTIO_KEYRING_RESTRICTED_CAPABILITY_FILE=/run/keyring/capability
 
-artio-keyringd -migrate
-artio-keyringd -addr :18090 -tls-cert … -tls-key … [-client-ca …]
+artio-keyringd -require-secret-files -migrate
+artio-keyringd -require-secret-files -addr :18090 -tls-cert … -tls-key … [-client-ca …]
 ```
 
 **The plain variables** (`ARTIO_KEYRING_KEK`, `ARTIO_KEYRING_API_TOKEN`, …)
 still work for compatibility, but avoid them for anything real. A variable is
 readable by anything that can read the process environment: `/proc/<pid>/environ`,
 `docker inspect`, a crash reporter, or an inherited child. The daemon removes a
-variable from its environment once it has read it, and warns. It cannot remove
-the kernel's copy. Setting both forms of one secret is refused. The pre-rename
-names (`KEYRING_*`) still fall back, with a deprecation warning.
+variable from its environment once it has read it and logs one warning per
+variable, naming it (never its value) and recommending `NAME_FILE`. It cannot
+remove the kernel's copy. Setting both forms of one secret is refused. The
+pre-rename names (`KEYRING_*`) still fall back, with a deprecation warning.
+
+**Strict mode** refuses the plain variables entirely. Pass
+`-require-secret-files` to `artio-keyringd`, or before the command to
+`artio-keyring` (`artio-keyring -require-secret-files status …`), or set
+`ARTIO_REQUIRE_SECRET_FILES=1` (Artio Custody honours the same name). A secret
+supplied only as `NAME` is then a startup error that names `NAME` and asks for
+`NAME_FILE`, and setting both forms is an error too. The default stays
+lenient, with the warning, so existing deployments keep starting. Use strict
+mode for anything real.
 
 | Secret | Variable (`_FILE` preferred) |
 |---|---|
@@ -108,10 +118,11 @@ names (`KEYRING_*`) still fall back, with a deprecation warning.
 | Bearer token for every data endpoint (unset refuses them all) | `ARTIO_KEYRING_API_TOKEN` |
 | Capability for decrypt, identity, erasure, rotation, holds | `ARTIO_KEYRING_RESTRICTED_CAPABILITY` |
 | Database DSN | `ARTIO_KEYRING_DSN` |
+| Strict mode: refuse every variable above unless given as `_FILE` (not a secret; the flag `-require-secret-files` is equivalent) | `ARTIO_REQUIRE_SECRET_FILES=1` |
 
 The operator CLI `artio-keyring` reads `ARTIO_KEYRING_URI`, and reads
 `ARTIO_KEYRING_API_TOKEN` and `ARTIO_KEYRING_RESTRICTED_CAPABILITY` the same
-way, `_FILE` included.
+way, `_FILE` included, with the same warning and the same strict mode.
 
 Operational flags worth knowing:
 

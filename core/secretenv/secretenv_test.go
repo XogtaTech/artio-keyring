@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -144,5 +145,87 @@ func TestClear(t *testing.T) {
 		if c != 0 {
 			t.Fatalf("not cleared: %q", b)
 		}
+	}
+}
+
+func TestLoadStrictRefusesTheVariableAndNamesIt(t *testing.T) {
+	env := mapEnv{"K": "beef"}
+	b, _, err := LoadStrict(env, "K", true)
+	if !errors.Is(err, ErrEnvRefused) || b != nil {
+		t.Fatalf("got %q, %v; want ErrEnvRefused", b, err)
+	}
+	if !strings.Contains(err.Error(), "K is set") || !strings.Contains(err.Error(), "K_FILE") {
+		t.Errorf("error should name K and ask for K_FILE: %v", err)
+	}
+	if strings.Contains(err.Error(), "beef") {
+		t.Error("the refusal echoed the secret")
+	}
+	if _, ok := env["K"]; ok {
+		t.Error("a refused secret was left in the environment")
+	}
+}
+
+func TestLoadStrictRefusesBoth(t *testing.T) {
+	p := writeSecret(t, "a", 0o600)
+	_, _, err := LoadStrict(mapEnv{"K": "b", "K_FILE": p}, "K", true)
+	if !errors.Is(err, ErrBoth) {
+		t.Fatalf("err = %v, want ErrBoth", err)
+	}
+}
+
+func TestLoadStrictReadsTheFile(t *testing.T) {
+	p := writeSecret(t, "c0ffee\n", 0o400)
+	b, src, err := LoadStrict(mapEnv{"K_FILE": p}, "K", true)
+	if err != nil || string(b) != "c0ffee" || src != File {
+		t.Fatalf("got %q from %q, %v", b, src, err)
+	}
+	if b, src, err := LoadStrict(mapEnv{}, "K", true); err != nil || b != nil || src != Unset {
+		t.Fatalf("unset under strict: %q, %q, %v", b, src, err)
+	}
+}
+
+func TestLoadLenientStillAcceptsTheVariable(t *testing.T) {
+	env := mapEnv{"K": "beef"}
+	b, src, err := LoadStrict(env, "K", false)
+	if err != nil || string(b) != "beef" || src != Var {
+		t.Fatalf("got %q from %q, %v", b, src, err)
+	}
+	if _, ok := env["K"]; ok {
+		t.Error("the secret is still in the environment after it was read")
+	}
+}
+
+func TestRequireFiles(t *testing.T) {
+	for _, c := range []struct {
+		env  mapEnv
+		flag bool
+		want bool
+		err  bool
+	}{
+		{mapEnv{}, false, false, false},
+		{mapEnv{}, true, true, false},
+		{mapEnv{RequireFilesEnv: "1"}, false, true, false},
+		{mapEnv{RequireFilesEnv: "true"}, false, true, false},
+		{mapEnv{RequireFilesEnv: "yes"}, false, true, false},
+		{mapEnv{RequireFilesEnv: "0"}, false, false, false},
+		{mapEnv{RequireFilesEnv: "0"}, true, true, false},
+		{mapEnv{RequireFilesEnv: ""}, false, false, false},
+		{mapEnv{RequireFilesEnv: "maybe"}, false, false, true},
+	} {
+		got, err := RequireFiles(c.env, c.flag)
+		if got != c.want || (err != nil) != c.err {
+			t.Errorf("RequireFiles(%v, %v) = %v, %v", c.env, c.flag, got, err)
+		}
+	}
+}
+
+func TestWarningsOncePerName(t *testing.T) {
+	var w Warnings
+	if !w.First("A") || w.First("A") || !w.First("B") || w.First("B") {
+		t.Fatal("each name should be first exactly once")
+	}
+	msg := EnvWarning("A")
+	if !strings.Contains(msg, "A_FILE") || !strings.Contains(msg, RequireFilesEnv) {
+		t.Errorf("warning should recommend A_FILE and name the switch: %s", msg)
 	}
 }

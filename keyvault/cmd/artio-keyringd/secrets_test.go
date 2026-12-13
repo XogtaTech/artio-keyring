@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,5 +118,89 @@ func TestProcessEnvUnsetsLegacyNameToo(t *testing.T) {
 	}
 	if _, ok := os.LookupEnv("KEYRING_API_TOKEN"); ok {
 		t.Error("the legacy variable is still set after its secret was read")
+	}
+}
+
+// strictMode turns -require-secret-files on for one test.
+func strictMode(t *testing.T) {
+	t.Helper()
+	prev := requireSecretFiles
+	requireSecretFiles = true
+	t.Cleanup(func() { requireSecretFiles = prev })
+}
+
+func TestEnvSecretWarnsOncePerVariable(t *testing.T) {
+	var buf bytes.Buffer
+	prevLogger, prevWarned := logger, envWarnings
+	logger = slog.New(slog.NewTextHandler(&buf, nil))
+	envWarnings = &secretenv.Warnings{}
+	t.Cleanup(func() { logger, envWarnings = prevLogger, prevWarned })
+
+	for range 3 {
+		if _, err := secretString(mapEnv{APITokenEnv: "tok-value"}, APITokenEnv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := buf.String()
+	if n := strings.Count(out, "level=WARN"); n != 1 {
+		t.Fatalf("%d warnings for one variable read three times, want 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, APITokenEnv+"_FILE") {
+		t.Errorf("the warning should recommend %s_FILE:\n%s", APITokenEnv, out)
+	}
+	if strings.Contains(out, "tok-value") {
+		t.Error("the warning echoed the secret")
+	}
+	// A file is not warned about.
+	buf.Reset()
+	env := mapEnv{DSNEnv + "_FILE": secretFile(t, "postgres://x", 0o400)}
+	if _, err := secretString(env, DSNEnv); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("a secret read from a file was warned about:\n%s", buf.String())
+	}
+}
+
+func TestStrictModeRefusesAKEKInTheEnvironment(t *testing.T) {
+	strictMode(t)
+	env := mapEnv{OperationalKEKEnv: kek1}
+	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	if !errors.Is(err, secretenv.ErrEnvRefused) {
+		t.Fatalf("err = %v, want ErrEnvRefused", err)
+	}
+	if !strings.Contains(err.Error(), OperationalKEKEnv+"_FILE") || strings.Contains(err.Error(), kek1) {
+		t.Errorf("the refusal should ask for %s_FILE and not echo the key: %v", OperationalKEKEnv, err)
+	}
+	if _, ok := env[OperationalKEKEnv]; ok {
+		t.Error("a refused KEK was left in the environment")
+	}
+	// A credential, too: strict mode is every secret, not only the KEKs.
+	if _, err := secretString(mapEnv{APITokenEnv: "tok"}, APITokenEnv); !errors.Is(err, secretenv.ErrEnvRefused) {
+		t.Fatalf("API token in the environment under strict mode: err = %v", err)
+	}
+}
+
+func TestStrictModeRefusesBothForms(t *testing.T) {
+	strictMode(t)
+	env := mapEnv{OperationalKEKEnv: kek1, OperationalKEKEnv + "_FILE": secretFile(t, kek1, 0o400)}
+	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	if !errors.Is(err, secretenv.ErrBoth) {
+		t.Fatalf("err = %v, want ErrBoth", err)
+	}
+}
+
+func TestStrictModeReadsFiles(t *testing.T) {
+	strictMode(t)
+	env := mapEnv{
+		OperationalKEKEnv + "_FILE":      secretFile(t, kek3, 0o400),
+		OperationalPriorKEKEnv + "_FILE": secretFile(t, "1:"+kek1, 0o400),
+	}
+	set, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := set.Versions(); len(got) != 2 {
+		t.Fatalf("versions %v, want two", got)
 	}
 }

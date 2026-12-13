@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/xogtatech/artio-keyring/core/secretenv"
 )
 
 const (
@@ -33,8 +35,21 @@ const (
 )
 
 func main() {
-	if len(os.Args) < 2 {
+	// One global flag, before the command: flag stops at the first non-flag
+	// argument, so the command and its own flags are left in flag.Args().
+	requireFiles := flag.Bool(secretenv.RequireFilesFlag, false,
+		"refuse a credential supplied as a plain environment variable; each must come "+
+			"from its NAME_FILE (or "+secretenv.RequireFilesEnv+"=1)")
+	flag.Usage = usage
+	flag.Parse()
+	args := flag.Args()
+	if len(args) < 1 {
 		usage()
+		os.Exit(2)
+	}
+	strict, err := secretenv.RequireFiles(secretenv.OS, *requireFiles)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	endpoint := strings.TrimRight(strings.TrimSpace(getenv(EndpointEnv)), "/")
@@ -42,13 +57,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%s is required\n", EndpointEnv)
 		os.Exit(2)
 	}
-	// Both credentials from NAME_FILE (owner-only) or, for compatibility, NAME.
-	capability, err := credential(processEnv{}, CapabilityEnv)
+	// Both credentials from NAME_FILE (owner-only) or, for compatibility and
+	// unless strict, NAME.
+	capability, err := credential(processEnv{}, CapabilityEnv, strict)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	token, err := credential(processEnv{}, APITokenEnv)
+	token, err := credential(processEnv{}, APITokenEnv, strict)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -61,27 +77,27 @@ func main() {
 	}
 
 	var code int
-	switch os.Args[1] {
+	switch args[0] {
 	case "status":
-		code = cmdStatus(c, os.Args[2:])
+		code = cmdStatus(c, args[1:])
 	case "erase":
-		code = cmdErase(c, os.Args[2:])
+		code = cmdErase(c, args[1:])
 	case "link":
-		code = cmdLink(c, os.Args[2:])
+		code = cmdLink(c, args[1:])
 	case "due":
-		code = cmdDue(c, os.Args[2:])
+		code = cmdDue(c, args[1:])
 	case "investigate":
-		code = cmdInvestigate(c, os.Args[2:])
+		code = cmdInvestigate(c, args[1:])
 	case "sweep":
-		code = cmdSweep(c, os.Args[2:])
+		code = cmdSweep(c, args[1:])
 	case "rotation":
-		code = cmdRotation(c, os.Args[2:])
+		code = cmdRotation(c, args[1:])
 	case "rotate":
-		code = cmdRotate(c, os.Args[2:])
+		code = cmdRotate(c, args[1:])
 	case "-h", "--help", "help":
 		usage()
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", args[0])
 		usage()
 		code = 2
 	}
@@ -104,6 +120,13 @@ Environment:
   ARTIO_KEYRING_URI                      vault endpoint (required)
   ARTIO_KEYRING_RESTRICTED_CAPABILITY    credential for identity operations
   ARTIO_KEYRING_API_TOKEN                the vault's bearer token (required)
+  ARTIO_REQUIRE_SECRET_FILES=1           same as -require-secret-files
+
+Each credential is read from NAME_FILE, an owner-only file (preferred), or
+from NAME, which is warned about. With -require-secret-files before the
+command, NAME is refused and only NAME_FILE is accepted:
+
+  artio-keyring -require-secret-files status -subject mainframe:400
 
 A rotation is approved before it runs. Propose it as a pull request, and once
 that has merged with the reviews your branch protection requires, hand the

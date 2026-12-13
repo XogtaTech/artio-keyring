@@ -15,6 +15,12 @@
 // the stack when the process started — /proc/<pid>/environ still shows it —
 // which is the reason the file is the recommendation rather than an
 // equivalent.
+//
+// For the same reason the environment form can be refused outright: with
+// RequireFiles set (the -require-secret-files flag, or ARTIO_REQUIRE_SECRET_FILES
+// in the environment), a secret supplied only as NAME is a startup error that
+// names NAME and asks for NAME_FILE. Without it the variable is still accepted,
+// and the caller warns once per variable that it was.
 package secretenv
 
 import (
@@ -24,6 +30,9 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strconv"
+	"strings"
+	"sync"
 )
 
 // FileSuffix is appended to a variable's name to name the file that holds it.
@@ -40,6 +49,41 @@ var ErrBoth = errors.New("secretenv: set either the variable or its _FILE form, 
 
 // ErrPermissions means a secret file is readable or writable by group or other.
 var ErrPermissions = errors.New("secretenv: secret file is accessible to group or other")
+
+// ErrEnvRefused means a secret was supplied as a plain environment variable
+// while secret files are required.
+var ErrEnvRefused = errors.New("secretenv: secret files are required, and this secret was supplied in the environment")
+
+// RequireFilesEnv is the environment switch for strict mode, equivalent to the
+// -require-secret-files flag. Artio Custody honours the same name.
+const RequireFilesEnv = "ARTIO_REQUIRE_SECRET_FILES"
+
+// RequireFilesFlag is the flag name, without its dash, every binary that reads
+// a secret accepts.
+const RequireFilesFlag = "require-secret-files"
+
+// RequireFiles resolves strict mode: on when the flag is set, or when
+// RequireFilesEnv holds a true value (1, t, true, yes, on). An unrecognisable
+// value is an error rather than a silent "off": an operator who meant to turn
+// it on should not find out from a breach that it was not.
+func RequireFiles(env Env, flagValue bool) (bool, error) {
+	v, ok := env.Lookup(RequireFilesEnv)
+	v = strings.TrimSpace(v)
+	if !ok || v == "" {
+		return flagValue, nil
+	}
+	switch strings.ToLower(v) {
+	case "yes", "on":
+		return true, nil
+	case "no", "off":
+		return flagValue, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("%s=%q is not a boolean; use 1 or 0", RequireFilesEnv, v)
+	}
+	return flagValue || b, nil
+}
 
 // Env is where variables are read from and removed from. OS is the process
 // environment; tests supply their own.
@@ -92,6 +136,44 @@ func Load(env Env, name string) ([]byte, Source, error) {
 		return bytes.TrimSpace([]byte(val)), Var, nil
 	}
 	return nil, Unset, nil
+}
+
+// LoadStrict is Load with the environment form optionally refused. With
+// requireFiles set, a secret given only as the variable name is an error
+// naming it and asking for name+FileSuffix; the variable is still removed from
+// env, so a refused secret does not linger either. Both forms set is refused
+// in either mode, as Load refuses it.
+func LoadStrict(env Env, name string, requireFiles bool) ([]byte, Source, error) {
+	if requireFiles {
+		path, fromFile := env.Lookup(name + FileSuffix)
+		val, fromVar := env.Lookup(name)
+		if fromVar && val != "" && !(fromFile && path != "") {
+			env.Unset(name)
+			return nil, Unset, fmt.Errorf("%w: %s is set; put the secret in a file owned by the "+
+				"service user (mode 0400) and set %s%s to its path instead",
+				ErrEnvRefused, name, name, FileSuffix)
+		}
+	}
+	return Load(env, name)
+}
+
+// EnvWarning is the warning for a secret read from the variable name. It
+// names the variable, never the value.
+func EnvWarning(name string) string {
+	return fmt.Sprintf("%s was read from the environment, where anything that can read this "+
+		"process's environment can read it too; set %s%s naming an owner-only file instead "+
+		"(-%s or %s=1 refuses the environment form)",
+		name, name, FileSuffix, RequireFilesFlag, RequireFilesEnv)
+}
+
+// Warnings remembers which variables have been warned about, so each is
+// warned about once per process however many times it is read.
+type Warnings struct{ seen sync.Map }
+
+// First reports whether name has not been seen before, and marks it seen.
+func (w *Warnings) First(name string) bool {
+	_, seen := w.seen.LoadOrStore(name, true)
+	return !seen
 }
 
 // ReadFile reads a secret file, refusing one that is not a regular file or

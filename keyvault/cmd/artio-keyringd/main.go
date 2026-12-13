@@ -5,8 +5,10 @@
 // the shell history of whoever started it. Each is read from a file named by
 // NAME_FILE — owner-only, as a Docker or Kubernetes secret or a systemd
 // credential provides it — or, for compatibility, from the variable NAME,
-// which is then removed from the environment. The two have different
-// custodians; that separation is the point of there being two.
+// which is then removed from the environment and warned about once. With
+// -require-secret-files (or ARTIO_REQUIRE_SECRET_FILES=1) the variable form is
+// refused: every secret below must come from its _FILE. The two KEKs have
+// different custodians; that separation is the point of there being two.
 //
 // A read-only vault — one whose database is a standby — loads the operational
 // KEK only. It resolves keys and never retains or investigates, so it has no
@@ -187,6 +189,9 @@ func main() {
 			"at least the largest batch a client sends (default one second's worth)")
 	logLevel := flag.String("log-level", "", "debug, info, warn or error (default info, or LOG_LEVEL)")
 	logFormat := flag.String("log-format", "", "json or text (default json, or LOG_FORMAT)")
+	requireFiles := flag.Bool(secretenv.RequireFilesFlag, false,
+		"refuse a secret supplied as a plain environment variable: every KEK, credential "+
+			"and the DSN must come from its NAME_FILE (or "+secretenv.RequireFilesEnv+"=1)")
 	flag.Parse()
 
 	rt := obs.NewRuntime(obs.RuntimeConfig{
@@ -199,6 +204,15 @@ func main() {
 		defer cancel()
 		rt.Shutdown(ctx)
 	}()
+
+	strict, err := secretenv.RequireFiles(secretenv.OS, *requireFiles)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	requireSecretFiles = strict
+	if strict {
+		infof("secret files required: a secret in a plain environment variable is refused")
+	}
 
 	dsn, err := secretString(processEnv{}, DSNEnv)
 	if err != nil {
@@ -495,17 +509,22 @@ func fatalf(format string, a ...any) {
 	os.Exit(1)
 }
 
-// loadSecret reads name through secretenv, and says so when it came from the
-// environment rather than a file, once, at startup.
+// requireSecretFiles is strict mode, resolved once in main before any secret
+// is read.
+var requireSecretFiles bool
+
+// envWarnings keeps the environment-form warning to one per variable.
+var envWarnings = &secretenv.Warnings{}
+
+// loadSecret reads name through secretenv. In strict mode the environment form
+// is refused; otherwise it is accepted and warned about, once per variable.
 func loadSecret(env secretenv.Env, name string) ([]byte, error) {
-	b, src, err := secretenv.Load(env, name)
+	b, src, err := secretenv.LoadStrict(env, name, requireSecretFiles)
 	if err != nil {
 		return nil, err
 	}
-	if src == secretenv.Var {
-		warnf("%s was read from the environment, where anything that can read this "+
-			"process's environment can read it too; prefer %s%s naming an owner-only file",
-			name, name, secretenv.FileSuffix)
+	if src == secretenv.Var && envWarnings.First(name) {
+		logger.Warn(secretenv.EnvWarning(name), "env", name)
 	}
 	return b, nil
 }

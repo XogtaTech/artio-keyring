@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -61,13 +62,23 @@ func (processEnv) Unset(name string) {
 	}
 }
 
+// envWarnings keeps the environment-form warning to one per variable.
+var envWarnings = &secretenv.Warnings{}
+
+// warnOut is where that warning goes; tests replace it.
+var warnOut io.Writer = os.Stderr
+
 // credential reads a credential from name_FILE (an owner-only file) or from
-// name, through secretenv.
-func credential(env secretenv.Env, name string) (string, error) {
-	b, _, err := secretenv.Load(env, name)
+// name, through secretenv. With requireFiles the variable form is refused;
+// without it, it is accepted and warned about once.
+func credential(env secretenv.Env, name string, requireFiles bool) (string, error) {
+	b, src, err := secretenv.LoadStrict(env, name, requireFiles)
 	if err != nil {
 		return "", err
 	}
 	defer secretenv.Clear(b)
+	if src == secretenv.Var && envWarnings.First(name) {
+		fmt.Fprintf(warnOut, "warning: %s\n", secretenv.EnvWarning(name))
+	}
 	return string(b), nil
 }

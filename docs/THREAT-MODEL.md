@@ -11,7 +11,7 @@ deployment's responsibility, it says so.
 | Per-subject DEKs (AES-256) | Only ever plaintext inside an `artio-keyringd` request, zeroed after use | Wrapping under the operational KEK |
 | Wrapped DEKs | `subject` rows, the database's WAL and backups, standbys, the mapped index file (`-index`, mode 0600), the process's in-memory delta | The operational KEK; erasure nulls the row and zeroes the index record |
 | Retained copies (retention holds) | `retained_copy` rows wrapped under the restricted KEK | The restricted KEK and the `/v1/investigate` capability |
-| Operational and restricted KEKs | `artio-keyringd` process memory (`mlockall`, no core dumps, not dumpable) on the primary; a read-only vault holds the operational KEK only; the file or variable they were read from | `ARTIO_KEYRING_KEK_FILE`/`_RESTRICTED_FILE` owner-only files (the variables are supported for compatibility) |
+| Operational and restricted KEKs | `artio-keyringd` process memory (`mlockall`, no core dumps, not dumpable) on the primary; a read-only vault holds the operational KEK only; the file or variable they were read from | `ARTIO_KEYRING_KEK_FILE`/`_RESTRICTED_FILE` owner-only files (the variables are supported for compatibility, warned about, and refused under `-require-secret-files`) |
 | API token, restricted capability | Callers' configuration; daemon memory | `_FILE` variants, constant-time comparison, TLS 1.3, optional mutual TLS |
 | Plaintext values | Request bodies of `/v1/encrypt` and `/v1/decrypt` | TLS 1.3; never logged |
 
@@ -110,11 +110,21 @@ Each KEK, the prior KEKs, the API token, the restricted capability and the DSN
 can be given as `NAME_FILE`. The file must be a regular file that group and
 other cannot access. Docker and Kubernetes secrets (mounted 0400) and systemd
 `LoadCredential=` produce exactly that, and anything looser is refused at
-startup. The variable form still works. It is removed from the process
-environment once read, so children do not inherit it, and the daemon logs a
-warning. The kernel's copy in `/proc/<pid>/environ` cannot be removed, which is
-why the file form is the recommendation. Decoded KEK bytes are cleared once
-the cipher is built.
+startup. The variable form still works by default. It is removed from the
+process environment once read, so children do not inherit it, and the daemon
+logs one warning per variable, naming the variable (never the value) and
+recommending `NAME_FILE`. The kernel's copy in `/proc/<pid>/environ` cannot be
+removed, which is why the file form is the recommendation. Decoded KEK bytes
+are cleared once the cipher is built.
+
+That residual exposure is closed by strict mode: `-require-secret-files` on
+`artio-keyringd` and `artio-keyring`, or `ARTIO_REQUIRE_SECRET_FILES=1`. Under
+it a secret supplied only as the plain variable is a startup error naming the
+variable and asking for `NAME_FILE`, and both forms set is an error as well, so
+no secret this repository reads can reach the process environment. The
+default is lenient for compatibility; a deployment holding real keys should
+run strict. What strict mode cannot do is protect the files themselves from
+root or the service user on the host, which the host's controls own.
 
 ## Overload
 
