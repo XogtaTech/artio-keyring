@@ -38,6 +38,32 @@ records why this is a separate product from Artio Custody, and
 [docs/history/design-notes.md](docs/history/design-notes.md) holds the
 design reasoning and measurements that used to live here.
 
+## What it does not do
+
+- **No HSM or cloud KMS backend.** KEKs come from owner-only files or the
+  environment, so whoever holds the operational KEK and a copy of the table
+  can decrypt offline. Keep their custodians separate.
+- **The read-only (cloud) vault can decrypt everything it serves.** It holds
+  the operational KEK, and its standby holds every wrapped key. It cannot
+  mint, erase, link or purge, refuses to start with the restricted KEK, and
+  learns of erasures by an hourly sweep, inside the 24-hour propagation
+  commitment the attestation states. See
+  [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
+- **Deterministic encryption can be limited or switched off, not removed.**
+  `determinism: "subject"` is what makes an enciphered column joinable, and it
+  also lets a caller who can reach `/v1/encrypt` and read the lake confirm
+  guesses at low-entropy values. `-deterministic-rate` (unlimited by default)
+  and `-disable-deterministic-encryption` bound it; prefer
+  `determinism: "none"` for any column that is not a join key
+  ([THREAT-MODEL.md](docs/THREAT-MODEL.md#the-deterministic-encryption-oracle)).
+- **Erasure is of keys, not of copies of wrapped keys.** Backups and WAL keep
+  the wrapped DEK until they age out. They are useless without the KEK.
+- **A subject with two keys** (after a link) encrypts the same value two ways,
+  so never `GROUP BY` an enciphered column (ADR 0001 §3).
+- **Not run in CI:** the load rig and build-rate measurement
+  (`ARTIO_KEYRING_LOAD`, `ARTIO_KEYRING_BENCH_ROWS`) and the synchronous-standby
+  topology (`make dr-up`).
+
 ## Install and run
 
 ```sh
@@ -126,24 +152,6 @@ schema:
 $ psql -c "UPDATE subject SET shredded_at = NULL WHERE subject_id = 'MC:70400'"
 ERROR:  subject MC:70400 was erased at 2026-08-30 22:46:51+00; erasure is not reversible
 ```
-
-## Limits
-
-- **The read-only (cloud) vault can decrypt everything it serves.** It holds the
-  operational KEK, and its standby holds every wrapped key. It cannot mint,
-  erase, link or purge. It learns of erasures by an hourly sweep, inside the
-  24-hour propagation commitment the attestation states. It does not hold the
-  restricted KEK, and refuses to start if one is supplied. See
-  [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
-- **Erasure is of keys, not of copies of wrapped keys.** Backups and WAL keep
-  the wrapped DEK until they age out. They are useless without the KEK.
-- **A subject with two keys** (after a link) encrypts the same value two ways,
-  so never `GROUP BY` an enciphered column (ADR 0001 §3).
-- **No HSM or KMS backend.** Whoever holds the operational KEK and a copy of
-  the table can decrypt offline. Keep their custodians separate.
-- **Not run in CI:** the load rig and build-rate measurement
-  (`ARTIO_KEYRING_LOAD`, `ARTIO_KEYRING_BENCH_ROWS`) and the synchronous-standby
-  topology (`make dr-up`).
 
 ## Checks
 
