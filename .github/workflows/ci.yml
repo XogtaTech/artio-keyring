@@ -2,7 +2,7 @@
 # ci/check.sh is the gate; this workflow gives it what it needs and runs it.
 #
 # Siblings: none. No go.mod has a replace directive: keyvault requires core
-# at a pseudo-version of a pushed commit, so `go install` of a command works
+# at a tagged release (core/vX.Y.Z), so `go install` of a command works
 # from the module path alone. go.work names only this repository's four
 # modules, so CI and local builds compile keyvault against core as it is here.
 #
