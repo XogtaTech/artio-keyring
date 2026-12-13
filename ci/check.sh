@@ -54,11 +54,12 @@ cat <<'GAPS'
 
 == passed. what this gate does not cover:
 
-  - Postgres. The store's tests run against whatever DATABASE_URL names and
-    are skipped when it names nothing, so a green run here may have checked
-    the in-memory store alone. Set DATABASE_URL to gate the real one.
-  - The HSM and the cloud KMS backends. Both are reached only by their
-    integration paths, which need credentials this gate does not have.
+  - Postgres. The store's tests run against whatever ARTIO_KEYRING_TEST_DSN
+    names and are skipped when it names nothing, so a green run here may
+    have checked the in-memory paths alone. CI sets it.
+  - Key custody outside the process. There is no HSM or cloud KMS backend:
+    KEKs are read from owner-only files or the environment, and what
+    protects those files is the host's, not this repository's.
   - Destruction as an operator sees it. That a shredded key is gone from the
     database is tested; that it is gone from every backup and replica is a
     property of the estate, not of this repository.
