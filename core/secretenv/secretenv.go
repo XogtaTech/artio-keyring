@@ -16,11 +16,18 @@
 // which is the reason the file is the recommendation rather than an
 // equivalent.
 //
-// For the same reason the environment form can be refused outright: with
-// RequireFiles set (the -require-secret-files flag, or ARTIO_REQUIRE_SECRET_FILES
-// in the environment), a secret supplied only as NAME is a startup error that
-// names NAME and asks for NAME_FILE. Without it the variable is still accepted,
-// and the caller warns once per variable that it was.
+// For the same reason the environment form is refused by default: a secret
+// supplied only as NAME is a startup error that names NAME and asks for
+// NAME_FILE. An operator who cannot provide a file opts in with the
+// -allow-env-secrets flag, or ARTIO_ALLOW_ENV_SECRETS=1 in the environment;
+// the variable is then accepted, and the caller warns once per variable that
+// it was. The older strict switch, -require-secret-files or
+// ARTIO_REQUIRE_SECRET_FILES, still parses and now only restates the default;
+// set together with the opt-in, it wins.
+//
+// What this package cannot reach is a variable some library reads for itself
+// (PGPASSWORD, read by the Postgres driver, is the example here): it never
+// passes through Load, so nothing here refuses or warns about it.
 package secretenv
 
 import (
@@ -51,38 +58,78 @@ var ErrBoth = errors.New("secretenv: set either the variable or its _FILE form, 
 var ErrPermissions = errors.New("secretenv: secret file is accessible to group or other")
 
 // ErrEnvRefused means a secret was supplied as a plain environment variable
-// while secret files are required.
-var ErrEnvRefused = errors.New("secretenv: secret files are required, and this secret was supplied in the environment")
+// and environment secrets were not allowed.
+var ErrEnvRefused = errors.New("secretenv: secrets are read from files, and this secret was supplied in the environment")
 
-// RequireFilesEnv is the environment switch for strict mode, equivalent to the
-// -require-secret-files flag. Artio Custody honours the same name.
+// RequireFilesEnv is the older strict-mode switch, equivalent to the
+// -require-secret-files flag. Strict is now the default, so it only restates
+// it; it is still parsed, and an unrecognisable value is still an error.
+// Artio Custody honours the same name.
 const RequireFilesEnv = "ARTIO_REQUIRE_SECRET_FILES"
 
-// RequireFilesFlag is the flag name, without its dash, every binary that reads
-// a secret accepts.
+// RequireFilesFlag is the older strict-mode flag name, without its dash, every
+// binary that reads a secret still accepts.
 const RequireFilesFlag = "require-secret-files"
 
-// RequireFiles resolves strict mode: on when the flag is set, or when
-// RequireFilesEnv holds a true value (1, t, true, yes, on). An unrecognisable
-// value is an error rather than a silent "off": an operator who meant to turn
-// it on should not find out from a breach that it was not.
+// AllowEnvEnv is the environment opt-in to secrets in plain environment
+// variables, equivalent to the -allow-env-secrets flag. Artio Custody honours
+// the same name.
+const AllowEnvEnv = "ARTIO_ALLOW_ENV_SECRETS"
+
+// AllowEnvFlag is the opt-in flag name, without its dash, every binary that
+// reads a secret accepts.
+const AllowEnvFlag = "allow-env-secrets"
+
+// RequireFiles reports the older strict switch alone: on when the flag is set,
+// or when RequireFilesEnv holds a true value (1, t, true, yes, on). An
+// unrecognisable value is an error rather than a silent "off": an operator who
+// meant to turn it on should not find out from a breach that it was not.
+// Binaries decide the mode with Strict, which also weighs the opt-in.
 func RequireFiles(env Env, flagValue bool) (bool, error) {
-	v, ok := env.Lookup(RequireFilesEnv)
-	v = strings.TrimSpace(v)
-	if !ok || v == "" {
-		return flagValue, nil
+	b, err := envBool(env, RequireFilesEnv)
+	if err != nil {
+		return false, err
 	}
+	return flagValue || b, nil
+}
+
+// Strict decides whether a secret in a plain environment variable is refused.
+// It is, unless the operator opted in with -allow-env-secrets (allowFlag) or
+// AllowEnvEnv; and it still is when -require-secret-files (requireFlag) or
+// RequireFilesEnv is set as well, since the stricter switch wins. Setting
+// RequireFilesEnv to a false value does not opt out: only the opt-in does. An
+// unrecognisable value of either variable is an error.
+func Strict(env Env, requireFlag, allowFlag bool) (bool, error) {
+	require, err := RequireFiles(env, requireFlag)
+	if err != nil {
+		return false, err
+	}
+	allow, err := envBool(env, AllowEnvEnv)
+	if err != nil {
+		return false, err
+	}
+	return require || !(allowFlag || allow), nil
+}
+
+// envBool reads a boolean switch: unset or empty is false; 1, t, true, yes
+// and on are true; 0, f, false, no and off are false; anything else is an
+// error naming the variable.
+func envBool(env Env, name string) (bool, error) {
+	v, _ := env.Lookup(name)
+	v = strings.TrimSpace(v)
 	switch strings.ToLower(v) {
+	case "":
+		return false, nil
 	case "yes", "on":
 		return true, nil
 	case "no", "off":
-		return flagValue, nil
+		return false, nil
 	}
 	b, err := strconv.ParseBool(v)
 	if err != nil {
-		return false, fmt.Errorf("%s=%q is not a boolean; use 1 or 0", RequireFilesEnv, v)
+		return false, fmt.Errorf("%s=%q is not a boolean; use 1 or 0", name, v)
 	}
-	return flagValue || b, nil
+	return b, nil
 }
 
 // Env is where variables are read from and removed from. OS is the process
@@ -138,32 +185,33 @@ func Load(env Env, name string) ([]byte, Source, error) {
 	return nil, Unset, nil
 }
 
-// LoadStrict is Load with the environment form optionally refused. With
-// requireFiles set, a secret given only as the variable name is an error
-// naming it and asking for name+FileSuffix; the variable is still removed from
-// env, so a refused secret does not linger either. Both forms set is refused
-// in either mode, as Load refuses it.
+// LoadStrict is Load with the environment form refused when requireFiles is
+// set, as it is by default (see Strict). A secret given only as the variable
+// name is then an error naming it, asking for name+FileSuffix and naming the
+// opt-in; the variable is still removed from env, so a refused secret does not
+// linger either. Both forms set is refused in either mode, as Load refuses it.
 func LoadStrict(env Env, name string, requireFiles bool) ([]byte, Source, error) {
 	if requireFiles {
 		path, fromFile := env.Lookup(name + FileSuffix)
 		val, fromVar := env.Lookup(name)
 		if fromVar && val != "" && !(fromFile && path != "") {
 			env.Unset(name)
-			return nil, Unset, fmt.Errorf("%w: %s is set; put the secret in a file owned by the "+
-				"service user (mode 0400) and set %s%s to its path instead",
-				ErrEnvRefused, name, name, FileSuffix)
+			return nil, Unset, fmt.Errorf("%w: %s is set in the environment; put it in a file "+
+				"owned by the service user (mode 0400) and set %s%s to its path, or opt in to "+
+				"environment secrets with -%s (or %s=1)",
+				ErrEnvRefused, name, name, FileSuffix, AllowEnvFlag, AllowEnvEnv)
 		}
 	}
 	return Load(env, name)
 }
 
-// EnvWarning is the warning for a secret read from the variable name. It
-// names the variable, never the value.
+// EnvWarning is the warning for a secret read from the variable name, which
+// happens only under the opt-in. It names the variable, never the value.
 func EnvWarning(name string) string {
 	return fmt.Sprintf("%s was read from the environment, where anything that can read this "+
-		"process's environment can read it too; set %s%s naming an owner-only file instead "+
-		"(-%s or %s=1 refuses the environment form)",
-		name, name, FileSuffix, RequireFilesFlag, RequireFilesEnv)
+		"process's environment can read it too; it was accepted only because -%s or %s is "+
+		"set: set %s%s naming an owner-only file instead",
+		name, AllowEnvFlag, AllowEnvEnv, name, FileSuffix)
 }
 
 // Warnings remembers which variables have been warned about, so each is

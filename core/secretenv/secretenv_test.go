@@ -225,7 +225,81 @@ func TestWarningsOncePerName(t *testing.T) {
 		t.Fatal("each name should be first exactly once")
 	}
 	msg := EnvWarning("A")
-	if !strings.Contains(msg, "A_FILE") || !strings.Contains(msg, RequireFilesEnv) {
-		t.Errorf("warning should recommend A_FILE and name the switch: %s", msg)
+	if !strings.Contains(msg, "A_FILE") || !strings.Contains(msg, AllowEnvEnv) ||
+		!strings.Contains(msg, "-"+AllowEnvFlag) {
+		t.Errorf("warning should recommend A_FILE and name the opt-in: %s", msg)
+	}
+}
+
+func TestStrictIsTheDefault(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		env            mapEnv
+		require, allow bool
+		want, err      bool
+	}{
+		{"nothing set", mapEnv{}, false, false, true, false},
+		{"allow flag", mapEnv{}, false, true, false, false},
+		{"allow env", mapEnv{AllowEnvEnv: "1"}, false, false, false, false},
+		{"allow env yes", mapEnv{AllowEnvEnv: "yes"}, false, false, false, false},
+		{"allow env 0", mapEnv{AllowEnvEnv: "0"}, false, false, true, false},
+		{"require flag alone", mapEnv{}, true, false, true, false},
+		{"require env 0 is not an opt-out", mapEnv{RequireFilesEnv: "0"}, false, false, true, false},
+		{"require flag beats allow flag", mapEnv{}, true, true, true, false},
+		{"require env beats allow env", mapEnv{RequireFilesEnv: "1", AllowEnvEnv: "1"}, false, false, true, false},
+		{"require env beats allow flag", mapEnv{RequireFilesEnv: "on"}, false, true, true, false},
+		{"bad allow value", mapEnv{AllowEnvEnv: "maybe"}, false, false, false, true},
+		{"bad require value", mapEnv{RequireFilesEnv: "maybe"}, false, true, false, true},
+	} {
+		got, err := Strict(c.env, c.require, c.allow)
+		if (err != nil) != c.err || (err == nil && got != c.want) {
+			t.Errorf("%s: Strict = %v, %v; want %v (error %v)", c.name, got, err, c.want, c.err)
+		}
+		if c.err && err != nil && !strings.Contains(err.Error(), "ARTIO_") {
+			t.Errorf("%s: the error should name the variable: %v", c.name, err)
+		}
+	}
+}
+
+func TestDefaultRefusalNamesFileAndOptIn(t *testing.T) {
+	strict, err := Strict(mapEnv{}, false, false)
+	if err != nil || !strict {
+		t.Fatalf("Strict = %v, %v; want strict by default", strict, err)
+	}
+	env := mapEnv{"K": "beef"}
+	_, _, err = LoadStrict(env, "K", strict)
+	if !errors.Is(err, ErrEnvRefused) {
+		t.Fatalf("err = %v, want ErrEnvRefused", err)
+	}
+	for _, want := range []string{"K is set", "K_FILE", "-" + AllowEnvFlag, AllowEnvEnv + "=1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal should say %q: %v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "beef") {
+		t.Errorf("the refusal echoed the secret: %v", err)
+	}
+	if _, ok := env["K"]; ok {
+		t.Error("a refused secret was left in the environment")
+	}
+}
+
+func TestDefaultReadsTheFile(t *testing.T) {
+	env := mapEnv{"K_FILE": writeSecret(t, "beef\n", 0o400)}
+	b, src, err := LoadStrict(env, "K", true)
+	if err != nil || string(b) != "beef" || src != File {
+		t.Fatalf("got %q from %q, %v", b, src, err)
+	}
+}
+
+func TestOptInAcceptsTheVariable(t *testing.T) {
+	strict, err := Strict(mapEnv{AllowEnvEnv: "1"}, false, false)
+	if err != nil || strict {
+		t.Fatalf("Strict = %v, %v; want the opt-in honoured", strict, err)
+	}
+	env := mapEnv{"K": "beef"}
+	b, src, err := LoadStrict(env, "K", strict)
+	if err != nil || string(b) != "beef" || src != Var {
+		t.Fatalf("got %q from %q, %v", b, src, err)
 	}
 }
