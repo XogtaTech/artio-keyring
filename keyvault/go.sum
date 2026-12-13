@@ -18,8 +18,8 @@ github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 github.com/xogtatech/artio-ingest/artio-obs v0.0.0-20261213044142-e2e0e5d8bddc h1:yYdKD5fyOqlz0JnXLNWvUClMUvimnGY1h1ML2g1UWF8=
 github.com/xogtatech/artio-ingest/artio-obs v0.0.0-20261213044142-e2e0e5d8bddc/go.mod h1:mbjdBvcp6JFm2ThFr8NEXTZSYvvrbq9oco47jjpSoTg=
-github.com/xogtatech/artio-keyring/core v0.0.0-20261213043350-7208f56eeedd h1:3+R+YOed9bFBcFEO4cDnIfVy7ZS0Y430q/Ce8q5xs1E=
-github.com/xogtatech/artio-keyring/core v0.0.0-20261213043350-7208f56eeedd/go.mod h1:2cy+ysdCCqJP1iMjmbMWAsIGx+7tbruQCGyCHj7BZVg=
+github.com/xogtatech/artio-keyring/core v1.1.1-0.20261213190555-2ce0c30ca2a2 h1:kO1cB+W9hKA9LoXYjfTU3ZSwxiQ3qia0nOd9L67SkzQ=
+github.com/xogtatech/artio-keyring/core v1.1.1-0.20261213190555-2ce0c30ca2a2/go.mod h1:2cy+ysdCCqJP1iMjmbMWAsIGx+7tbruQCGyCHj7BZVg=
 golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=
 golang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=
 golang.org/x/text v0.45.0 h1:cld7bVBlRl50y3P0xk8sJHwwJGrV9w1Nl2dBJV9SHvs=
