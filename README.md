@@ -77,7 +77,7 @@ names (`KEYRING_*`) still fall back, with a deprecation warning.
 | Secret | Variable (`_FILE` preferred) |
 |---|---|
 | Operational KEK, hex | `ARTIO_KEYRING_KEK` |
-| Restricted KEK, hex | `ARTIO_KEYRING_KEK_RESTRICTED` |
+| Restricted KEK, hex. Primary only: a read-only vault refuses to start with it (or its prior versions) set | `ARTIO_KEYRING_KEK_RESTRICTED` |
 | Prior KEK versions during a rotation, `version:hex` separated by commas or newlines | `ARTIO_KEYRING_KEK_PRIOR`, `ARTIO_KEYRING_KEK_RESTRICTED_PRIOR` |
 | Bearer token for every data endpoint (unset refuses them all) | `ARTIO_KEYRING_API_TOKEN` |
 | Capability for decrypt, identity, erasure, rotation, holds | `ARTIO_KEYRING_RESTRICTED_CAPABILITY` |
@@ -132,8 +132,9 @@ ERROR:  subject MC:70400 was erased at 2026-08-30 22:46:51+00; erasure is not re
 - **The read-only (cloud) vault can decrypt everything it serves.** It holds the
   operational KEK, and its standby holds every wrapped key. It cannot mint,
   erase, link or purge. It learns of erasures by an hourly sweep, inside the
-  24-hour propagation commitment the attestation states. Today it also holds
-  the restricted KEK. See [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
+  24-hour propagation commitment the attestation states. It does not hold the
+  restricted KEK, and refuses to start if one is supplied. See
+  [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
 - **Erasure is of keys, not of copies of wrapped keys.** Backups and WAL keep
   the wrapped DEK until they age out. They are useless without the KEK.
 - **A subject with two keys** (after a link) encrypts the same value two ways,

@@ -501,6 +501,10 @@ func (s *server) investigate(w http.ResponseWriter, r *http.Request) {
 	}
 	inv, err := s.store.Investigate(r.Context(), req.Subject, req.Authority, req.Reference)
 	if err != nil {
+		if errors.Is(err, pgstore.ErrReadOnly) {
+			writeErr(w, http.StatusForbidden, err.Error())
+			return
+		}
 		if errors.Is(err, pgstore.ErrNoRetainedCopy) {
 			writeErr(w, http.StatusNotFound, "no retained copy for this subject")
 			return

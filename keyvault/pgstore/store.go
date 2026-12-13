@@ -72,8 +72,19 @@ type Options struct {
 	// Operational and Restricted are KEK sets rather than single keys, so a
 	// rotation can run while the vault serves: the current version wraps
 	// everything new and every version opens what it wrapped.
+	//
+	// Restricted is required of a primary and refused for a read-only vault:
+	// see ReadOnly.
 	Operational *subjectkey.Set
 	Restricted  *subjectkey.Set
+
+	// ReadOnly builds a vault that serves a standby: it resolves keys that
+	// already exist and nothing else. It does not hold the restricted KEK —
+	// retention holds and investigations are made at the primary, so a
+	// read-only vault never needs it, and a compromise of one must not yield
+	// it. Restricted must be nil. The role is decided before the store is
+	// built (ProbeRole), because it decides which keys the process loads.
+	ReadOnly bool
 
 	// VaultName is what an authorization must name to permit a rotation here.
 	// A production vault and a standby holding the same data are different
@@ -181,10 +192,16 @@ func New(o Options) (*Store, error) {
 	if o.Pool == nil {
 		return nil, errors.New("pgstore: pool is required")
 	}
-	if o.Operational == nil || o.Restricted == nil {
-		return nil, errors.New("pgstore: both KEKs are required")
+	if o.Operational == nil {
+		return nil, errors.New("pgstore: the operational KEK is required")
 	}
-	if o.Operational.Label() == o.Restricted.Label() {
+	switch {
+	case o.ReadOnly && o.Restricted != nil:
+		return nil, errors.New("pgstore: a read-only vault does not hold the restricted KEK; " +
+			"retention holds and investigations are made at the primary")
+	case !o.ReadOnly && o.Restricted == nil:
+		return nil, errors.New("pgstore: both KEKs are required")
+	case !o.ReadOnly && o.Operational.Label() == o.Restricted.Label():
 		return nil, errors.New("pgstore: the two KEKs must have different labels")
 	}
 	if o.SkipRepGate && strings.TrimSpace(o.SkipRepReason) == "" {
@@ -209,7 +226,12 @@ func New(o Options) (*Store, error) {
 		"path", "reason")
 	rechecks := reg.NewCounter("artio_keyring_identity_rechecks_total",
 		"Vault identity rechecks made by the memory path, by outcome.", "outcome")
+	role := RolePrimary
+	if o.ReadOnly {
+		role = RoleReadOnly
+	}
 	return &Store{
+		role:        role,
 		minted:      keys.With("minted"),
 		existing:    keys.With("existing"),
 		memBatches:  batches.With("memory", ""),

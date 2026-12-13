@@ -68,6 +68,9 @@ type Hold struct {
 // person's identifiers is still required to retain would be a breach dressed
 // up as tidiness.
 func (s *Store) applyHold(ctx context.Context, tx pgx.Tx, subject, canonical, class string, days int) error {
+	if err := s.needRestricted("retaining a key under a retention class"); err != nil {
+		return err
+	}
 	expires := time.Now().UTC().AddDate(0, 0, days)
 
 	var wrapped []byte
@@ -171,6 +174,11 @@ type Investigation struct {
 // before the caller can do anything with it. An investigation whose audit
 // entry depends on the caller remembering to write one is not audited.
 func (s *Store) Investigate(ctx context.Context, subject, authority, reference string) (*Investigation, error) {
+	// Before anything is read: a read-only vault holds no restricted KEK, and
+	// could not record the read if it did.
+	if err := s.needRestricted("reading a retained copy"); err != nil {
+		return nil, err
+	}
 	for _, f := range []struct{ name, v string }{
 		{"authority", authority}, {"reference", reference},
 	} {

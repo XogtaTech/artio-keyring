@@ -7,6 +7,10 @@
 // credential provides it — or, for compatibility, from the variable NAME,
 // which is then removed from the environment. The two have different
 // custodians; that separation is the point of there being two.
+//
+// A read-only vault — one whose database is a standby — loads the operational
+// KEK only. It resolves keys and never retains or investigates, so it has no
+// use for the restricted KEK, and it refuses to start if one is supplied.
 package main
 
 import (
@@ -44,6 +48,7 @@ const (
 
 	// The restricted KEK wraps copies retained past an erasure under a
 	// retention obligation. Different custodians, different blast radius.
+	// Primary only: a read-only vault refuses to start with it set.
 	RestrictedKEKEnv = "ARTIO_KEYRING_KEK_RESTRICTED"
 
 	// The prior versions each set can still unwrap with, as version:hex pairs.
@@ -241,7 +246,17 @@ func main() {
 	if err != nil {
 		fatalf("%v", err)
 	}
-	restricted, err := kekSetFrom(processEnv{}, RestrictedKEKEnv, RestrictedPriorKEKEnv, *kekVersion, "restricted")
+
+	// What this vault is allowed to do, asked of the database rather than
+	// configured. Encryption mints and needs the primary; decryption only
+	// resolves, which is what a standby is for. Asked before the restricted
+	// KEK is read, because the answer decides whether it is read at all.
+	role, err := pgstore.ProbeRole(ctx, pool)
+	if err != nil {
+		fatalf("could not determine whether this vault serves a primary or a standby, "+
+			"which decides whether it may hold the restricted KEK: %v", err)
+	}
+	restricted, err := restrictedKEKFor(processEnv{}, role, *kekVersion)
 	if err != nil {
 		fatalf("%v", err)
 	}
@@ -253,7 +268,7 @@ func main() {
 
 	store, err := pgstore.New(pgstore.Options{
 		Pool: pool, Operational: op, Restricted: restricted, Classes: classes,
-		Metrics: rt.Metrics,
+		ReadOnly: role == pgstore.RoleReadOnly, Metrics: rt.Metrics,
 	})
 	if err != nil {
 		fatalf("%v", err)
@@ -314,16 +329,10 @@ func main() {
 			"the gate can no longer be skipped here", gs.FirstEnforcedAt.Format(time.RFC3339))
 	}
 
-	// What this vault is allowed to do, asked of the database rather than
-	// configured. Encryption mints and needs the primary; decryption only
-	// resolves, which is what a standby is for.
-	role, err := store.DetectRole(ctx)
-	if err != nil {
-		warnf("could not determine this vault's role: %v", err)
-	}
 	if role == pgstore.RoleReadOnly {
 		infof("role: READ-ONLY — serving a standby. Keys already issued can be " +
-			"resolved; minting, erasure, linking and purging must go to the primary")
+			"resolved; minting, erasure, linking, purging, retention holds and " +
+			"investigations must go to the primary. The restricted KEK is not loaded")
 	}
 
 	// Rebuild the resolve index before serving. A full scan, which is what
@@ -528,6 +537,38 @@ func parseKEK(name string, raw []byte, version int, label string) (*subjectkey.K
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	return k, nil
+}
+
+// restrictedKEKFor loads the restricted KEK set for a vault in role, or
+// refuses.
+//
+// A primary needs it: retention holds wrap under it and investigations unwrap
+// with it. A read-only vault does neither — both are made at the primary — so
+// it must not hold the key, and a restricted KEK supplied to one, in either
+// the variable or the _FILE form, current or prior, is refused rather than
+// ignored: a configuration that hands the key to the decrypting region is
+// a mistake to fix, not a default to work around. Nothing is read when it
+// refuses, so a supplied file is never opened.
+func restrictedKEKFor(env secretenv.Env, role pgstore.Role, version int) (*subjectkey.Set, error) {
+	if role != pgstore.RoleReadOnly {
+		return kekSetFrom(env, RestrictedKEKEnv, RestrictedPriorKEKEnv, version, "restricted")
+	}
+	var supplied []string
+	for _, name := range []string{
+		RestrictedKEKEnv, RestrictedKEKEnv + secretenv.FileSuffix,
+		RestrictedPriorKEKEnv, RestrictedPriorKEKEnv + secretenv.FileSuffix,
+	} {
+		if v, ok := env.Lookup(name); ok && strings.TrimSpace(v) != "" {
+			supplied = append(supplied, name)
+		}
+	}
+	if len(supplied) > 0 {
+		return nil, fmt.Errorf("refusing to start: this vault serves a standby (read-only), "+
+			"which never uses the restricted KEK, but %s is set. Remove it from this "+
+			"vault's configuration; the restricted KEK belongs only at the primary",
+			strings.Join(supplied, ", "))
+	}
+	return nil, nil
 }
 
 // kekSetFrom builds the set of keys this vault can unwrap with.

@@ -11,7 +11,7 @@ deployment's responsibility, it says so.
 | Per-subject DEKs (AES-256) | Only ever plaintext inside an `artio-keyringd` request, zeroed after use | Wrapping under the operational KEK |
 | Wrapped DEKs | `subject` rows, the database's WAL and backups, standbys, the mapped index file (`-index`, mode 0600), the process's in-memory delta | The operational KEK; erasure nulls the row and zeroes the index record |
 | Retained copies (retention holds) | `retained_copy` rows wrapped under the restricted KEK | The restricted KEK and the `/v1/investigate` capability |
-| Operational and restricted KEKs | `artio-keyringd` process memory (`mlockall`, no core dumps, not dumpable); the file or variable they were read from | `ARTIO_KEYRING_KEK_FILE`/`_RESTRICTED_FILE` owner-only files (the variables are supported for compatibility) |
+| Operational and restricted KEKs | `artio-keyringd` process memory (`mlockall`, no core dumps, not dumpable) on the primary; a read-only vault holds the operational KEK only; the file or variable they were read from | `ARTIO_KEYRING_KEK_FILE`/`_RESTRICTED_FILE` owner-only files (the variables are supported for compatibility) |
 | API token, restricted capability | Callers' configuration; daemon memory | `_FILE` variants, constant-time comparison, TLS 1.3, optional mutual TLS |
 | Plaintext values | Request bodies of `/v1/encrypt` and `/v1/decrypt` | TLS 1.3; never logged |
 
@@ -32,9 +32,10 @@ Decryption needs a DEK, and a DEK needs a wrapped key **and** the KEK that wrapp
   Every call is recorded in the database in the same transaction and logged at
   warning level.
 - **A caller with only the API token** cannot decrypt, but see the oracle below.
-- **Host root on a vault node** can read both KEKs out of process memory. The
-  memory protections stop dumps and swap, not a privileged debugger. This is
-  accepted: the vault host is the trust boundary.
+- **Host root on a vault node** can read the KEKs that process holds out of
+  its memory: both on the primary, the operational KEK alone on a read-only
+  vault. The memory protections stop dumps and swap, not a privileged
+  debugger. This is accepted: the vault host is the trust boundary.
 
 An erased subject's DEK no longer exists under the operational KEK. Ciphertext
 already in the lake stays unreadable for good, unless a retention hold kept a
@@ -52,10 +53,18 @@ mint, erase, link, or purge.
 - **Treat it as a key-holding host**, with the same hardening, segmentation and
   custodianship as the primary. "Read-only" describes what it can change, not
   what it can read.
-- **It also holds the restricted KEK today.** `artio-keyringd` requires both
-  KEKs at startup whatever its role. `/v1/investigate` cannot record its read on
-  a standby, so it cannot complete there, but the key is in memory. Not
-  starting a read-only vault with the restricted KEK is an open item.
+- **It does not hold the restricted KEK.** `artio-keyringd` asks the database
+  whether it is a standby before it reads any restricted key material, and a
+  read-only vault never reads `ARTIO_KEYRING_KEK_RESTRICTED`,
+  `ARTIO_KEYRING_KEK_RESTRICTED_PRIOR` or their `_FILE` forms. If any of them
+  is set, it refuses to start and names the variable, rather than ignoring
+  it: a configuration that hands the restricted KEK to the decrypting region
+  is a mistake to fix. Retention holds and `/v1/investigate`, the only users
+  of that key, are refused on a read-only vault with a 403 that names the
+  primary. A compromise of a read-only vault therefore yields live subjects'
+  keys, but not the copies retained past an erasure. A vault started
+  read-only stays read-only even if its database is later promoted; a restart
+  loads the restricted KEK and serves as a primary.
 - **Erasure reaches it late.** `LISTEN`/`NOTIFY` does not cross streaming
   replication, so a read-only vault learns of erasures by its sweep, which runs
   hourly. For up to an hour after an erasure (and always within the 24-hour

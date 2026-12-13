@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // ErrReadOnly means this vault cannot perform the operation because it is
@@ -42,20 +44,47 @@ func (r Role) String() string {
 	return "primary"
 }
 
-// DetectRole asks the database whether this process is talking to a standby.
+// ProbeRole asks the database behind pool whether it is a standby.
 //
 // Asked rather than configured, because a flag saying "primary" against a
 // standby would fail every write at run time with a Postgres error nobody can
 // action, and a flag saying "read-only" against a primary would silently
-// refuse erasures the estate believes it has performed.
-func (s *Store) DetectRole(ctx context.Context) (Role, error) {
-	status, err := s.ReplicationStatus(ctx)
+// refuse erasures the estate believes it has performed. It is asked before the
+// store is built, because the answer decides whether the process loads the
+// restricted KEK at all.
+func ProbeRole(ctx context.Context, pool *pgxpool.Pool) (Role, error) {
+	status, err := replicationStatus(ctx, pool)
 	if err != nil {
 		return RolePrimary, err
 	}
 	if status.InRecovery {
-		s.role = RoleReadOnly
 		return RoleReadOnly, nil
+	}
+	return RolePrimary, nil
+}
+
+// DetectRole asks the database whether this process is talking to a standby
+// and records the answer. Meant for startup, before requests are served.
+//
+// A store built as a primary that finds a standby becomes read-only and drops
+// the restricted KEK. A store built read-only that finds a primary stays
+// read-only and says so: it has no restricted KEK, so it cannot serve as a
+// primary, and the remedy is a restart that loads one.
+func (s *Store) DetectRole(ctx context.Context) (Role, error) {
+	status, err := s.ReplicationStatus(ctx)
+	if err != nil {
+		return s.role, err
+	}
+	if status.InRecovery {
+		s.role = RoleReadOnly
+		s.restricted = nil
+		return RoleReadOnly, nil
+	}
+	if s.restricted == nil {
+		s.role = RoleReadOnly
+		return RoleReadOnly, fmt.Errorf("%w: the database is a primary, but this vault was "+
+			"started read-only without the restricted KEK; restart it to serve as a primary",
+			ErrReadOnly)
 	}
 	s.role = RolePrimary
 	return RolePrimary, nil
@@ -72,6 +101,24 @@ func (s *Store) refuseWrite(op string) error {
 	return fmt.Errorf("%w: %s must be done at the primary. This vault serves a "+
 		"standby and can resolve existing keys only", ErrReadOnly, op)
 }
+
+// needRestricted refuses op unless this vault may use the restricted KEK: it
+// must be a primary and hold the key. A read-only vault never holds it, so
+// every path to it ends here with ErrReadOnly rather than at a nil key.
+func (s *Store) needRestricted(op string) error {
+	if err := s.refuseWrite(op); err != nil {
+		return err
+	}
+	if s.restricted == nil {
+		return fmt.Errorf("%w: %s needs the restricted KEK, which this vault does not "+
+			"hold; it must be done at the primary", ErrReadOnly, op)
+	}
+	return nil
+}
+
+// HoldsRestrictedKEK reports whether this process holds the restricted KEK.
+// A read-only vault never does.
+func (s *Store) HoldsRestrictedKEK() bool { return s.restricted != nil }
 
 // NotifyReachesThisVault reports whether erasures arrive here as notifications.
 //
