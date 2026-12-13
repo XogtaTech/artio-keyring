@@ -11,6 +11,8 @@
 # that checked only the in-memory paths. The service mirrors `make test-db`.
 # It runs twice: PostgreSQL 17, the version `make test-db` and deploy/testenv
 # start, and PostgreSQL 18, the current release.
+#
+# The govulncheck job scans every module for reachable vulnerabilities.
 
 name: ci
 
@@ -60,3 +62,43 @@ jobs:
 
       - name: ci/check.sh
         run: sh ci/check.sh
+
+  # Modelled on artio-custody's vulnerability scan, over every module in the
+  # repository (found as ci/check.sh finds them, so a new one is covered).
+  # Fails on a reachable vulnerability that has a fixed release: upgrade it.
+  # One with no fixed release yet (Fixed in: N/A) is a warning, so it stays
+  # visible without failing every run until upstream ships a fix.
+  #
+  # The newest Go 1.26 patch release rather than go.work's line, so the
+  # standard library is scanned with every fix that exists.
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache-dependency-path: "**/go.sum"
+
+      - name: Vulnerability scan
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          modules=$(find . -name go.mod \
+            -not -path '*/vendor/*' -not -path '*/third_party/*' \
+            -not -path '*/node_modules/*' -not -path '*/.claude/*' \
+            -exec dirname {} \; | sort)
+          out=""
+          for m in $modules; do
+            echo "== $m"
+            res=$(cd "$m" && "$(go env GOPATH)/bin/govulncheck" ./... 2>&1) || true
+            echo "$res"
+            out="$out
+          $res"
+          done
+          if echo "$out" | grep -q '^govulncheck:'; then echo "::error::govulncheck could not run"; exit 1; fi
+          if echo "$out" | grep -qE 'Fixed in: [^N]'; then echo "::error::a reachable vulnerability has a fixed release; upgrade it"; exit 1; fi
+          if echo "$out" | grep -q '^Vulnerability #'; then echo "::warning::reachable vulnerabilities with no fixed release yet (listed above)"; fi
