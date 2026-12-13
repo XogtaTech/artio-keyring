@@ -30,3 +30,21 @@ func TestCheckPoolSize(t *testing.T) {
 		}
 	}
 }
+
+func TestInFlightLimit(t *testing.T) {
+	for _, c := range []struct {
+		flag int
+		pool int32
+		want int
+	}{
+		{-1, 256, 254}, // auto: below the pool, leaving the listener and refresh theirs
+		{-1, 2, 1},     // never zero, which would mean unbounded
+		{-1, 1, 1},
+		{0, 256, 0}, // explicit: unbounded
+		{100, 256, 100},
+	} {
+		if got := inFlightLimit(c.flag, c.pool); got != c.want {
+			t.Errorf("inFlightLimit(%d, %d) = %d, want %d", c.flag, c.pool, got, c.want)
+		}
+	}
+}

@@ -42,10 +42,21 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%s is required\n", EndpointEnv)
 		os.Exit(2)
 	}
+	// Both credentials from NAME_FILE (owner-only) or, for compatibility, NAME.
+	capability, err := credential(processEnv{}, CapabilityEnv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	token, err := credential(processEnv{}, APITokenEnv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	c := &client{
 		endpoint: endpoint,
-		cap:      getenv(CapabilityEnv),
-		token:    getenv(APITokenEnv),
+		cap:      capability,
+		token:    token,
 		http:     &http.Client{Timeout: 30 * time.Second},
 	}
 

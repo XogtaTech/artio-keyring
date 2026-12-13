@@ -33,10 +33,15 @@ type subjectRow struct {
 // The index is consulted first, but only for what it holds: whether a subject
 // was erased. That refusal has to be immediate and authoritative — an erased
 // subject must not be answered while a query is in flight — and it is the one
-// question the index can settle alone. The key material comes from the row,
-// because the index deliberately does not carry it: nobody looks a subject up
-// by its wrapped DEK, so caching key material would buy a round trip and put
-// every key in the estate into a file that is backed up like ordinary data.
+// question the index can settle alone. The key material for this path comes
+// from the row. The index does hold wrapped DEKs — the delta in memory and,
+// with -index, the mapped file's 100-byte records (see index.go and
+// core/shardidx), which is what lets KeysWithRetention serve a known subject
+// without a query — but Resolve does not use them: a read-back is the
+// privileged, lower-volume direction, and it answers from the database row,
+// which is authoritative, rather than from a copy that may be stale. Wrapped
+// is still key material under the KEK, so the mapped file is written 0600 and
+// is to be handled like a backup.
 //
 // The returned DEKs are live key material. The caller must Zero them.
 func (s *Store) Resolve(ctx context.Context, subjects []string) ([]Key, error) {

@@ -1,13 +1,16 @@
 // artio-keyringd serves per-subject data encryption keys and destroys them on
 // request.
 //
-// The two KEKs come from the environment and never from a flag: a flag is in
-// the process list and in the shell history of whoever started it. In a real
-// deployment they come from an HSM partition or a secrets manager, and the two
-// have different custodians — that separation is the point of there being two.
+// The two KEKs never come from a flag: a flag is in the process list and in
+// the shell history of whoever started it. Each is read from a file named by
+// NAME_FILE — owner-only, as a Docker or Kubernetes secret or a systemd
+// credential provides it — or, for compatibility, from the variable NAME,
+// which is then removed from the environment. The two have different
+// custodians; that separation is the point of there being two.
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -29,6 +32,7 @@ import (
 	"github.com/xogtatech/artio-ingest/artio-obs"
 	"github.com/xogtatech/artio-keyring/core/hygiene"
 	"github.com/xogtatech/artio-keyring/core/pgschema"
+	"github.com/xogtatech/artio-keyring/core/secretenv"
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
 	"github.com/xogtatech/artio-keyring/keyvault/api"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
@@ -101,6 +105,31 @@ func checkPoolSize(maxConns int32, expectedCallers string) (string, bool) {
 		maxConns, what, DSNEnv), true
 }
 
+// ReservedConns are the pool connections not available to requests: the
+// LISTEN connection, held for the life of the process, and one for the
+// coverage refresh and the identity re-check.
+const ReservedConns = 2
+
+// inFlightLimit resolves -max-inflight. Auto (negative) keeps requests below
+// the pool so a request never queues inside pgxpool, where the wait has no
+// bound; it is never less than one.
+func inFlightLimit(flagValue int, poolMax int32) int {
+	if flagValue >= 0 {
+		return flagValue
+	}
+	return max(int(poolMax)-ReservedConns, 1)
+}
+
+func deterministicMode(disabled bool, rate float64) string {
+	switch {
+	case disabled:
+		return "disabled"
+	case rate > 0:
+		return fmt.Sprintf("limited to %g values/s per caller", rate)
+	}
+	return "unlimited"
+}
+
 func main() {
 	addr := flag.String("addr", ":18090", "listen address")
 	indexPath := flag.String("index", "",
@@ -136,6 +165,21 @@ func main() {
 			"whole estate is one machine's loopback; never for a deployment")
 	adminAddr := flag.String("admin-addr", "",
 		"listener for /metrics, /live and /ready; empty disables it (or ADMIN_ADDR)")
+	maxInFlight := flag.Int("max-inflight", -1,
+		"data requests served at once; the rest queue for -queue-wait and are then "+
+			"refused with a retryable 503. -1 sizes it from the pool: pool_max_conns "+
+			"less the two connections the listener and the background refresh hold. 0 is unbounded")
+	queueWait := flag.Duration("queue-wait", api.DefaultQueueWait,
+		"how long a request waits for an in-flight slot before it is refused")
+	noDeterministic := flag.Bool("disable-deterministic-encryption", false,
+		"refuse determinism \"subject\" on /v1/encrypt, closing the equality oracle "+
+			"for a deployment that never joins on ciphertext (docs/THREAT-MODEL.md)")
+	detRate := flag.Float64("deterministic-rate", 0,
+		"values per second each caller may encrypt deterministically; 0 is unlimited. "+
+			"The caller is the client certificate subject under mutual TLS, else the remote address")
+	detBurst := flag.Int("deterministic-burst", 0,
+		"values one caller may encrypt deterministically at once under -deterministic-rate; "+
+			"at least the largest batch a client sends (default one second's worth)")
 	logLevel := flag.String("log-level", "", "debug, info, warn or error (default info, or LOG_LEVEL)")
 	logFormat := flag.String("log-format", "", "json or text (default json, or LOG_FORMAT)")
 	flag.Parse()
@@ -151,9 +195,12 @@ func main() {
 		rt.Shutdown(ctx)
 	}()
 
-	dsn := strings.TrimSpace(getenv(DSNEnv))
+	dsn, err := secretString(processEnv{}, DSNEnv)
+	if err != nil {
+		fatalf("%v", err)
+	}
 	if dsn == "" {
-		fatalf("%s is required", DSNEnv)
+		fatalf("%s (or %s%s) is required", DSNEnv, DSNEnv, secretenv.FileSuffix)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -167,6 +214,7 @@ func main() {
 	if msg, warn := checkPoolSize(pool.Config().MaxConns, getenv(ExpectedCallersEnv)); warn {
 		warnf("%s", msg)
 	}
+	inFlight := inFlightLimit(*maxInFlight, pool.Config().MaxConns)
 
 	if *migrate {
 		if _, err := pool.Exec(ctx, pgschema.SQL); err != nil {
@@ -189,11 +237,11 @@ func main() {
 	// A locked heap can only grow, so it is capped and paced here — see hygiene.HeapPolicy.
 	infof("%s", hygiene.ApplyHeapPolicy(report.Locked()))
 
-	op, err := kekSetFrom(OperationalKEKEnv, OperationalPriorKEKEnv, *kekVersion, "operational")
+	op, err := kekSetFrom(processEnv{}, OperationalKEKEnv, OperationalPriorKEKEnv, *kekVersion, "operational")
 	if err != nil {
 		fatalf("%v", err)
 	}
-	restricted, err := kekSetFrom(RestrictedKEKEnv, RestrictedPriorKEKEnv, *kekVersion, "restricted")
+	restricted, err := kekSetFrom(processEnv{}, RestrictedKEKEnv, RestrictedPriorKEKEnv, *kekVersion, "restricted")
 	if err != nil {
 		fatalf("%v", err)
 	}
@@ -320,8 +368,14 @@ func main() {
 		}
 	}()
 
-	cap := getenv(RestrictedCapabilityEnv)
-	token := getenv(APITokenEnv)
+	cap, err := secretString(processEnv{}, RestrictedCapabilityEnv)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	token, err := secretString(processEnv{}, APITokenEnv)
+	if err != nil {
+		fatalf("%v", err)
+	}
 	if token == "" {
 		// Said once, loudly, at startup rather than only per refused request:
 		// a vault that answers nothing is a confusing thing to debug from the
@@ -358,6 +412,9 @@ func main() {
 		Addr: *addr,
 		Handler: api.Routes(api.Options{
 			Store: store, RestrictedCapability: cap, APIToken: token,
+			MaxInFlight: inFlight, QueueWait: *queueWait,
+			DisableDeterministic: *noDeterministic,
+			DeterministicRate:    *detRate, DeterministicBurst: *detBurst,
 			Logger: logger, Metrics: rt.Metrics, Tracer: rt.Tracer,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -379,8 +436,9 @@ func main() {
 			how = "mutual TLS"
 		}
 	}
-	infof("artio-keyringd on %s over %s (KEK version %d, retention classes %s)",
-		*addr, how, *kekVersion, *classSpec)
+	infof("artio-keyringd on %s over %s (KEK version %d, retention classes %s, "+
+		"in-flight limit %d, deterministic encryption %s)",
+		*addr, how, *kekVersion, *classSpec, inFlight, deterministicMode(*noDeterministic, *detRate))
 	if serveTLS {
 		err = srv.ListenAndServeTLS(*certFile, *keyFile)
 	} else {
@@ -428,66 +486,105 @@ func fatalf(format string, a ...any) {
 	os.Exit(1)
 }
 
-func kekFrom(env string, version int, label string) (*subjectkey.KEK, error) {
-	raw := strings.TrimSpace(getenv(env))
-	if raw == "" {
-		return nil, fmt.Errorf("%s is required: a KEK generated at boot would "+
-			"make every key written by the previous process unreadable", env)
+// loadSecret reads name through secretenv, and says so when it came from the
+// environment rather than a file, once, at startup.
+func loadSecret(env secretenv.Env, name string) ([]byte, error) {
+	b, src, err := secretenv.Load(env, name)
+	if err != nil {
+		return nil, err
 	}
-	return parseKEK(env, raw, version, label)
+	if src == secretenv.Var {
+		warnf("%s was read from the environment, where anything that can read this "+
+			"process's environment can read it too; prefer %s%s naming an owner-only file",
+			name, name, secretenv.FileSuffix)
+	}
+	return b, nil
 }
 
-func parseKEK(env, raw string, version int, label string) (*subjectkey.KEK, error) {
-	key, err := hex.DecodeString(raw)
+// secretString is loadSecret for the credentials the service keeps for its
+// whole life as strings. The bytes it read are cleared; the string is not,
+// and cannot be.
+func secretString(env secretenv.Env, name string) (string, error) {
+	b, err := loadSecret(env, name)
 	if err != nil {
-		return nil, fmt.Errorf("%s is not hex: %w", env, err)
+		return "", err
 	}
-	k, err := subjectkey.NewKEK(key, version, label)
+	defer secretenv.Clear(b)
+	return string(b), nil
+}
+
+// parseKEK decodes a hex KEK. The hex and the decoded bytes are both cleared
+// by the time it returns: the cipher keeps its own expanded schedule, and
+// nothing else needs the raw key.
+func parseKEK(name string, raw []byte, version int, label string) (*subjectkey.KEK, error) {
+	key := make([]byte, hex.DecodedLen(len(raw)))
+	defer secretenv.Clear(key)
+	n, err := hex.Decode(key, raw)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", env, err)
+		return nil, fmt.Errorf("%s is not hex: %w", name, err)
+	}
+	k, err := subjectkey.NewKEK(key[:n], version, label)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	return k, nil
 }
 
 // kekSetFrom builds the set of keys this vault can unwrap with.
 //
-// The current key comes from env at the declared version. Older versions come
-// from priorEnv as a comma-separated list of version:hex, and exist so a
-// rotation can run while the vault serves: rows not yet re-wrapped are still
-// under a previous key, and a vault started without it would report them
-// unreadable rather than merely unopened.
+// The current key is name (or name_FILE) at the declared version. Older
+// versions are priorName as a list of version:hex separated by commas or
+// newlines, and exist so a rotation can run while the vault serves: rows not
+// yet re-wrapped are still under a previous key, and a vault started without
+// it would report them unreadable rather than merely unopened.
 //
 //	ARTIO_KEYRING_KEK_PRIOR="1:9f3a...,2:c40b..."
 //
 // Retiring a key means removing it from that list, and it is the last step of a
 // rotation rather than the first: while any row still records a version, the
 // key for it has to be here.
-func kekSetFrom(env, priorEnv string, version int, label string) (*subjectkey.Set, error) {
-	current, err := kekFrom(env, version, label)
+func kekSetFrom(env secretenv.Env, name, priorName string, version int, label string) (*subjectkey.Set, error) {
+	raw, err := loadSecret(env, name)
+	if err != nil {
+		return nil, err
+	}
+	defer secretenv.Clear(raw)
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%s (or %s%s) is required: a KEK generated at boot would "+
+			"make every key written by the previous process unreadable",
+			name, name, secretenv.FileSuffix)
+	}
+	current, err := parseKEK(name, raw, version, label)
 	if err != nil {
 		return nil, err
 	}
 	keks := []*subjectkey.KEK{current}
 
-	for _, entry := range strings.Split(getenv(priorEnv), ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
+	prior, err := loadSecret(env, priorName)
+	if err != nil {
+		return nil, err
+	}
+	defer secretenv.Clear(prior)
+	entries := bytes.FieldsFunc(prior, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' })
+	for _, entry := range entries {
+		entry = bytes.TrimSpace(entry)
+		if len(entry) == 0 {
 			continue
 		}
-		number, hexKey, found := strings.Cut(entry, ":")
+		number, hexKey, found := bytes.Cut(entry, []byte(":"))
 		if !found {
-			return nil, fmt.Errorf(
-				"%s: each entry is version:hex, got %q", priorEnv, entry)
+			// The entry itself is key material, so it is not echoed.
+			return nil, fmt.Errorf("%s: each entry is version:hex", priorName)
 		}
-		priorVersion, err := strconv.Atoi(strings.TrimSpace(number))
+		priorVersion, err := strconv.Atoi(string(bytes.TrimSpace(number)))
 		if err != nil {
-			return nil, fmt.Errorf("%s: %q is not a version number", priorEnv, number)
+			return nil, fmt.Errorf("%s: %q is not a version number", priorName, number)
 		}
-		prior, err := parseKEK(priorEnv, strings.TrimSpace(hexKey), priorVersion, label)
+		k, err := parseKEK(priorName, bytes.TrimSpace(hexKey), priorVersion, label)
 		if err != nil {
 			return nil, err
 		}
-		keks = append(keks, prior)
+		keks = append(keks, k)
 	}
 	return subjectkey.NewSet(keks...)
 }

@@ -27,8 +27,11 @@ different operational lifecycles, and — because the network zones differ —
 different deployments. PII may need exposure to a cloud that cardholder data
 must not reach.
 
-Artio Keyring is Apache 2.0. The claim it makes is that a key is gone; that claim is
-worth more when the implementation can be read.
+Artio Keyring is source-available under the Business Source License 1.1, each
+version converting to Apache 2.0 four years after its first public release (see
+LICENSE; this ADR originally said Apache 2.0, which was never the licence it
+shipped under). The claim it makes is that a key is gone; that claim is worth
+more when the implementation can be read.
 
 ### 1. The subject identifier
 
@@ -154,7 +157,10 @@ retained copies, and the restricted custodians cannot read the estate. The KEK
 label is bound into every wrap as additional authenticated data, so this is
 enforced by the cryptography and not by which connection string was used.
 
-Both KEKs come from the environment. A KEK generated at boot makes every key
+Both KEKs are supplied to the process: from owner-only files named by
+`ARTIO_KEYRING_KEK_FILE` and `ARTIO_KEYRING_KEK_RESTRICTED_FILE`, or, for
+compatibility, from the variables themselves (amended 2026-12-12; this ADR
+first said "from the environment"). A KEK generated at boot makes every key
 written by the previous process unreadable, which is not a design — it is an
 outage that looks like an erasure.
 
@@ -252,7 +258,7 @@ justify; against a bound it is arithmetic.
 - A pipeline needs both when a table has PANs *and* erasable PII. They are
   separate endpoints in separate zones, which is the point rather than an
   inconvenience.
-- Artio Keyring being open source means the erasure logic is auditable, and that the
+- Artio Keyring being source-available means the erasure logic is auditable, and that the
   benchmark and walkthrough in the article are reproducible by a reader.
 - Artio Custody's `remote_write` finding remains open in Artio Custody. Artio Keyring diverging
   does not fix it there.

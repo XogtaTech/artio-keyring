@@ -61,6 +61,37 @@ type Options struct {
 	// reach its vault should not be answering.
 	APIToken string
 
+	// MaxInFlight bounds how many data requests are served at once. Zero is
+	// unbounded. artio-keyringd sets it below the database pool, so a burst of
+	// callers waits here, in a queue with a deadline, rather than in the pool:
+	// a request that cannot get a slot within QueueWait is refused with a
+	// retryable 503 instead of holding a goroutine and a socket indefinitely.
+	//
+	// The pool itself can no longer deadlock — each request holds exactly one
+	// connection from Begin to Commit, the replication gate included — so this
+	// is the second line, not the first: it turns overload into a refusal an
+	// operator can see on artio_keyring_refusals_total{reason="overloaded"}.
+	MaxInFlight int
+
+	// QueueWait is how long a request waits for a slot under MaxInFlight.
+	// Zero means DefaultQueueWait.
+	QueueWait time.Duration
+
+	// DisableDeterministic refuses determinism "subject" on /v1/encrypt. For a
+	// deployment whose columns never need joining on ciphertext, it closes the
+	// equality oracle described under APIToken outright.
+	DisableDeterministic bool
+
+	// DeterministicRate caps the values per second each caller may encrypt
+	// deterministically, with a burst of DeterministicBurst values. Zero is
+	// unlimited. The caller is the client certificate's subject under mutual
+	// TLS, otherwise the remote address. A bulk load encrypts at the rate it
+	// ingests; an oracle confirming guesses one value at a time looks the
+	// same per value, so the cap is a speed bump sized to the estate, and the
+	// audit line below is what makes its use visible.
+	DeterministicRate  float64
+	DeterministicBurst int
+
 	Logger *slog.Logger
 
 	// Metrics receives the vault's counters; nil means metrics.Default.
@@ -76,7 +107,16 @@ type server struct {
 	token string
 	log   *slog.Logger
 	m     *vaultMetrics
+
+	slots     chan struct{}
+	queueWait time.Duration
+
+	noDeterministic bool
+	detLimit        *callerLimiter
 }
+
+// DefaultQueueWait is how long a request waits for an in-flight slot.
+const DefaultQueueWait = 30 * time.Second
 
 // vaultMetrics are the counters that matter to this product: values
 // protected and read back, keys minted and destroyed, and rotation
@@ -90,6 +130,7 @@ type vaultMetrics struct {
 	destroyed *metrics.CounterVec // artio_keyring_keys_destroyed_total
 	rewrapped *metrics.CounterVec // artio_keyring_keys_rewrapped_total
 	refused   *metrics.CounterVec // artio_keyring_refusals_total{reason}
+	detValues *metrics.CounterVec // artio_keyring_deterministic_values_total
 }
 
 func newVaultMetrics(reg *metrics.Registry) *vaultMetrics {
@@ -100,6 +141,8 @@ func newVaultMetrics(reg *metrics.Registry) *vaultMetrics {
 		destroyed: reg.NewCounter("artio_keyring_keys_destroyed_total", "Keys destroyed by erasure."),
 		rewrapped: reg.NewCounter("artio_keyring_keys_rewrapped_total", "Keys re-wrapped onto a new KEK version by rotation."),
 		refused:   reg.NewCounter("artio_keyring_refusals_total", "Requests refused, by reason.", "reason"),
+		detValues: reg.NewCounter("artio_keyring_deterministic_values_total",
+			"Values encrypted with determinism \"subject\", the equality-preserving mode."),
 	}
 }
 
@@ -115,26 +158,39 @@ func Routes(o Options) http.Handler {
 	if s.log == nil {
 		s.log = slog.Default()
 	}
+	if o.MaxInFlight > 0 {
+		s.slots = make(chan struct{}, o.MaxInFlight)
+		s.queueWait = o.QueueWait
+		if s.queueWait <= 0 {
+			s.queueWait = DefaultQueueWait
+		}
+	}
+	s.noDeterministic = o.DisableDeterministic
+	if o.DeterministicRate > 0 {
+		s.detLimit = newCallerLimiter(o.DeterministicRate, o.DeterministicBurst)
+	}
 	mux := http.NewServeMux()
 	// Data-in endpoints, Artio Custody's shape: the key never leaves. Decrypting is
 	// gated like Artio Custody's detokenize, because reading protected values back is
 	// the privileged direction.
 	//
-	// Every one of them is behind s.authenticated as well, encrypt included.
+	// Every one of them is behind s.authenticated as well, encrypt included,
+	// and then s.limited, which admits it under Options.MaxInFlight once every
+	// credential check has passed.
 	// The capability decides who may read identity back; the token decides who
 	// may reach the vault at all, and writing is not exempt from that — see
 	// Options.APIToken for why an unauthenticated /v1/encrypt reads a column
 	// out of the lake without ever calling /v1/decrypt.
-	mux.HandleFunc("POST /v1/encrypt", s.authenticated(s.encrypt))
-	mux.HandleFunc("POST /v1/decrypt", s.authenticated(s.restricted(s.decrypt)))
-	mux.HandleFunc("GET /v1/subject", s.authenticated(s.restricted(s.subject)))
-	mux.HandleFunc("POST /v1/link", s.authenticated(s.restricted(s.link)))
-	mux.HandleFunc("POST /v1/erase", s.authenticated(s.restricted(s.erase)))
-	mux.HandleFunc("GET /v1/rotation", s.authenticated(s.restricted(s.coverage)))
-	mux.HandleFunc("POST /v1/rotate", s.authenticated(s.restricted(s.rotate)))
-	mux.HandleFunc("GET /v1/holds", s.authenticated(s.restricted(s.holds)))
-	mux.HandleFunc("POST /v1/investigate", s.authenticated(s.restricted(s.investigate)))
-	mux.HandleFunc("POST /v1/purge", s.authenticated(s.restricted(s.purge)))
+	mux.HandleFunc("POST /v1/encrypt", s.authenticated(s.limited(s.encrypt)))
+	mux.HandleFunc("POST /v1/decrypt", s.authenticated(s.restricted(s.limited(s.decrypt))))
+	mux.HandleFunc("GET /v1/subject", s.authenticated(s.restricted(s.limited(s.subject))))
+	mux.HandleFunc("POST /v1/link", s.authenticated(s.restricted(s.limited(s.link))))
+	mux.HandleFunc("POST /v1/erase", s.authenticated(s.restricted(s.limited(s.erase))))
+	mux.HandleFunc("GET /v1/rotation", s.authenticated(s.restricted(s.limited(s.coverage))))
+	mux.HandleFunc("POST /v1/rotate", s.authenticated(s.restricted(s.limited(s.rotate))))
+	mux.HandleFunc("GET /v1/holds", s.authenticated(s.restricted(s.limited(s.holds))))
+	mux.HandleFunc("POST /v1/investigate", s.authenticated(s.restricted(s.limited(s.investigate))))
+	mux.HandleFunc("POST /v1/purge", s.authenticated(s.restricted(s.limited(s.purge))))
 	// healthz is kept because things point at it; livez and readyz are the
 	// ones that answer different questions.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {

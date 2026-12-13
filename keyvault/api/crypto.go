@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/xogtatech/artio-keyring/core/envelope"
@@ -17,7 +18,7 @@ import (
 // answers /v1/detokenize and is gated the same way, because reading protected
 // values back is the privileged direction in both products. The one difference
 // is what a stolen database yields. Artio Custody's mapping table holds real card
-// numbers; this one holds DEKs wrapped under a KEK that lives in Vault, so the
+// numbers; this one holds DEKs wrapped under a KEK held only by the vault process, so the
 // rows are inert without a second, separately-held secret.
 //
 // A DEK never appears in a response. It is unwrapped, used, and zeroed inside
@@ -69,6 +70,35 @@ func (s *server) encrypt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The equality-preserving mode is the one that can be used as an oracle
+	// (see Options.APIToken), so it is the one that can be switched off,
+	// rate-limited per caller and audited on its own line.
+	caller := callerOf(r)
+	if det == envelope.Subject {
+		if s.noDeterministic {
+			s.m.refused.With("deterministic_disabled").Inc()
+			writeErr(w, http.StatusForbidden,
+				"deterministic encryption is disabled on this deployment")
+			return
+		}
+		if s.detLimit != nil {
+			if ok, wait := s.detLimit.allow(caller, len(req.Values)); !ok {
+				s.m.refused.With("deterministic_rate").Inc()
+				s.log.WarnContext(r.Context(), "deterministic encrypt refused: rate",
+					"caller", caller, "values", len(req.Values), "dataset", req.Dataset)
+				if wait <= 0 {
+					writeErr(w, http.StatusRequestEntityTooLarge,
+						"more values than this deployment's deterministic burst allows in one request; split it")
+					return
+				}
+				w.Header().Set("retry-after", strconv.Itoa(int(wait/time.Second)+1))
+				writeErr(w, http.StatusTooManyRequests,
+					"deterministic encryption rate exceeded for this caller")
+				return
+			}
+		}
+	}
+
 	keys, err := s.store.KeysWithRetention(
 		r.Context(), req.Dataset, req.RetentionClass, req.Subjects)
 	if err != nil {
@@ -94,8 +124,12 @@ func (s *server) encrypt(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Stats["values"] = len(keys)
 	out.Stats["minted"] = minted
-	s.log.InfoContext(r.Context(), "encrypted", "values", len(keys), "minted", minted, "dataset", req.Dataset)
+	s.log.InfoContext(r.Context(), "encrypted", "values", len(keys), "minted", minted,
+		"dataset", req.Dataset, "determinism", string(det), "caller", caller)
 	s.m.values.With("encrypt").Add(float64(len(keys)))
+	if det == envelope.Subject {
+		s.m.detValues.With().Add(float64(len(keys)))
+	}
 	s.m.minted.With().Add(float64(minted))
 	writeJSON(w, http.StatusOK, out)
 }

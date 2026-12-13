@@ -1,0 +1,128 @@
+# Artio Keyring threat model
+
+What Artio Keyring protects, who can decrypt what, and what the design accepts
+rather than prevents. It describes the code as it is; where a control is a
+deployment's responsibility, it says so.
+
+## What is protected
+
+| Asset | Where it lives | Protected by |
+|---|---|---|
+| Per-subject DEKs (AES-256) | Only ever plaintext inside an `artio-keyringd` request, zeroed after use | Wrapping under the operational KEK |
+| Wrapped DEKs | `subject` rows, the database's WAL and backups, standbys, the mapped index file (`-index`, mode 0600), the process's in-memory delta | The operational KEK; erasure nulls the row and zeroes the index record |
+| Retained copies (retention holds) | `retained_copy` rows wrapped under the restricted KEK | The restricted KEK and the `/v1/investigate` capability |
+| Operational and restricted KEKs | `artio-keyringd` process memory (`mlockall`, no core dumps, not dumpable); the file or variable they were read from | `ARTIO_KEYRING_KEK_FILE`/`_RESTRICTED_FILE` owner-only files (the variables are supported for compatibility) |
+| API token, restricted capability | Callers' configuration; daemon memory | `_FILE` variants, constant-time comparison, TLS 1.3, optional mutual TLS |
+| Plaintext values | Request bodies of `/v1/encrypt` and `/v1/decrypt` | TLS 1.3; never logged |
+
+## Who can decrypt
+
+Decryption needs a DEK, and a DEK needs a wrapped key **and** the KEK that wrapped it.
+
+- **Anyone holding the operational KEK and any copy of the wrapped keys** can
+  decrypt every live subject's data, offline, without the service. The copies
+  are the table, its WAL and backups, every standby, and the mapped index
+  file. That is why the KEK and those copies must have different custodians,
+  and why the index file is to be handled like a backup.
+- **A caller with the API token and the restricted capability** can call
+  `/v1/decrypt` and read any live subject's values back. The capability also
+  opens identity reads, links, erasure, rotation and holds.
+- **A caller with the token and the capability** can call `/v1/investigate`,
+  which unwraps a retained copy under the restricted KEK and returns the DEK.
+  Every call is recorded in the database in the same transaction and logged at
+  warning level.
+- **A caller with only the API token** cannot decrypt, but see the oracle below.
+- **Host root on a vault node** can read both KEKs out of process memory. The
+  memory protections stop dumps and swap, not a privileged debugger. This is
+  accepted: the vault host is the trust boundary.
+
+An erased subject's DEK no longer exists under the operational KEK. Ciphertext
+already in the lake stays unreadable for good, unless a retention hold kept a
+restricted copy. The attestation says when that happened.
+
+## The read-only (cloud) vault holds full decryption capability
+
+A read-only vault serves a standby so that a cloud region can decrypt without
+being able to issue keys. **It can still decrypt everything.** It is
+started with the operational KEK, and the standby it reads replicates every
+wrapped DEK, so a compromise of a read-only vault, or of its host, yields every
+live subject's key. What it lacks is the power to change the estate: it cannot
+mint, erase, link, or purge.
+
+- **Treat it as a key-holding host**, with the same hardening, segmentation and
+  custodianship as the primary. "Read-only" describes what it can change, not
+  what it can read.
+- **It also holds the restricted KEK today.** `artio-keyringd` requires both
+  KEKs at startup whatever its role. `/v1/investigate` cannot record its read on
+  a standby, so it cannot complete there, but the key is in memory. Not
+  starting a read-only vault with the restricted KEK is an open item.
+- **Erasure reaches it late.** `LISTEN`/`NOTIFY` does not cross streaming
+  replication, so a read-only vault learns of erasures by its sweep, which runs
+  hourly. For up to an hour after an erasure (and always within the 24-hour
+  attested bound), a read-only vault may still serve that subject's key.
+- **Prefer an interactive decryption API** from the primary site where the
+  latency allows. The README's "Decrypting in the cloud" section discusses
+  this trade. Replicating key material into a region is a choice to make
+  explicitly.
+
+## The deterministic-encryption oracle
+
+With `determinism: "subject"`, a value's ciphertext depends only on the
+subject's key and the value. That is what makes the column joinable. It also
+means `/v1/encrypt` answers the question "would this subject's value X encrypt
+to the ciphertext I can see in the lake?" for any X the caller names. For a
+low-entropy column such as a date of birth, a postcode or a diagnosis code, a
+caller who can reach the endpoint and read the lake can recover the column by
+guessing, without ever calling `/v1/decrypt`. This is inherent to deterministic
+encryption, and no choice of cipher removes it. The only remedy is to control
+who may ask, how fast, and on the record.
+
+The controls:
+
+| Control | How |
+|---|---|
+| Authentication on every data endpoint, encrypt included | `ARTIO_KEYRING_API_TOKEN` (or `_FILE`); unset refuses everything |
+| Estate membership | `-client-ca` requires a client certificate on every connection |
+| Switch it off | `-disable-deterministic-encryption` refuses `determinism: "subject"` with 403. Use it where no column needs to join on ciphertext |
+| Per-caller rate limit | `-deterministic-rate` (values/s) and `-deterministic-burst`, per client-certificate subject, or per remote address without mutual TLS. Over the rate is a retryable 429; a single request above the burst is a 413 |
+| Audit | Every encrypt logs `determinism` and `caller`, refusals log at warning, and `artio_keyring_deterministic_values_total` and `artio_keyring_refusals_total{reason="deterministic_rate"\|"deterministic_disabled"}` count them |
+
+**Residual risk.** One API token is shared by every pipeline, so a pipeline
+that may encrypt deterministically can query the oracle at its permitted rate.
+A rate limit sized for bulk loads is a speed bump, not a barrier. What closes
+the oracle is keeping the token and the endpoint away from anyone who can also
+read the lake, or turning the mode off. Prefer `determinism: "none"` for any
+column that is not a join key, and pseudonymise columns that must group across
+people (ADR 0001 §3).
+
+## Secrets in the environment
+
+Each KEK, the prior KEKs, the API token, the restricted capability and the DSN
+can be given as `NAME_FILE`. The file must be a regular file that group and
+other cannot access. Docker and Kubernetes secrets (mounted 0400) and systemd
+`LoadCredential=` produce exactly that, and anything looser is refused at
+startup. The variable form still works. It is removed from the process
+environment once read, so children do not inherit it, and the daemon logs a
+warning. The kernel's copy in `/proc/<pid>/environ` cannot be removed, which is
+why the file form is the recommendation. Decoded KEK bytes are cleared once
+the cipher is built.
+
+## Overload
+
+Each request holds exactly one database connection from `BEGIN` to `COMMIT`,
+and the replication gate runs on that same transaction. Before this, the gate
+took a second connection, and 896 callers against a pool of 600 deadlocked the
+vault. `TestMintManyCallersSmallPool` and
+`TestManyMintingCallersSmallPoolThroughTheAPI` run 64 callers against 4
+connections. On top of that, `-max-inflight` defaults to the pool size less
+two, so a burst queues in the service for `-queue-wait` and is then refused
+with a retryable 503 (`artio_keyring_refusals_total{reason="overloaded"}`)
+rather than waiting without bound for a connection.
+
+## Out of scope
+
+- The security of PostgreSQL, its replication, and its backups, beyond the
+  invariants the schema enforces.
+- Destruction of wrapped keys in backups and WAL. They age out on the estate's
+  backup-retention schedule, which is the estate's to set.
+- Hardware key custody. There is no HSM or cloud KMS backend.

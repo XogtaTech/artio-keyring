@@ -23,6 +23,13 @@ import (
 
 func testServiceWithStore(t *testing.T) (http.Handler, *pgstore.Store) {
 	t.Helper()
+	return testServiceSized(t, 0, nil)
+}
+
+// testServiceSized is testServiceWithStore with the pool capped at poolMax
+// connections (zero leaves pgx's default) and the options adjusted by tweak.
+func testServiceSized(t *testing.T, poolMax int32, tweak func(*Options)) (http.Handler, *pgstore.Store) {
+	t.Helper()
 	dsn := os.Getenv("ARTIO_KEYRING_TEST_DSN")
 	if dsn == "" {
 		t.Skip("ARTIO_KEYRING_TEST_DSN is not set; run `make test-db` first")
@@ -49,6 +56,9 @@ func testServiceWithStore(t *testing.T) (http.Handler, *pgstore.Store) {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	if poolMax > 0 {
+		cfg.MaxConns, cfg.MinConns = poolMax, 0
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -89,10 +99,14 @@ func testServiceWithStore(t *testing.T) (http.Handler, *pgstore.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Routes(Options{
+	o := Options{
 		Store: store, RestrictedCapability: "test-cap", APIToken: testToken,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}), store
+	}
+	if tweak != nil {
+		tweak(&o)
+	}
+	return Routes(o), store
 }
 
 // testService is testServiceWithStore for the tests that only drive the API.
