@@ -91,13 +91,13 @@ docker exec "$PRIMARY" psql -U postgres -tA -c \
 
 cat <<EOF
 
-  The DSN is a secret (it carries the password): give it as a file, and run
-  strict so no secret can come from the plain environment.
+  The DSN is a secret (it carries the password): give it as a file. Secrets
+  come from files by default; a plain ARTIO_KEYRING_* variable is refused.
 
     umask 077
     echo 'postgres://postgres:dev@localhost:$PORT/artio_keyring?sslmode=disable' > dsn
     ARTIO_KEYRING_DSN_FILE=\$PWD/dsn ARTIO_KEYRING_KEK_FILE=… ARTIO_KEYRING_API_TOKEN_FILE=… \\
-      artio-keyringd -require-secret-files -dev-allow-plaintext
+      artio-keyringd -dev-allow-plaintext
 
   artio-keyringd will mint against this. To watch the gate refuse:
     docker stop $STANDBY     # new subjects now get 503; known ones still resolve

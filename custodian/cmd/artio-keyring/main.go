@@ -38,8 +38,11 @@ func main() {
 	// One global flag, before the command: flag stops at the first non-flag
 	// argument, so the command and its own flags are left in flag.Args().
 	requireFiles := flag.Bool(secretenv.RequireFilesFlag, false,
-		"refuse a credential supplied as a plain environment variable; each must come "+
-			"from its NAME_FILE (or "+secretenv.RequireFilesEnv+"=1)")
+		"refuse a credential supplied as a plain environment variable (the default; kept "+
+			"for existing scripts, and it wins over -"+secretenv.AllowEnvFlag+")")
+	allowEnv := flag.Bool(secretenv.AllowEnvFlag, false,
+		"accept a credential from its plain environment variable NAME, warned about, "+
+			"instead of only from NAME_FILE (or "+secretenv.AllowEnvEnv+"=1)")
 	flag.Usage = usage
 	flag.Parse()
 	args := flag.Args()
@@ -47,7 +50,7 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-	strict, err := secretenv.RequireFiles(secretenv.OS, *requireFiles)
+	strict, err := secretenv.Strict(secretenv.OS, *requireFiles, *allowEnv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -57,8 +60,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%s is required\n", EndpointEnv)
 		os.Exit(2)
 	}
-	// Both credentials from NAME_FILE (owner-only) or, for compatibility and
-	// unless strict, NAME.
+	// Both credentials from NAME_FILE (owner-only) or, only under the opt-in,
+	// NAME.
 	capability, err := credential(processEnv{}, CapabilityEnv, strict)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -120,13 +123,18 @@ Environment:
   ARTIO_KEYRING_URI                      vault endpoint (required)
   ARTIO_KEYRING_RESTRICTED_CAPABILITY    credential for identity operations
   ARTIO_KEYRING_API_TOKEN                the vault's bearer token (required)
-  ARTIO_REQUIRE_SECRET_FILES=1           same as -require-secret-files
+  ARTIO_ALLOW_ENV_SECRETS=1              same as -allow-env-secrets
 
-Each credential is read from NAME_FILE, an owner-only file (preferred), or
-from NAME, which is warned about. With -require-secret-files before the
-command, NAME is refused and only NAME_FILE is accepted:
+Each credential is read from NAME_FILE, an owner-only file, and the plain
+variable NAME is refused. Where a file is not possible, -allow-env-secrets
+before the command accepts NAME and warns about it:
 
-  artio-keyring -require-secret-files status -subject mainframe:400
+  ARTIO_KEYRING_API_TOKEN_FILE=/run/keyring/api-token \
+    artio-keyring status -subject mainframe:400
+  artio-keyring -allow-env-secrets status -subject mainframe:400
+
+-require-secret-files (ARTIO_REQUIRE_SECRET_FILES=1) restates the default and
+wins over the opt-in.
 
 A rotation is approved before it runs. Propose it as a pull request, and once
 that has merged with the reviews your branch protection requires, hand the

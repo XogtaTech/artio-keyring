@@ -2,6 +2,33 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## Unreleased
+
+### Upgrade notes
+- **Breaking default: secrets come from files.** `artio-keyringd` and the
+  `artio-keyring` CLI now refuse a secret supplied as a plain environment
+  variable (`ARTIO_KEYRING_KEK`, `ARTIO_KEYRING_KEK_RESTRICTED`, both `_PRIOR`
+  forms, `ARTIO_KEYRING_API_TOKEN`, `ARTIO_KEYRING_RESTRICTED_CAPABILITY`,
+  `ARTIO_KEYRING_DSN`). Move each to `NAME_FILE`, naming an owner-only file
+  (mode 0400 or 0600). The startup error names the variable to move.
+  One-line opt-out: `-allow-env-secrets` or `ARTIO_ALLOW_ENV_SECRETS=1`
+  (each variable is then accepted and warned about once, as before).
+- `-require-secret-files` and `ARTIO_REQUIRE_SECRET_FILES` keep working and
+  now restate the default; set together with the opt-in, they win.
+- Not covered: variables a library reads for itself, such as `PGPASSWORD`
+  for the Postgres driver. Put the password in the DSN file instead.
+
+### Added
+- core/secretenv: `Strict`, `AllowEnvEnv` (`ARTIO_ALLOW_ENV_SECRETS`) and
+  `AllowEnvFlag` (`allow-env-secrets`). An unrecognisable value of
+  `ARTIO_ALLOW_ENV_SECRETS` is an error, as for `ARTIO_REQUIRE_SECRET_FILES`.
+
+### Changed
+- The refusal names the variable, its `NAME_FILE` form and the opt-in; the
+  opted-in warning names the opt-in that let the variable through.
+- deploy/testenv and the docs use `NAME_FILE` throughout and no longer pass
+  `-require-secret-files`.
+
 ## v1.2.0
 
 ### Added

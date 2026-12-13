@@ -4,10 +4,12 @@
 // The two KEKs never come from a flag: a flag is in the process list and in
 // the shell history of whoever started it. Each is read from a file named by
 // NAME_FILE — owner-only, as a Docker or Kubernetes secret or a systemd
-// credential provides it — or, for compatibility, from the variable NAME,
-// which is then removed from the environment and warned about once. With
-// -require-secret-files (or ARTIO_REQUIRE_SECRET_FILES=1) the variable form is
-// refused: every secret below must come from its _FILE. The two KEKs have
+// credential provides it. The plain variable NAME is refused by default; with
+// -allow-env-secrets (or ARTIO_ALLOW_ENV_SECRETS=1) it is accepted, removed
+// from the environment and warned about once. -require-secret-files (or
+// ARTIO_REQUIRE_SECRET_FILES=1) restates the default and, set with the opt-in,
+// wins. PGPASSWORD, which the Postgres driver reads for itself, is beyond this
+// check: put the password in the DSN's file instead. The two KEKs have
 // different custodians; that separation is the point of there being two.
 //
 // A read-only vault — one whose database is a standby — loads the operational
@@ -190,8 +192,11 @@ func main() {
 	logLevel := flag.String("log-level", "", "debug, info, warn or error (default info, or LOG_LEVEL)")
 	logFormat := flag.String("log-format", "", "json or text (default json, or LOG_FORMAT)")
 	requireFiles := flag.Bool(secretenv.RequireFilesFlag, false,
-		"refuse a secret supplied as a plain environment variable: every KEK, credential "+
-			"and the DSN must come from its NAME_FILE (or "+secretenv.RequireFilesEnv+"=1)")
+		"refuse a secret supplied as a plain environment variable (the default; kept so "+
+			"existing units still parse, and it wins over -"+secretenv.AllowEnvFlag+")")
+	allowEnv := flag.Bool(secretenv.AllowEnvFlag, false,
+		"accept a KEK, credential or the DSN from its plain environment variable NAME, "+
+			"warned about once, instead of only from NAME_FILE (or "+secretenv.AllowEnvEnv+"=1)")
 	flag.Parse()
 
 	rt := obs.NewRuntime(obs.RuntimeConfig{
@@ -205,13 +210,14 @@ func main() {
 		rt.Shutdown(ctx)
 	}()
 
-	strict, err := secretenv.RequireFiles(secretenv.OS, *requireFiles)
+	strict, err := secretenv.Strict(secretenv.OS, *requireFiles, *allowEnv)
 	if err != nil {
 		fatalf("%v", err)
 	}
 	requireSecretFiles = strict
-	if strict {
-		infof("secret files required: a secret in a plain environment variable is refused")
+	if !strict {
+		warnf("environment secrets allowed (-%s or %s): a secret in a plain environment "+
+			"variable is accepted and warned about", secretenv.AllowEnvFlag, secretenv.AllowEnvEnv)
 	}
 
 	dsn, err := secretString(processEnv{}, DSNEnv)
@@ -510,14 +516,15 @@ func fatalf(format string, a ...any) {
 }
 
 // requireSecretFiles is strict mode, resolved once in main before any secret
-// is read.
-var requireSecretFiles bool
+// is read. On unless the operator opted in to environment secrets.
+var requireSecretFiles = true
 
 // envWarnings keeps the environment-form warning to one per variable.
 var envWarnings = &secretenv.Warnings{}
 
-// loadSecret reads name through secretenv. In strict mode the environment form
-// is refused; otherwise it is accepted and warned about, once per variable.
+// loadSecret reads name through secretenv. In strict mode, the default, the
+// environment form is refused; under the opt-in it is accepted and warned
+// about, once per variable.
 func loadSecret(env secretenv.Env, name string) ([]byte, error) {
 	b, src, err := secretenv.LoadStrict(env, name, requireSecretFiles)
 	if err != nil {

@@ -54,8 +54,9 @@ func TestKEKFromFile(t *testing.T) {
 	}
 }
 
-// The compatible path: still works, and leaves nothing in the environment.
+// The opted-in path: still works, and leaves nothing in the environment.
 func TestKEKFromEnvIsRemovedFromTheEnvironment(t *testing.T) {
+	allowEnvMode(t)
 	env := mapEnv{OperationalKEKEnv: kek3, OperationalPriorKEKEnv: "1:" + kek1 + ", 2:" + kek2}
 	if got := versions(t, env); len(got) != 3 {
 		t.Fatalf("versions = %v, want three", got)
@@ -111,6 +112,7 @@ func TestSecretStringFromFile(t *testing.T) {
 }
 
 func TestProcessEnvUnsetsLegacyNameToo(t *testing.T) {
+	allowEnvMode(t)
 	t.Setenv("KEYRING_API_TOKEN", "old")
 	got, err := secretString(processEnv{}, APITokenEnv)
 	if err != nil || got != "old" {
@@ -121,7 +123,8 @@ func TestProcessEnvUnsetsLegacyNameToo(t *testing.T) {
 	}
 }
 
-// strictMode turns -require-secret-files on for one test.
+// strictMode is the default; it is set explicitly so a test that relies on it
+// says so.
 func strictMode(t *testing.T) {
 	t.Helper()
 	prev := requireSecretFiles
@@ -129,7 +132,32 @@ func strictMode(t *testing.T) {
 	t.Cleanup(func() { requireSecretFiles = prev })
 }
 
+// allowEnvMode is the -allow-env-secrets opt-in for one test.
+func allowEnvMode(t *testing.T) {
+	t.Helper()
+	prev := requireSecretFiles
+	requireSecretFiles = false
+	t.Cleanup(func() { requireSecretFiles = prev })
+}
+
+func TestDefaultRefusesAKEKInTheEnvironment(t *testing.T) {
+	if !requireSecretFiles {
+		t.Fatal("artio-keyringd starts lenient; strict should be the default")
+	}
+	env := mapEnv{OperationalKEKEnv: kek1}
+	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	if !errors.Is(err, secretenv.ErrEnvRefused) {
+		t.Fatalf("err = %v, want ErrEnvRefused", err)
+	}
+	for _, want := range []string{OperationalKEKEnv + "_FILE", "-allow-env-secrets", "ARTIO_ALLOW_ENV_SECRETS=1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal should say %q: %v", want, err)
+		}
+	}
+}
+
 func TestEnvSecretWarnsOncePerVariable(t *testing.T) {
+	allowEnvMode(t)
 	var buf bytes.Buffer
 	prevLogger, prevWarned := logger, envWarnings
 	logger = slog.New(slog.NewTextHandler(&buf, nil))

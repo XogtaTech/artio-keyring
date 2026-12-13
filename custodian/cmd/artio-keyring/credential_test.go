@@ -83,3 +83,48 @@ func TestCredentialStrictMode(t *testing.T) {
 		t.Fatalf("file under strict mode: %q, %v", got, err)
 	}
 }
+
+// The mode main resolves with neither switch set refuses the variable, and the
+// refusal says what to do about it.
+func TestCredentialDefaultRefusesTheVariable(t *testing.T) {
+	t.Setenv(secretenv.AllowEnvEnv, "")
+	t.Setenv(secretenv.RequireFilesEnv, "")
+	strict, err := secretenv.Strict(secretenv.OS, false, false)
+	if err != nil || !strict {
+		t.Fatalf("default mode: strict = %v, %v", strict, err)
+	}
+	t.Setenv(APITokenEnv, "tok-value")
+	_, err = credential(processEnv{}, APITokenEnv, strict)
+	if !errors.Is(err, secretenv.ErrEnvRefused) {
+		t.Fatalf("err = %v, want ErrEnvRefused", err)
+	}
+	for _, want := range []string{APITokenEnv + "_FILE", "-allow-env-secrets", "ARTIO_ALLOW_ENV_SECRETS=1"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal should say %q: %v", want, err)
+		}
+	}
+}
+
+// ARTIO_ALLOW_ENV_SECRETS=1 is the opt-in; -require-secret-files still wins.
+func TestCredentialOptIn(t *testing.T) {
+	var buf bytes.Buffer
+	prevOut, prevWarned := warnOut, envWarnings
+	warnOut, envWarnings = &buf, &secretenv.Warnings{}
+	t.Cleanup(func() { warnOut, envWarnings = prevOut, prevWarned })
+
+	t.Setenv(secretenv.AllowEnvEnv, "1")
+	strict, err := secretenv.Strict(secretenv.OS, false, false)
+	if err != nil || strict {
+		t.Fatalf("opted in: strict = %v, %v", strict, err)
+	}
+	t.Setenv(APITokenEnv, "tok-value")
+	if got, err := credential(processEnv{}, APITokenEnv, strict); err != nil || got != "tok-value" {
+		t.Fatalf("opted in: %q, %v", got, err)
+	}
+	if !strings.Contains(buf.String(), "warning:") || !strings.Contains(buf.String(), "ARTIO_ALLOW_ENV_SECRETS") {
+		t.Errorf("an opted-in variable should be warned about, naming the opt-in:\n%s", buf.String())
+	}
+	if strict, _ := secretenv.Strict(secretenv.OS, true, false); !strict {
+		t.Error("-require-secret-files should win over ARTIO_ALLOW_ENV_SECRETS=1")
+	}
+}
