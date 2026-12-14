@@ -2,7 +2,7 @@
 
 Earlier releases are described on the GitHub releases page.
 
-## Unreleased
+## v1.3.0
 
 ### Upgrade notes
 - **Breaking default: secrets come from files.** `artio-keyringd` and the
@@ -28,6 +28,8 @@ Earlier releases are described on the GitHub releases page.
   opted-in warning names the opt-in that let the variable through.
 - deploy/testenv and the docs use `NAME_FILE` throughout and no longer pass
   `-require-secret-files`.
+- Dependencies pinned to tagged versions: keyvault and custodian require
+  core v1.3.0 (module tag `core/v1.3.0`) instead of a pseudo-version.
 
 ## v1.2.0
 
