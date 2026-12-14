@@ -33,10 +33,12 @@ Out of scope:
   authorised caller using deterministic encryption as an equality oracle
   within its permitted rate;
 - deployments run with `-dev-*` flags or without TLS;
-- a secret read from a plain environment variable on a deployment that did not
-  set `-require-secret-files` (or `ARTIO_REQUIRE_SECRET_FILES=1`): that form is
-  accepted only for compatibility, warned about at startup, and documented as
+- a secret read from a plain environment variable on a deployment that opted
+  in with `-allow-env-secrets` (or `ARTIO_ALLOW_ENV_SECRETS=1`): the default
+  refuses that form; the opt-in is warned about at startup and documented as
   exposed (see the threat model, "Secrets in the environment");
+- a variable a library reads for itself, such as `PGPASSWORD`, which this
+  repository's secret handling cannot see;
 - PostgreSQL, Go, and other third-party software themselves. Report those
   upstream.
 

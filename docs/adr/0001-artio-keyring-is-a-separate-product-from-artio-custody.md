@@ -158,9 +158,10 @@ label is bound into every wrap as additional authenticated data, so this is
 enforced by the cryptography and not by which connection string was used.
 
 Both KEKs are supplied to the process: from owner-only files named by
-`ARTIO_KEYRING_KEK_FILE` and `ARTIO_KEYRING_KEK_RESTRICTED_FILE`, or, for
-compatibility, from the variables themselves (amended 2026-12-12; this ADR
-first said "from the environment"). A read-only vault, serving a standby,
+`ARTIO_KEYRING_KEK_FILE` and `ARTIO_KEYRING_KEK_RESTRICTED_FILE`, or, only
+under the `-allow-env-secrets` opt-in, from the variables themselves (amended
+2026-12-12; this ADR first said "from the environment"; amended again when the
+file form became the default). A read-only vault, serving a standby,
 is supplied the operational KEK only, and refuses to start with the restricted
 one (amended 2026-12-13). A KEK generated at boot makes every key
 written by the previous process unreadable, which is not a design — it is an

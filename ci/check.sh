@@ -58,7 +58,8 @@ cat <<'GAPS'
     names and are skipped when it names nothing, so a green run here may
     have checked the in-memory paths alone. CI sets it.
   - Key custody outside the process. There is no HSM or cloud KMS backend:
-    KEKs are read from owner-only files or the environment, and what
+    KEKs are read from owner-only files (the environment only under
+    -allow-env-secrets), and what
     protects those files is the host's, not this repository's.
   - Destruction as an operator sees it. That a shredded key is gone from the
     database is tested; that it is gone from every backup and replica is a
