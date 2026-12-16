@@ -2,6 +2,13 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## Unreleased
+
+### Fixed
+- `deploy/testenv/up.sh` waited for Postgres over its local socket, which
+  the official image's start-up server also answers; the next command could
+  find no server. It now waits over TCP.
+
 ## v1.3.0
 
 ### Upgrade notes
