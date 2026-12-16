@@ -34,7 +34,7 @@ docker run -d --name "$PRIMARY" --network "$NET" \
   -c synchronous_commit=on >/dev/null
 printf "waiting for primary"
 for _ in $(seq 1 60); do
-  docker exec "$PRIMARY" pg_isready -U postgres -q 2>/dev/null && break
+  docker exec "$PRIMARY" pg_isready -h 127.0.0.1 -U postgres -q 2>/dev/null && break
   printf "."; sleep 1
 done
 echo " ready"
@@ -60,7 +60,7 @@ docker run -d --name "$STANDBY" --network "$NET" --user postgres \
   -v "$VOLUME":/var/lib/postgresql/data -p "127.0.0.1:$PORT_STANDBY":5432 "$IMAGE" >/dev/null
 printf "waiting for standby"
 for _ in $(seq 1 60); do
-  docker exec "$STANDBY" pg_isready -U postgres -q 2>/dev/null && break
+  docker exec "$STANDBY" pg_isready -h 127.0.0.1 -U postgres -q 2>/dev/null && break
   printf "."; sleep 1
 done
 echo " ready"
