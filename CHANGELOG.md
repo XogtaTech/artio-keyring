@@ -2,7 +2,7 @@
 
 Earlier releases are described on the GitHub releases page.
 
-## Unreleased
+## v1.3.1
 
 ### Fixed
 - `deploy/testenv/up.sh` waited for Postgres over its local socket, which
