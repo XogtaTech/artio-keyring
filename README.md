@@ -20,6 +20,9 @@ MC:70400: erased
 One request. Two source systems that had never heard of each other's customer
 numbers. No file rewritten.
 
+**Pilots, commercial licences and questions:** contact@xogtatech.com. Part of
+the [Artio data platform](https://github.com/xogtatech/artio).
+
 ## Status
 
 | Area | State |
