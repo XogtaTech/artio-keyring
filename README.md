@@ -32,7 +32,7 @@ numbers. No file rewritten.
 | KEK rotation | Implemented: online, resumable, approved by a merged pull request |
 | HSM / cloud KMS custody of the KEKs | Not implemented. KEKs come from owner-only files (or, under `-allow-env-secrets`, the environment) |
 
-The current release is v1.3.0 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
+The current release is v1.3.1 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
 records why this is a separate product from Artio Custody, and
 [docs/history/design-notes.md](docs/history/design-notes.md) holds the
 design reasoning and measurements that used to live here.
