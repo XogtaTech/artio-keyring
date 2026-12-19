@@ -2,6 +2,13 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## Unreleased
+
+### Added
+- `-version` on `artio-keyringd` and `artio-keyring`, printing the version
+  stamped into `main.version` at link time: in a platform drop, the full
+  version such as `1.3.1.1.0.0.0-1`. An unstamped build says `dev`.
+
 ## v1.3.1
 
 ### Fixed

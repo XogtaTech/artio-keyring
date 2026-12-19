@@ -26,6 +26,14 @@ import (
 	"github.com/xogtatech/artio-keyring/core/secretenv"
 )
 
+// version is set at link time, as the estate release does:
+//
+//	-ldflags "-X main.version=1.3.0.1.0.0.0-1"
+//
+// In a platform release it is this repository's full version,
+// <semver>.<platform>.<service pack>-<build>; a build any other way says dev.
+var version = "dev"
+
 const (
 	EndpointEnv   = "ARTIO_KEYRING_URI"
 	CapabilityEnv = "ARTIO_KEYRING_RESTRICTED_CAPABILITY"
@@ -44,7 +52,12 @@ func main() {
 		"accept a credential from its plain environment variable NAME, warned about, "+
 			"instead of only from NAME_FILE (or "+secretenv.AllowEnvEnv+"=1)")
 	flag.Usage = usage
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("artio-keyring", version)
+		return
+	}
 	args := flag.Args()
 	if len(args) < 1 {
 		usage()

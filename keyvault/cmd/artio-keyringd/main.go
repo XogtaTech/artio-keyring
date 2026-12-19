@@ -46,6 +46,14 @@ import (
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 
+// version is set at link time, as the estate release does:
+//
+//	-ldflags "-X main.version=1.3.0.1.0.0.0-1"
+//
+// In a platform release it is this repository's full version,
+// <semver>.<platform>.<service pack>-<build>; a build any other way says dev.
+var version = "dev"
+
 const (
 	// The operational KEK wraps the keys the estate uses nightly.
 	OperationalKEKEnv = "ARTIO_KEYRING_KEK"
@@ -197,7 +205,12 @@ func main() {
 	allowEnv := flag.Bool(secretenv.AllowEnvFlag, false,
 		"accept a KEK, credential or the DSN from its plain environment variable NAME, "+
 			"warned about once, instead of only from NAME_FILE (or "+secretenv.AllowEnvEnv+"=1)")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("artio-keyringd", version)
+		return
+	}
 
 	rt := obs.NewRuntime(obs.RuntimeConfig{
 		Service: "keyvault", LogLevel: *logLevel, LogFormat: *logFormat, AdminAddr: *adminAddr,
