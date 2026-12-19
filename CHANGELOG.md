@@ -2,7 +2,7 @@
 
 Earlier releases are described on the GitHub releases page.
 
-## Unreleased
+## v1.4.0
 
 ### Added
 - `-version` on `artio-keyringd` and `artio-keyring`, printing the version

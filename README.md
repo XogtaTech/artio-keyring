@@ -36,7 +36,7 @@ the [Artio data platform](https://github.com/xogtatech/artio).
 | Authorised reads for engines (`POST /v1/reveal/decrypt`, `POST /v1/reveal/check`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, expiry) instead of the shared token and capability; a check answers whether a grant covers a request without charging it; every request audited without values |
 | HSM / cloud KMS custody of the KEKs | Not implemented. KEKs come from owner-only files (or, under `-allow-env-secrets`, the environment) |
 
-The current release is v1.3.1 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
+The current release is v1.4.0 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
 records why this is a separate product from Artio Custody, and
 [docs/history/design-notes.md](docs/history/design-notes.md) holds the
 design reasoning and measurements that used to live here.
@@ -313,7 +313,7 @@ platform, tagged on [artio](https://github.com/xogtatech/artio): `v1.0.0`
 for GA, `v1.0.0.100` for its first service pack, `v1.0.0.101` for that
 service pack's first cumulative hotfix. Every artifact of one platform drop
 carries `<this repository's version>.<platform>.<service pack>-<build>`, the
-way Cloudera Runtime's hadoop-common `3.1.1.7.3.1.700-158` does: v1.3.1 in Artio 1.0.0 GA, build 1, is `1.3.1.1.0.0.0-1`.
+way Cloudera Runtime's hadoop-common `3.1.1.7.3.1.700-158` does: v1.4.0 in Artio 1.0.0 GA, build 1, is `1.4.0.1.0.0.0-1`.
 `artio-keyringd -version` and `artio-keyring -version` print it,
 stamped at link time into `main.version` by the estate release.
 The build number and every part's release are in the umbrella's
