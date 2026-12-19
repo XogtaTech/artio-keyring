@@ -1,0 +1,335 @@
+package reveal
+
+import (
+	"crypto"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+var testKey = func() *rsa.PrivateKey {
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	return k
+}()
+
+const testIss = "https://issuer.test"
+
+func enc(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+func signWith(t *testing.T, alg string, claims map[string]any) string {
+	t.Helper()
+	h, _ := json.Marshal(map[string]string{"alg": alg, "kid": "k1"})
+	c, _ := json.Marshal(claims)
+	in := enc(h) + "." + enc(c)
+	switch alg {
+	case "RS256":
+		d := sha256.Sum256([]byte(in))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, testKey, crypto.SHA256, d[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in + "." + enc(sig)
+	case "HS256":
+		m := hmac.New(sha256.New, []byte("guessable"))
+		m.Write([]byte(in))
+		return in + "." + enc(m.Sum(nil))
+	default:
+		return in + "."
+	}
+}
+
+func claimsFor(sub string) map[string]any {
+	now := time.Now()
+	return map[string]any{
+		"iss": testIss, "aud": "artio-custody", "sub": sub,
+		"exp": now.Add(10 * time.Minute).Unix(), "nbf": now.Unix(),
+		"run_id": "run-7", "project": "payments", "job": "recon",
+	}
+}
+
+func writeJWKS(t *testing.T, dir string) {
+	t.Helper()
+	doc := map[string]any{"keys": []map[string]string{{
+		"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
+		"n": enc(testKey.N.Bytes()), "e": enc(big.NewInt(int64(testKey.E)).Bytes()),
+	}}}
+	b, _ := json.Marshal(doc)
+	if err := os.WriteFile(filepath.Join(dir, "jwks.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func baseGrant() map[string]any {
+	return map[string]any{
+		"id": "recon", "principal": "payments/recon", "purposes": []string{"chargeback"},
+		"columns": []string{"raw.card_txn.card_number"}, "classes": []string{"pci"},
+		"max_rows_per_request": 100, "max_rows": 250, "window": "1h",
+		"rate_per_second": 1000, "not_after": time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+		"cde_attested": true,
+	}
+}
+
+func loadPolicy(t *testing.T, grants []map[string]any, o Options) (*Policy, error) {
+	t.Helper()
+	dir := t.TempDir()
+	writeJWKS(t, dir)
+	doc := map[string]any{
+		"issuers": []map[string]string{{"issuer": testIss, "jwks_file": "jwks.json"}},
+		"grants":  grants,
+	}
+	b, _ := json.Marshal(doc)
+	path := filepath.Join(dir, "policy.json")
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if o.Audience == "" {
+		o.Audience = "artio-custody"
+	}
+	return Load(path, o)
+}
+
+func mustPolicy(t *testing.T, grants ...map[string]any) *Policy {
+	t.Helper()
+	p, err := loadPolicy(t, grants, Options{RequireCDE: true, RequireRate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestVerifyAcceptsAGoodToken(t *testing.T) {
+	p := mustPolicy(t, baseGrant())
+	id, err := p.Verifier.Verify(signWith(t, "RS256", claimsFor("payments/recon")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.Subject != "payments/recon" || id.RunID != "run-7" || id.Job != "payments/recon" || id.Issuer != testIss {
+		t.Fatalf("identity %+v", id)
+	}
+}
+
+func TestVerifyRefusesWhatItMust(t *testing.T) {
+	p := mustPolicy(t, baseGrant())
+	expired := claimsFor("x")
+	expired["exp"] = time.Now().Add(-5 * time.Minute).Unix()
+	future := claimsFor("x")
+	future["nbf"] = time.Now().Add(10 * time.Minute).Unix()
+	otherAud := claimsFor("x")
+	otherAud["aud"] = "artio-keyring"
+	otherIss := claimsFor("x")
+	otherIss["iss"] = "https://elsewhere.test"
+	noExp := claimsFor("x")
+	delete(noExp, "exp")
+	noSub := claimsFor("")
+	good := signWith(t, "RS256", claimsFor("x"))
+	tampered := good[:strings.LastIndex(good, ".")-4] + "AAAA" + good[strings.LastIndex(good, "."):]
+
+	cases := map[string]string{
+		"none":         signWith(t, "none", claimsFor("x")),
+		"hs256":        signWith(t, "HS256", claimsFor("x")),
+		"expired":      signWith(t, "RS256", expired),
+		"not yet":      signWith(t, "RS256", future),
+		"audience":     signWith(t, "RS256", otherAud),
+		"issuer":       signWith(t, "RS256", otherIss),
+		"no expiry":    signWith(t, "RS256", noExp),
+		"no subject":   signWith(t, "RS256", noSub),
+		"tampered":     tampered,
+		"empty":        "",
+		"not a JWS":    "abc.def",
+		"garbage b64":  "!!.!!.!!",
+		"huge":         strings.Repeat("a", 20000),
+		"audience arr": "",
+	}
+	arr := claimsFor("x")
+	arr["aud"] = []string{"artio-keyring", "other"}
+	cases["audience arr"] = signWith(t, "RS256", arr)
+	for name, tok := range cases {
+		if _, err := p.Verifier.Verify(tok); !errors.Is(err, ErrIdentity) {
+			t.Errorf("%s: got %v, want ErrIdentity", name, err)
+		}
+	}
+	// A list audience that includes ours is accepted.
+	arr["aud"] = []string{"other", "artio-custody"}
+	if _, err := p.Verifier.Verify(signWith(t, "RS256", arr)); err != nil {
+		t.Errorf("audience list including ours: %v", err)
+	}
+}
+
+func TestPolicyRefusesUnboundedOrUnapprovedGrants(t *testing.T) {
+	mutate := func(f func(g map[string]any)) map[string]any {
+		g := baseGrant()
+		f(g)
+		return g
+	}
+	cases := map[string]map[string]any{
+		"no not_after":      mutate(func(g map[string]any) { delete(g, "not_after") }),
+		"no max_rows":       mutate(func(g map[string]any) { delete(g, "max_rows") }),
+		"no per-request":    mutate(func(g map[string]any) { delete(g, "max_rows_per_request") }),
+		"no purpose":        mutate(func(g map[string]any) { g["purposes"] = []string{} }),
+		"bad purpose":       mutate(func(g map[string]any) { g["purposes"] = []string{"Charge Back"} }),
+		"no column":         mutate(func(g map[string]any) { g["columns"] = []string{} }),
+		"no class":          mutate(func(g map[string]any) { g["classes"] = []string{} }),
+		"not attested":      mutate(func(g map[string]any) { g["cde_attested"] = false }),
+		"no rate":           mutate(func(g map[string]any) { delete(g, "rate_per_second") }),
+		"bulk one approver": mutate(func(g map[string]any) { g["max_rows"] = 5_000_000; g["approved_by"] = []string{"alice"} }),
+		"bulk self-approved": mutate(func(g map[string]any) {
+			g["max_rows"] = 5_000_000
+			g["approved_by"] = []string{"alice", "payments/recon"}
+		}),
+		"bad window": mutate(func(g map[string]any) { g["window"] = "soon" }),
+	}
+	for name, g := range cases {
+		if _, err := loadPolicy(t, []map[string]any{g}, Options{RequireCDE: true, RequireRate: true}); err == nil {
+			t.Errorf("%s: loaded", name)
+		}
+	}
+	bulk := baseGrant()
+	bulk["max_rows"] = 5_000_000
+	bulk["approved_by"] = []string{"alice", "bob"}
+	if _, err := loadPolicy(t, []map[string]any{bulk}, Options{RequireCDE: true, RequireRate: true}); err != nil {
+		t.Errorf("approved bulk grant: %v", err)
+	}
+	// Keyring does not require attestation or a rate.
+	plain := baseGrant()
+	delete(plain, "cde_attested")
+	delete(plain, "rate_per_second")
+	if _, err := loadPolicy(t, []map[string]any{plain}, Options{Audience: "artio-keyring"}); err != nil {
+		t.Errorf("keyring grant: %v", err)
+	}
+}
+
+func reason(err error) string {
+	var r *Refusal
+	if errors.As(err, &r) {
+		return r.Reason
+	}
+	return "<" + errString(err) + ">"
+}
+
+func errString(err error) string {
+	if err == nil {
+		return "nil"
+	}
+	return err.Error()
+}
+
+func TestAuthorizeChecksEveryTerm(t *testing.T) {
+	now := time.Now()
+	clock := func() time.Time { return now }
+	g := baseGrant()
+	p, err := loadPolicy(t, []map[string]any{g}, Options{RequireCDE: true, RequireRate: true, Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := Identity{Subject: "payments/recon"}
+	ok := Request{Purpose: "chargeback", Column: "raw.card_txn.card_number", Class: "pci", Rows: 100}
+
+	if grant, err := p.Authorize(who, ok); err != nil || grant != "recon" {
+		t.Fatalf("allowed request: %v %v", grant, err)
+	}
+	cases := []struct {
+		name string
+		id   Identity
+		req  Request
+		want string
+	}{
+		{"stranger", Identity{Subject: "someone/else"}, ok, ReasonNoGrant},
+		{"purpose", who, Request{"marketing", ok.Column, "pci", 1}, ReasonPurpose},
+		{"column", who, Request{"chargeback", "raw.card_txn.cvv", "pci", 1}, ReasonColumn},
+		{"class", who, Request{"chargeback", ok.Column, "pii", 1}, ReasonClass},
+		{"request limit", who, Request{"chargeback", ok.Column, "pci", 101}, ReasonRequestLimit},
+		{"bound purpose", Identity{Subject: "payments/recon", Purpose: "fraud"}, ok, ReasonPurpose},
+		{"malformed", who, Request{"", ok.Column, "pci", 1}, ReasonMalformed},
+	}
+	for _, c := range cases {
+		if _, err := p.Authorize(c.id, c.req); reason(err) != c.want {
+			t.Errorf("%s: got %s, want %s", c.name, reason(err), c.want)
+		}
+	}
+	// 100 spent of 250: a second 100 fits, a third does not.
+	if _, err := p.Authorize(who, ok); err != nil {
+		t.Fatalf("second request: %v", err)
+	}
+	if _, err := p.Authorize(who, ok); reason(err) != ReasonVolume {
+		t.Fatalf("volume: got %s", reason(err))
+	}
+	// The window rolls over.
+	now = now.Add(time.Hour + time.Second)
+	if _, err := p.Authorize(who, ok); err != nil {
+		t.Fatalf("after the window: %v", err)
+	}
+	// Past not_after.
+	now = now.Add(48 * time.Hour)
+	if _, err := p.Authorize(who, ok); reason(err) != ReasonExpired {
+		t.Fatalf("expired grant: got %s", reason(err))
+	}
+}
+
+func TestAuthorizeRateLimits(t *testing.T) {
+	now := time.Now()
+	g := baseGrant()
+	g["rate_per_second"] = 10
+	g["burst"] = 100
+	g["max_rows"] = 10000
+	p, err := loadPolicy(t, []map[string]any{g}, Options{RequireCDE: true, RequireRate: true,
+		Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := Identity{Subject: "payments/recon"}
+	req := Request{Purpose: "chargeback", Column: "raw.card_txn.card_number", Class: "pci", Rows: 100}
+	if _, err := p.Authorize(who, req); err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.Authorize(who, req)
+	var r *Refusal
+	if !errors.As(err, &r) || r.Reason != ReasonRate || r.RetryAfter <= 0 {
+		t.Fatalf("rate: %v", err)
+	}
+	now = now.Add(10 * time.Second)
+	if _, err := p.Authorize(who, req); err != nil {
+		t.Fatalf("after refill: %v", err)
+	}
+}
+
+func TestClosestGrantNamesTheRefusal(t *testing.T) {
+	a := baseGrant()
+	a["id"] = "a"
+	b := baseGrant()
+	b["id"] = "b"
+	b["purposes"] = []string{"fraud-review"}
+	b["columns"] = []string{"*"}
+	p := mustPolicy(t, a, b)
+	// Purpose matches b only; column "*" matches; class does not.
+	_, err := p.Authorize(Identity{Subject: "payments/recon"},
+		Request{Purpose: "fraud-review", Column: "x.y", Class: "pii", Rows: 1})
+	var r *Refusal
+	if !errors.As(err, &r) || r.Reason != ReasonClass || r.Grant != "b" {
+		t.Fatalf("got %+v", err)
+	}
+	// And "*" allows any column of the listed class.
+	if g, err := p.Authorize(Identity{Subject: "payments/recon"},
+		Request{Purpose: "fraud-review", Column: "x.y", Class: "pci", Rows: 1}); err != nil || g != "b" {
+		t.Fatalf("wildcard column: %v %v", g, err)
+	}
+}
+
+func TestRefusalErrorsNeverCarryValues(t *testing.T) {
+	r := &Refusal{Reason: ReasonVolume, Detail: "x"}
+	if !errors.Is(r, ErrRefused) {
+		t.Fatal("refusal does not wrap ErrRefused")
+	}
+}

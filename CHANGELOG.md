@@ -8,6 +8,20 @@ Earlier releases are described on the GitHub releases page.
 - `-version` on `artio-keyringd` and `artio-keyring`, printing the version
   stamped into `main.version` at link time: in a platform drop, the full
   version such as `1.3.1.1.0.0.0-1`. An unstamped build says `dev`.
+- Authorised reads: `POST /v1/reveal/decrypt`, routed when
+  `artio-keyringd -reveal-policy` names a reveal policy. An engine presents a
+  workload identity token (RS256, verified against the issuer's JWKS;
+  audience `-reveal-audience`, default `artio-keyring`) instead of the API
+  token and the restricted capability, and names a purpose, column and class;
+  the values open only when a grant covers all of them within its
+  per-request ceiling, its volume per window, its rate and its lifetime, and
+  a bulk grant needs two approvers other than its principal. It resolves and
+  never mints; an erased subject is 410 and an unknown one 404, with no
+  values. Every request, allowed or refused, writes one `"msg":"reveal"`
+  audit line with principal, purpose, column, class, grant, run and query ids
+  and counts, never a subject or a value. The policy format is shared with
+  Artio Custody's gateway (`keyvault/reveal`); the design is artio-ingest
+  ADR 0004.
 
 ## v1.3.1
 

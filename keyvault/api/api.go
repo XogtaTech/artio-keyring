@@ -25,6 +25,7 @@ import (
 	"github.com/xogtatech/artio-ingest/artio-obs/metrics"
 	"github.com/xogtatech/artio-ingest/artio-obs/trace"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/keyvault/reveal"
 )
 
 // Options configures the service.
@@ -99,6 +100,11 @@ type Options struct {
 
 	// Tracer starts a server span per request. Nil still propagates ids.
 	Tracer *trace.Provider
+
+	// Reveal is the reveal policy: trusted workload identity issuers and the
+	// grants that let an engine read values back for a purpose. Nil leaves
+	// POST /v1/reveal/decrypt unrouted.
+	Reveal *reveal.Policy
 }
 
 type server struct {
@@ -113,6 +119,8 @@ type server struct {
 
 	noDeterministic bool
 	detLimit        *callerLimiter
+
+	reveal *reveal.Policy
 }
 
 // DefaultQueueWait is how long a request waits for an in-flight slot.
@@ -165,6 +173,7 @@ func Routes(o Options) http.Handler {
 			s.queueWait = DefaultQueueWait
 		}
 	}
+	s.reveal = o.Reveal
 	s.noDeterministic = o.DisableDeterministic
 	if o.DeterministicRate > 0 {
 		s.detLimit = newCallerLimiter(o.DeterministicRate, o.DeterministicBurst)
@@ -191,6 +200,13 @@ func Routes(o Options) http.Handler {
 	mux.HandleFunc("GET /v1/holds", s.authenticated(s.restricted(s.limited(s.holds))))
 	mux.HandleFunc("POST /v1/investigate", s.authenticated(s.restricted(s.limited(s.investigate))))
 	mux.HandleFunc("POST /v1/purge", s.authenticated(s.restricted(s.limited(s.purge))))
+	// Authorised reads for engines. Behind s.identified rather than
+	// s.authenticated and s.restricted: the caller holds no vault secret, only
+	// a workload identity token, and a grant in the reveal policy is the
+	// authorisation. It still waits for a slot.
+	if s.reveal != nil {
+		mux.HandleFunc("POST /v1/reveal/decrypt", s.identified(s.limited(s.revealDecrypt)))
+	}
 	// healthz is kept because things point at it; livez and readyz are the
 	// ones that answer different questions.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {

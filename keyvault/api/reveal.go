@@ -1,0 +1,192 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xogtatech/artio-ingest/artio-obs/reqid"
+	"github.com/xogtatech/artio-keyring/core/envelope"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/keyvault/reveal"
+)
+
+// Authorised reads: POST /v1/reveal/decrypt.
+//
+// /v1/decrypt opens values for whoever holds the API token and the restricted
+// capability, which are shared secrets and say nothing about who asked or why.
+// That is right for an operator and wrong for an engine: a Spark job or a
+// pipeline reading identities back should hold no vault secret at all, and the
+// vault should know which job it was and for what.
+//
+// This route is that narrower door (artio-ingest ADR 0004). The caller presents
+// a short-lived workload identity token, not the API token or the capability;
+// it names a purpose, a column and a class; and the vault opens the values
+// only when a grant in the reveal policy covers all of them, within the grant's
+// per-request ceiling, its volume per window and its lifetime. Every request,
+// allowed or refused, is one "reveal" line on the audit stream, carrying
+// counts and names and never a subject or a value.
+//
+// Like /v1/decrypt it resolves and never mints, and an erased subject answers
+// 410: that value is gone by design, and the request fails rather than
+// returning a gap the caller might read as a value.
+
+type identityKey struct{}
+
+// identified is s.authenticated's counterpart for the routes an engine calls:
+// it requires a workload identity token the reveal policy's issuers signed, and
+// puts the identity on the request. A request without one is refused and
+// audited before any body is read.
+func (s *server) identified(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.reveal == nil {
+			writeErr(w, http.StatusForbidden, "reveal is not configured on this deployment")
+			return
+		}
+		bearer := strings.TrimSpace(r.Header.Get("authorization"))
+		if rest, ok := strings.CutPrefix(bearer, "Bearer "); ok {
+			bearer = strings.TrimSpace(rest)
+		}
+		id, err := s.reveal.Verifier.Verify(bearer)
+		if err != nil {
+			s.log.WarnContext(r.Context(), "reveal identity refused", "error", err, "remote", r.RemoteAddr)
+			reveal.Record(r.Context(), s.log, reveal.Event{
+				Time: time.Now(), Outcome: reveal.OutcomeRefused, Reason: reveal.ReasonIdentity,
+				Status: http.StatusUnauthorized, Remote: r.RemoteAddr,
+				RequestID: reqid.FromContext(r.Context()),
+			})
+			s.m.refused.With("reveal_identity").Inc()
+			writeJSON(w, http.StatusUnauthorized, map[string]string{
+				"error": "unauthenticated", "reason": reveal.ReasonIdentity})
+			return
+		}
+		h(w, r.WithContext(context.WithValue(r.Context(), identityKey{}, id)))
+	}
+}
+
+type revealRequest struct {
+	Purpose  string   `json:"purpose"`
+	Column   string   `json:"column"`
+	Class    string   `json:"class"`
+	QueryID  string   `json:"query_id"`
+	Subjects []string `json:"subjects"`
+	Values   []string `json:"values"`
+}
+
+func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	ev := reveal.Event{Time: start, Remote: r.RemoteAddr, RequestID: reqid.FromContext(r.Context())}
+	done := func(status int, outcome, reason string) {
+		ev.Status, ev.Outcome, ev.Reason = status, outcome, reason
+		ev.Duration = time.Since(start)
+		reveal.Record(r.Context(), s.log, ev)
+		if outcome != reveal.OutcomeAllowed {
+			s.m.refused.With("reveal_" + strings.ReplaceAll(reason, "-", "_")).Inc()
+		}
+	}
+	fail := func(status int, reason, msg string) {
+		writeJSON(w, status, map[string]string{"error": msg, "reason": reason})
+	}
+
+	id, _ := r.Context().Value(identityKey{}).(reveal.Identity)
+	ev.Principal, ev.Issuer, ev.Job, ev.RunID = id.Subject, id.Issuer, id.Job, id.RunID
+
+	var req revealRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRevealBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || len(req.Subjects) != len(req.Values) {
+		done(http.StatusBadRequest, reveal.OutcomeRefused, reveal.ReasonMalformed)
+		fail(http.StatusBadRequest, reveal.ReasonMalformed,
+			"malformed request: subjects and values are positional and the same length")
+		return
+	}
+	ev.Purpose, ev.Column, ev.Class, ev.QueryID = req.Purpose, req.Column, req.Class, req.QueryID
+	ev.Requested = len(req.Values)
+	distinct := map[string]struct{}{}
+	for _, sub := range req.Subjects {
+		distinct[sub] = struct{}{}
+	}
+	ev.Distinct = len(distinct)
+
+	grant, err := s.reveal.Authorize(id, reveal.Request{
+		Purpose: req.Purpose, Column: req.Column, Class: req.Class, Rows: len(req.Values),
+	})
+	if err != nil {
+		var ref *reveal.Refusal
+		if !errors.As(err, &ref) {
+			ref = &reveal.Refusal{Reason: reveal.ReasonNoGrant}
+		}
+		ev.Grant = ref.Grant
+		status := http.StatusForbidden
+		switch ref.Reason {
+		case reveal.ReasonRate:
+			status = http.StatusTooManyRequests
+			if ref.RetryAfter > 0 {
+				w.Header().Set("retry-after", strconv.Itoa(int(ref.RetryAfter/time.Second)+1))
+			}
+		case reveal.ReasonMalformed:
+			status = http.StatusBadRequest
+		}
+		done(status, reveal.OutcomeRefused, ref.Reason)
+		msg := "reveal refused"
+		if ref.Detail != "" {
+			msg += ": " + ref.Detail
+		}
+		fail(status, ref.Reason, msg)
+		return
+	}
+	ev.Grant = grant
+
+	if len(req.Values) == 0 {
+		done(http.StatusOK, reveal.OutcomeAllowed, "")
+		writeJSON(w, http.StatusOK, map[string]any{"values": []string{}})
+		return
+	}
+
+	keys, err := s.store.Resolve(r.Context(), req.Subjects)
+	if err != nil {
+		var shredded *pgstore.ErrShredded
+		switch {
+		case errors.As(err, &shredded):
+			// Not the subject: the caller sent it, and an error body is the
+			// kind of thing that ends up in a job log.
+			done(http.StatusGone, reveal.OutcomeFailed, "erased")
+			fail(http.StatusGone, "erased", "a subject in this request has been erased; its values cannot be read")
+		case errors.Is(err, pgstore.ErrUnknownSubject):
+			done(http.StatusNotFound, reveal.OutcomeFailed, "unknown-subject")
+			fail(http.StatusNotFound, "unknown-subject", "a subject in this request was never protected by this vault")
+		default:
+			s.log.ErrorContext(r.Context(), "reveal key request failed", "error", err)
+			done(http.StatusInternalServerError, reveal.OutcomeFailed, "internal")
+			fail(http.StatusInternalServerError, "internal", "key request failed")
+		}
+		return
+	}
+	defer pgstore.Zero(keys)
+
+	out := make([]string, len(keys))
+	batch := envelope.NewBatch(0)
+	for i, k := range keys {
+		plain, err := batch.Decrypt(k.DEK, req.Values[i])
+		if err != nil {
+			ev.Returned = 0
+			done(http.StatusBadRequest, reveal.OutcomeFailed, "does-not-open")
+			fail(http.StatusBadRequest, "does-not-open",
+				"value at position "+itoa(i)+" does not open under its subject's key")
+			return
+		}
+		out[i] = plain
+	}
+	ev.Returned = len(out)
+	s.m.values.With("reveal").Add(float64(len(out)))
+	done(http.StatusOK, reveal.OutcomeAllowed, "")
+	writeJSON(w, http.StatusOK, map[string]any{"values": out})
+}
+
+// maxRevealBytes bounds a reveal request: a few hundred thousand enciphered
+// values, well above the engines' batches.
+const maxRevealBytes = 64 << 20

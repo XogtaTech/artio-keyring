@@ -44,6 +44,7 @@ import (
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
 	"github.com/xogtatech/artio-keyring/keyvault/api"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/keyvault/reveal"
 )
 
 // version is set at link time, as the estate release does:
@@ -197,6 +198,11 @@ func main() {
 	detBurst := flag.Int("deterministic-burst", 0,
 		"values one caller may encrypt deterministically at once under -deterministic-rate; "+
 			"at least the largest batch a client sends (default one second's worth)")
+	revealPolicy := flag.String("reveal-policy", "",
+		"reveal policy (trusted workload identity issuers and grants, JSON); routes POST /v1/reveal/decrypt. "+
+			"Empty leaves the route off")
+	revealAudience := flag.String("reveal-audience", "artio-keyring",
+		"the audience workload identity tokens must name for this vault")
 	logLevel := flag.String("log-level", "", "debug, info, warn or error (default info, or LOG_LEVEL)")
 	logFormat := flag.String("log-format", "", "json or text (default json, or LOG_FORMAT)")
 	requireFiles := flag.Bool(secretenv.RequireFilesFlag, false,
@@ -450,6 +456,15 @@ func main() {
 		fatalf("%v", err)
 	}
 
+	var policy *reveal.Policy
+	if *revealPolicy != "" {
+		policy, err = reveal.Load(*revealPolicy, reveal.Options{Audience: *revealAudience})
+		if err != nil {
+			fatalf("%v", err)
+		}
+		infof("reveal policy loaded: %d grants, audience %s", policy.Grants(), *revealAudience)
+	}
+
 	srv := &http.Server{
 		Addr: *addr,
 		Handler: api.Routes(api.Options{
@@ -458,6 +473,7 @@ func main() {
 			DisableDeterministic: *noDeterministic,
 			DeterministicRate:    *detRate, DeterministicBurst: *detBurst,
 			Logger: logger, Metrics: rt.Metrics, Tracer: rt.Tracer,
+			Reveal: policy,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
