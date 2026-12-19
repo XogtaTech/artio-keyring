@@ -95,8 +95,13 @@ func (s *syncBuffer) String() string {
 
 func revealCall(t *testing.T, h http.Handler, bearer string, body any) (int, map[string]any) {
 	t.Helper()
+	return revealCallTo(t, h, "/v1/reveal/decrypt", bearer, body)
+}
+
+func revealCallTo(t *testing.T, h http.Handler, path, bearer string, body any) (int, map[string]any) {
+	t.Helper()
 	raw, _ := json.Marshal(body)
-	r := httptest.NewRequest("POST", "/v1/reveal/decrypt", bytes.NewReader(raw))
+	r := httptest.NewRequest("POST", path, bytes.NewReader(raw))
 	if bearer != "" {
 		r.Header.Set("authorization", "Bearer "+bearer)
 	}
@@ -194,7 +199,7 @@ func TestRevealDecryptsUnderAGrantAndAudits(t *testing.T) {
 	}
 	first := lines[0]
 	for k, v := range map[string]any{
-		"outcome": "allowed", "principal": "risk/kyc-review", "purpose": "kyc-review",
+		"op": "decrypt", "outcome": "allowed", "principal": "risk/kyc-review", "purpose": "kyc-review",
 		"column": "raw.customer.email", "class": "pii", "grant": "kyc-review", "run_id": "run-9",
 		"query_id": "q-7", "requested": 2.0, "distinct": 2.0, "returned": 2.0,
 	} {
@@ -236,5 +241,83 @@ func TestRevealIsNotRoutedWithoutAPolicy(t *testing.T) {
 	code, _ := revealCall(t, h, workloadToken(t, "risk/kyc-review"), map[string]any{})
 	if code != http.StatusNotFound && code != http.StatusMethodNotAllowed {
 		t.Fatalf("status %d", code)
+	}
+}
+
+// The check answers from the grant and opens and charges nothing: the
+// grant's five values are all still there after any number of checks.
+func TestRevealCheckAnswersFromTheGrant(t *testing.T) {
+	var audit syncBuffer
+	h, _ := testServiceSized(t, 0, func(o *Options) {
+		o.Reveal = testRevealPolicy(t)
+		o.Logger = slog.New(slog.NewJSONHandler(&audit, nil))
+	})
+	who := workloadToken(t, "risk/kyc-review")
+	ask := map[string]any{"purpose": "kyc-review", "column": "raw.customer.email", "class": "pii"}
+	for i := 0; i < 20; i++ {
+		code, out := revealCallTo(t, h, "/v1/reveal/check", who, ask)
+		if code != 200 {
+			t.Fatalf("check %d: %d %v", i, code, out)
+		}
+		if i == 0 {
+			for k, v := range map[string]any{
+				"allowed": true, "grant": "kyc-review", "principal": "risk/kyc-review",
+				"purpose": "kyc-review", "column": "raw.customer.email", "class": "pii",
+				"max_rows": 5.0, "max_rows_per_request": 3.0, "remaining": 5.0, "approvers": 0.0,
+			} {
+				if out[k] != v {
+					t.Errorf("check %s = %v, want %v", k, out[k], v)
+				}
+			}
+			if _, err := time.Parse(time.RFC3339, out["not_after"].(string)); err != nil {
+				t.Errorf("not_after %v", out["not_after"])
+			}
+		}
+	}
+
+	// A reveal spends two; the check shows three left.
+	code, enc := call(t, h, "POST", "/v1/encrypt",
+		`{"dataset":"raw.customer","subjects":["customer:1","customer:2"],"values":["a@example.test","b@example.test"]}`, "")
+	if code != 200 {
+		t.Fatalf("encrypt: %d", code)
+	}
+	if code, out := revealCall(t, h, who, map[string]any{
+		"purpose": "kyc-review", "column": "raw.customer.email", "class": "pii",
+		"subjects": []string{"customer:1", "customer:2"}, "values": enc["values"],
+	}); code != 200 {
+		t.Fatalf("reveal: %d %v", code, out)
+	}
+	if _, out := revealCallTo(t, h, "/v1/reveal/check", who, ask); out["remaining"] != 3.0 {
+		t.Fatalf("remaining %v", out["remaining"])
+	}
+
+	other := map[string]any{"purpose": "marketing", "column": "raw.customer.email", "class": "pii"}
+	cases := []struct {
+		name, bearer string
+		body         map[string]any
+		code         int
+		reason       string
+		grant        any
+	}{
+		{"no identity", "", ask, 401, "identity", nil},
+		{"api token", testToken, ask, 401, "identity", nil},
+		{"stranger", workloadToken(t, "marketing/campaigns"), ask, 403, "no-grant", ""},
+		{"purpose", who, other, 403, "purpose", "kyc-review"},
+		{"column", who, map[string]any{"purpose": "kyc-review", "column": "raw.customer.phone", "class": "pii"}, 403, "column", "kyc-review"},
+		{"unknown field", who, map[string]any{"purpose": "kyc-review", "column": "c", "class": "pii", "values": []string{}}, 400, "malformed", nil},
+	}
+	for _, c := range cases {
+		code, out := revealCallTo(t, h, "/v1/reveal/check", c.bearer, c.body)
+		if code != c.code || out["reason"] != c.reason || out["allowed"] != nil || out["grant"] != c.grant {
+			t.Errorf("%s: %d %v, want %d %s grant %v", c.name, code, out, c.code, c.reason, c.grant)
+		}
+	}
+
+	ops := map[string]int{}
+	for _, l := range revealLines(t, audit.String()) {
+		ops[l["op"].(string)+"/"+l["outcome"].(string)]++
+	}
+	if ops["check/allowed"] != 21 || ops["check/refused"] != 6 || ops["decrypt/allowed"] != 1 {
+		t.Fatalf("audit ops %v", ops)
 	}
 }

@@ -41,7 +41,7 @@ type identityKey struct{}
 // it requires a workload identity token the reveal policy's issuers signed, and
 // puts the identity on the request. A request without one is refused and
 // audited before any body is read.
-func (s *server) identified(h http.HandlerFunc) http.HandlerFunc {
+func (s *server) identified(op string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.reveal == nil {
 			writeErr(w, http.StatusForbidden, "reveal is not configured on this deployment")
@@ -55,7 +55,7 @@ func (s *server) identified(h http.HandlerFunc) http.HandlerFunc {
 		if err != nil {
 			s.log.WarnContext(r.Context(), "reveal identity refused", "error", err, "remote", r.RemoteAddr)
 			reveal.Record(r.Context(), s.log, reveal.Event{
-				Time: time.Now(), Outcome: reveal.OutcomeRefused, Reason: reveal.ReasonIdentity,
+				Time: time.Now(), Op: op, Outcome: reveal.OutcomeRefused, Reason: reveal.ReasonIdentity,
 				Status: http.StatusUnauthorized, Remote: r.RemoteAddr,
 				RequestID: reqid.FromContext(r.Context()),
 			})
@@ -79,7 +79,7 @@ type revealRequest struct {
 
 func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	ev := reveal.Event{Time: start, Remote: r.RemoteAddr, RequestID: reqid.FromContext(r.Context())}
+	ev := reveal.Event{Time: start, Op: reveal.OpDecrypt, Remote: r.RemoteAddr, RequestID: reqid.FromContext(r.Context())}
 	done := func(status int, outcome, reason string) {
 		ev.Status, ev.Outcome, ev.Reason = status, outcome, reason
 		ev.Duration = time.Since(start)
@@ -185,6 +185,60 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 	s.m.values.With("reveal").Add(float64(len(out)))
 	done(http.StatusOK, reveal.OutcomeAllowed, "")
 	writeJSON(w, http.StatusOK, map[string]any{"values": out})
+}
+
+type revealCheckRequest struct {
+	Purpose string `json:"purpose"`
+	Column  string `json:"column"`
+	Class   string `json:"class"`
+}
+
+// revealCheck answers whether a grant covers the caller, a purpose, a column
+// and a class. It opens nothing and charges nothing: an engine asks before it
+// schedules a run, and the answer is the caller's own grant's terms.
+func (s *server) revealCheck(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	ev := reveal.Event{Time: start, Op: reveal.OpCheck, Remote: r.RemoteAddr, RequestID: reqid.FromContext(r.Context())}
+	done := func(status int, outcome, reason string) {
+		ev.Status, ev.Outcome, ev.Reason = status, outcome, reason
+		ev.Duration = time.Since(start)
+		reveal.Record(r.Context(), s.log, ev)
+	}
+	id, _ := r.Context().Value(identityKey{}).(reveal.Identity)
+	ev.Principal, ev.Issuer, ev.Job, ev.RunID = id.Subject, id.Issuer, id.Job, id.RunID
+
+	var req revealCheckRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		done(http.StatusBadRequest, reveal.OutcomeRefused, reveal.ReasonMalformed)
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "malformed request body", "reason": reveal.ReasonMalformed})
+		return
+	}
+	ev.Purpose, ev.Column, ev.Class = req.Purpose, req.Column, req.Class
+	info, err := s.reveal.Check(id, reveal.Request{Purpose: req.Purpose, Column: req.Column, Class: req.Class})
+	if err != nil {
+		var ref *reveal.Refusal
+		if !errors.As(err, &ref) {
+			ref = &reveal.Refusal{Reason: reveal.ReasonNoGrant}
+		}
+		ev.Grant = ref.Grant
+		status := http.StatusForbidden
+		if ref.Reason == reveal.ReasonMalformed {
+			status = http.StatusBadRequest
+		}
+		done(status, reveal.OutcomeRefused, ref.Reason)
+		msg := "reveal refused"
+		if ref.Detail != "" {
+			msg += ": " + ref.Detail
+		}
+		writeJSON(w, status, map[string]string{"error": msg, "reason": ref.Reason, "grant": ref.Grant})
+		return
+	}
+	ev.Grant = info.ID
+	done(http.StatusOK, reveal.OutcomeAllowed, "")
+	writeJSON(w, http.StatusOK, reveal.CheckAnswer(info, req.Purpose, req.Column, req.Class))
 }
 
 // maxRevealBytes bounds a reveal request: a few hundred thousand enciphered
