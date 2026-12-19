@@ -33,6 +33,7 @@ the [Artio data platform](https://github.com/xogtatech/artio).
 | Resolve index (in-memory or mapped file) | Implemented |
 | Read-only vault on a standby | Implemented; see the threat model for what it can read |
 | KEK rotation | Implemented: online, resumable, approved by a merged pull request |
+| Authorised reads for engines (`POST /v1/reveal/decrypt`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, expiry) instead of the shared token and capability; every request audited without values |
 | HSM / cloud KMS custody of the KEKs | Not implemented. KEKs come from owner-only files (or, under `-allow-env-secrets`, the environment) |
 
 The current release is v1.3.1 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
@@ -158,6 +159,57 @@ Operational flags worth knowing:
   `artio-keyring rotate -from N -authorization approved.json` runs it. The
   rotation's approval is a merged pull request. Retire a prior KEK only when
   `rotation` shows no row under it.
+
+## Authorised reads
+
+`/v1/decrypt` opens values for whoever holds the API token and the restricted
+capability: shared secrets, right for an operator, and silent about who asked
+or why. An engine reading identities back (artio-etl, a Spark job, a notebook)
+uses `POST /v1/reveal/decrypt` instead, and holds no vault secret at all:
+
+```
+POST /v1/reveal/decrypt
+Authorization: Bearer <workload identity token>
+{ "purpose": "kyc-review", "column": "raw.customer.email", "class": "pii",
+  "query_id": "run-20261219-0001",
+  "subjects": ["customer:1", "customer:2"], "values": ["enc:…", "enc:…"] }
+
+200 OK
+{ "values": ["ada@example.test", "grace@example.test"] }
+```
+
+`artio-keyringd -reveal-policy policy.json` routes it. The token is an RS256
+JWT from an issuer the policy trusts (Artio Orchestra's per-run issuer, a
+Kubernetes projected service-account token), addressed to `artio-keyring`
+(`-reveal-audience`); its `sub` is the principal a grant names. The values
+open only when a grant covers the principal, the purpose, the column and the
+class, within its per-request ceiling, its volume per window and its
+lifetime; a bulk grant names two approvers. A refusal says which term failed
+(`identity`, `no-grant`, `purpose`, `column`, `class`, `expired`,
+`request-limit`, `volume`, `rate`). An erased subject is 410 and a subject the
+vault never protected is 404, with no values: nothing is returned in place of
+what cannot be read. Each request, allowed or refused, is one `"msg":"reveal"`
+line on the log with the principal, purpose, column, class, grant, run and
+query ids and counts, and never a subject or a value.
+
+The policy file has the same format as Artio Custody's gateway, so one file
+can serve both vaults; the design is
+[artio-ingest ADR 0004](https://github.com/xogtatech/artio-ingest/blob/main/docs/adr/0004-the-reverse-path.md).
+
+```json
+{
+  "issuers": [{"issuer": "https://orchestra.example/identity", "jwks_file": "jwks.json"}],
+  "grants": [{
+    "id": "kyc-review-2026q4", "principal": "risk/kyc-review",
+    "purposes": ["kyc-review"], "columns": ["raw.customer.email"], "classes": ["pii"],
+    "max_rows_per_request": 10000, "max_rows": 50000, "window": "24h",
+    "not_after": "2027-01-01T00:00:00Z"
+  }]
+}
+```
+
+The volume window is counted in the vault process: with several vaults behind
+one address, divide the ceiling or pin reveal traffic to one.
 
 ## Invariants the database enforces
 

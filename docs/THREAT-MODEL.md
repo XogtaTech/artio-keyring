@@ -31,6 +31,16 @@ Decryption needs a DEK, and a DEK needs a wrapped key **and** the KEK that wrapp
   which unwraps a retained copy under the restricted KEK and returns the DEK.
   Every call is recorded in the database in the same transaction and logged at
   warning level.
+- **A workload with a reveal grant** can call `/v1/reveal/decrypt` and read
+  back the values its grant covers: the columns and classes it names, for
+  the purposes it names, up to its ceilings, until it expires. It presents a
+  short-lived identity token, not the API token or the capability, so a
+  leaked engine configuration holds no standing vault secret; a leaked token
+  opens only that principal's grants, and only until it expires. Each
+  request is audited with who, why, which column and how many. The column
+  is declared by the caller: the vault cannot tell which column a ciphertext
+  came from, so a grant's column list bounds what may be claimed and the
+  audit records the claim.
 - **A caller with only the API token** cannot decrypt, but see the oracle below.
 - **Host root on a vault node** can read the KEKs that process holds out of
   its memory: both on the primary, the operational KEK alone on a read-only

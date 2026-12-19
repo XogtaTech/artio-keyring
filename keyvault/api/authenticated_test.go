@@ -110,14 +110,23 @@ func TestEveryDeclaredRouteIsBehindTheToken(t *testing.T) {
 	for _, m := range found {
 		method, path, handler := m[1], m[2], m[3]
 		t.Run(method+" "+path, func(t *testing.T) {
-			if !strings.HasPrefix(handler, "s.authenticated(") {
+			// The reveal routes authenticate a workload identity token rather
+			// than the shared token (an engine holds no vault secret); they
+			// are the only other admissible wiring, and they are held to the
+			// same end-to-end check below.
+			identified := strings.HasPrefix(handler, "s.identified(")
+			if !strings.HasPrefix(handler, "s.authenticated(") && !identified {
 				t.Fatalf("%s %s is wired as %s — every data endpoint takes the "+
 					"token, and a write endpoint is not exempt", method, path, handler)
 			}
 			// And the wiring does what its name says, end to end through the
 			// real mux: an unauthenticated request is refused.
+			o := Options{APIToken: testToken}
+			if identified {
+				o.Reveal = testRevealPolicy(t)
+			}
 			rec := httptest.NewRecorder()
-			Routes(Options{APIToken: testToken}).ServeHTTP(
+			Routes(o).ServeHTTP(
 				rec, httptest.NewRequest(method, path, strings.NewReader("{}")))
 
 			if rec.Code != http.StatusUnauthorized {
