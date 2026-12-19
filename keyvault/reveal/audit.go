@@ -16,7 +16,9 @@ const (
 // Event is one reveal request, allowed or not. It carries counts and names,
 // never a token, a subject or a value.
 type Event struct {
-	Time      time.Time
+	Time time.Time
+	// Op is the route: OpDetokenize, OpDecrypt, OpExport or OpCheck.
+	Op        string
 	Outcome   string
 	Reason    string
 	Principal string
@@ -35,6 +37,8 @@ type Event struct {
 	Status    int
 	Duration  time.Duration
 	Remote    string
+	// Recipient is the name an export was sealed to.
+	Recipient string
 }
 
 // Record writes the event as one structured line with msg "reveal": the line
@@ -45,6 +49,7 @@ func Record(ctx context.Context, log *slog.Logger, ev Event) {
 		level = slog.LevelWarn
 	}
 	log.LogAttrs(ctx, level, "reveal",
+		slog.String("op", ev.Op),
 		slog.String("outcome", ev.Outcome),
 		slog.String("reason", ev.Reason),
 		slog.String("principal", ev.Principal),
@@ -62,5 +67,6 @@ func Record(ctx context.Context, log *slog.Logger, ev Event) {
 		slog.Int("returned", ev.Returned),
 		slog.Int("status", ev.Status),
 		slog.Duration("duration", ev.Duration),
-		slog.String("remote", ev.Remote))
+		slog.String("remote", ev.Remote),
+		slog.String("recipient", ev.Recipient))
 }

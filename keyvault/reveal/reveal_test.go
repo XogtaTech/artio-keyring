@@ -84,11 +84,20 @@ func baseGrant() map[string]any {
 
 func loadPolicy(t *testing.T, grants []map[string]any, o Options) (*Policy, error) {
 	t.Helper()
+	return loadPolicyWith(t, nil, grants, o)
+}
+
+// loadPolicyWith adds top-level policy fields (bulk_above, …) to the file.
+func loadPolicyWith(t *testing.T, extra map[string]any, grants []map[string]any, o Options) (*Policy, error) {
+	t.Helper()
 	dir := t.TempDir()
 	writeJWKS(t, dir)
 	doc := map[string]any{
 		"issuers": []map[string]string{{"issuer": testIss, "jwks_file": "jwks.json"}},
 		"grants":  grants,
+	}
+	for k, v := range extra {
+		doc[k] = v
 	}
 	b, _ := json.Marshal(doc)
 	path := filepath.Join(dir, "policy.json")
@@ -247,12 +256,12 @@ func TestAuthorizeChecksEveryTerm(t *testing.T) {
 		want string
 	}{
 		{"stranger", Identity{Subject: "someone/else"}, ok, ReasonNoGrant},
-		{"purpose", who, Request{"marketing", ok.Column, "pci", 1}, ReasonPurpose},
-		{"column", who, Request{"chargeback", "raw.card_txn.cvv", "pci", 1}, ReasonColumn},
-		{"class", who, Request{"chargeback", ok.Column, "pii", 1}, ReasonClass},
-		{"request limit", who, Request{"chargeback", ok.Column, "pci", 101}, ReasonRequestLimit},
+		{"purpose", who, Request{Purpose: "marketing", Column: ok.Column, Class: "pci", Rows: 1}, ReasonPurpose},
+		{"column", who, Request{Purpose: "chargeback", Column: "raw.card_txn.cvv", Class: "pci", Rows: 1}, ReasonColumn},
+		{"class", who, Request{Purpose: "chargeback", Column: ok.Column, Class: "pii", Rows: 1}, ReasonClass},
+		{"request limit", who, Request{Purpose: "chargeback", Column: ok.Column, Class: "pci", Rows: 101}, ReasonRequestLimit},
 		{"bound purpose", Identity{Subject: "payments/recon", Purpose: "fraud"}, ok, ReasonPurpose},
-		{"malformed", who, Request{"", ok.Column, "pci", 1}, ReasonMalformed},
+		{"malformed", who, Request{Purpose: "", Column: ok.Column, Class: "pci", Rows: 1}, ReasonMalformed},
 	}
 	for _, c := range cases {
 		if _, err := p.Authorize(c.id, c.req); reason(err) != c.want {
@@ -331,5 +340,205 @@ func TestRefusalErrorsNeverCarryValues(t *testing.T) {
 	r := &Refusal{Reason: ReasonVolume, Detail: "x"}
 	if !errors.Is(r, ErrRefused) {
 		t.Fatal("refusal does not wrap ErrRefused")
+	}
+}
+
+func TestCheckChargesNothing(t *testing.T) {
+	now := time.Now()
+	p, err := loadPolicy(t, []map[string]any{baseGrant()}, Options{RequireCDE: true, RequireRate: true,
+		Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := Identity{Subject: "payments/recon"}
+	req := Request{Purpose: "chargeback", Column: "raw.card_txn.card_number", Class: "pci", Rows: 100}
+	// Asking, however often and however large, spends nothing: not the
+	// volume, not the rate, and the per-request ceiling is not consulted.
+	for i := 0; i < 1000; i++ {
+		info, err := p.Check(who, Request{Purpose: req.Purpose, Column: req.Column, Class: req.Class, Rows: 1_000_000})
+		if err != nil {
+			t.Fatalf("check %d: %v", i, err)
+		}
+		if info.ID != "recon" || info.Remaining != 250 || info.MaxRows != 250 || info.MaxRowsPerRequest != 100 ||
+			info.Principal != "payments/recon" || info.NotAfter.IsZero() {
+			t.Fatalf("check %d: %+v", i, info)
+		}
+	}
+	// The grant's full 250 is still there: 100 + 100 fit, the third does not.
+	for i := 0; i < 2; i++ {
+		if _, err := p.Authorize(who, req); err != nil {
+			t.Fatalf("authorize %d after checks: %v", i, err)
+		}
+	}
+	if info, err := p.Check(who, req); err != nil || info.Remaining != 50 {
+		t.Fatalf("remaining after 200 spent: %+v %v", info, err)
+	}
+	if _, err := p.Authorize(who, req); reason(err) != ReasonVolume {
+		t.Fatalf("volume: %s", reason(err))
+	}
+	// The window rolls over and the remaining count with it.
+	now = now.Add(time.Hour + time.Second)
+	if info, err := p.Check(who, req); err != nil || info.Remaining != 250 {
+		t.Fatalf("remaining after the window: %+v %v", info, err)
+	}
+}
+
+func TestCheckRefusesAsAuthorizeDoes(t *testing.T) {
+	now := time.Now()
+	g := baseGrant()
+	g["approved_by"] = []string{"alice", "Alice", "payments/recon", "bob"}
+	p, err := loadPolicy(t, []map[string]any{g}, Options{RequireCDE: true, RequireRate: true,
+		Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := Identity{Subject: "payments/recon"}
+	col := "raw.card_txn.card_number"
+	info, err := p.Check(who, Request{Purpose: "chargeback", Column: col, Class: "pci"})
+	if err != nil || len(info.Approvers) != 2 {
+		t.Fatalf("approvers (distinct, not the principal): %+v %v", info, err)
+	}
+	cases := []struct {
+		name string
+		id   Identity
+		req  Request
+		want string
+	}{
+		{"no grant", Identity{Subject: "someone/else"}, Request{Purpose: "chargeback", Column: col, Class: "pci"}, ReasonNoGrant},
+		{"purpose", who, Request{Purpose: "marketing", Column: col, Class: "pci"}, ReasonPurpose},
+		{"column", who, Request{Purpose: "chargeback", Column: "raw.card_txn.cvv", Class: "pci"}, ReasonColumn},
+		{"class", who, Request{Purpose: "chargeback", Column: col, Class: "pii"}, ReasonClass},
+		{"bound purpose", Identity{Subject: "payments/recon", Purpose: "fraud"},
+			Request{Purpose: "chargeback", Column: col, Class: "pci"}, ReasonPurpose},
+		{"malformed", who, Request{Column: col, Class: "pci"}, ReasonMalformed},
+	}
+	for _, c := range cases {
+		info, err := p.Check(c.id, c.req)
+		if reason(err) != c.want || info != nil {
+			t.Errorf("%s: got %s %+v, want %s", c.name, reason(err), info, c.want)
+		}
+		if _, aerr := p.Authorize(c.id, c.req); reason(aerr) != reason(err) {
+			t.Errorf("%s: Check says %s, Authorize says %s", c.name, reason(err), reason(aerr))
+		}
+	}
+	// A bound purpose that matches is allowed.
+	if _, err := p.Check(Identity{Subject: "payments/recon", Purpose: "chargeback"},
+		Request{Purpose: "chargeback", Column: col, Class: "pci"}); err != nil {
+		t.Errorf("bound purpose matching: %v", err)
+	}
+	now = now.Add(48 * time.Hour)
+	var r *Refusal
+	if _, err := p.Check(who, Request{Purpose: "chargeback", Column: col, Class: "pci"}); !errors.As(err, &r) ||
+		r.Reason != ReasonExpired || r.Grant != "recon" {
+		t.Fatalf("expired: %v", err)
+	}
+}
+
+func TestBulkAboveCountsPerRun(t *testing.T) {
+	now := time.Now()
+	g := baseGrant()
+	g["max_rows"] = 10000
+	p, err := loadPolicyWith(t, map[string]any{"bulk_above": 150}, []map[string]any{g},
+		Options{RequireCDE: true, RequireRate: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.BulkAbove() != 150 {
+		t.Fatalf("bulk_above %d", p.BulkAbove())
+	}
+	req := func(rows int) Request {
+		return Request{Purpose: "chargeback", Column: "raw.card_txn.card_number", Class: "pci", Rows: rows, CountRun: true}
+	}
+	runA := Identity{Issuer: testIss, Subject: "payments/recon", RunID: "a", Expires: now.Add(10 * time.Minute)}
+	runB := Identity{Issuer: testIss, Subject: "payments/recon", RunID: "b", Expires: now.Add(10 * time.Minute)}
+	if _, err := p.Authorize(runA, req(100)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Authorize(runA, req(50)); err != nil {
+		t.Fatalf("up to the threshold: %v", err)
+	}
+	var r *Refusal
+	if _, err := p.Authorize(runA, req(1)); !errors.As(err, &r) || r.Reason != ReasonBulk ||
+		!strings.Contains(r.Detail, "above 150 per run") || !strings.Contains(r.Detail, "/v1/reveal/export") {
+		t.Fatalf("above the threshold: %v", err)
+	}
+	// Another run is counted on its own; the refusal spent nothing.
+	if _, err := p.Authorize(runB, req(100)); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	if info, _ := p.Check(runA, req(1)); info.Remaining != 10000-250 {
+		t.Fatalf("remaining %d, want %d", info.Remaining, 10000-250)
+	}
+	// Without run_id the token's jti names the run.
+	j1 := Identity{Issuer: testIss, Subject: "payments/recon", JTI: "j1", Expires: now.Add(10 * time.Minute)}
+	if _, err := p.Authorize(j1, req(100)); err != nil {
+		t.Fatalf("jti run: %v", err)
+	}
+	if _, err := p.Authorize(j1, req(100)); reason(err) != ReasonBulk {
+		t.Fatalf("jti run above: %s", reason(err))
+	}
+	// A route that does not count runs (Keyring's) is not held to it.
+	plain := req(100)
+	plain.CountRun = false
+	if _, err := p.Authorize(runA, plain); err != nil {
+		t.Fatalf("uncounted: %v", err)
+	}
+	// The count lives as long as the token: once it has expired, the entry
+	// is gone and a new token for the same run starts again.
+	now = now.Add(20 * time.Minute)
+	runA.Expires = now.Add(10 * time.Minute)
+	if _, err := p.Authorize(runA, req(100)); err != nil {
+		t.Fatalf("after the token expired: %v", err)
+	}
+}
+
+func TestBulkAboveDefaultsToTheExportThreshold(t *testing.T) {
+	p := mustPolicy(t, baseGrant())
+	if p.BulkAbove() != DefaultBulkAbove || DefaultBulkAbove != 10_000 {
+		t.Fatalf("bulk_above %d", p.BulkAbove())
+	}
+	if _, err := loadPolicyWith(t, map[string]any{"bulk_above": -1}, []map[string]any{baseGrant()},
+		Options{RequireCDE: true, RequireRate: true}); err == nil {
+		t.Fatal("negative bulk_above loaded")
+	}
+}
+
+func TestExportSkipsTheRequestCeilingRateAndRunButNotVolume(t *testing.T) {
+	now := time.Now()
+	g := baseGrant()
+	g["max_rows"] = 1000
+	g["rate_per_second"] = 1
+	g["burst"] = 1
+	g["approved_by"] = []string{"alice", "bob"}
+	unapproved := baseGrant()
+	unapproved["id"] = "solo"
+	unapproved["principal"] = "payments/solo"
+	unapproved["max_rows"] = 1000
+	p, err := loadPolicyWith(t, map[string]any{"bulk_above": 300}, []map[string]any{g, unapproved},
+		Options{RequireCDE: true, RequireRate: true, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := Identity{Subject: "payments/recon", RunID: "r", Expires: now.Add(time.Minute)}
+	exp := Request{Purpose: "chargeback", Column: "raw.card_txn.card_number", Class: "pci",
+		Rows: 600, Export: true, CountRun: true}
+	if g, err := p.Authorize(who, exp); err != nil || g != "recon" {
+		t.Fatalf("export above per-request, rate and bulk_above: %v %v", g, err)
+	}
+	if got := p.Approvers("recon"); len(got) != 2 {
+		t.Fatalf("approvers %v", got)
+	}
+	if _, err := p.Authorize(who, exp); reason(err) != ReasonVolume {
+		t.Fatalf("volume still bounds exports: %s", reason(err))
+	}
+	// Above bulk_above an export needs two approvers on the grant.
+	solo := Identity{Subject: "payments/solo"}
+	exp.Rows = 301
+	if _, err := p.Authorize(solo, exp); reason(err) != ReasonApproval {
+		t.Fatalf("unapproved export: %s", reason(err))
+	}
+	exp.Rows = 300
+	if _, err := p.Authorize(solo, exp); err != nil {
+		t.Fatalf("unapproved export at the threshold: %v", err)
 	}
 }

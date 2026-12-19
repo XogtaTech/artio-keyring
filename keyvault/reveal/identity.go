@@ -44,6 +44,8 @@ type Identity struct {
 	// Purpose is the artio_purpose claim. When set, a request must declare
 	// the same purpose: an orchestrator can pin a run to one purpose.
 	Purpose string
+	// JTI is the token's id, when present.
+	JTI     string
 	Expires time.Time
 }
 
@@ -166,6 +168,7 @@ type claims struct {
 	Job     string          `json:"job"`
 	Project string          `json:"project"`
 	Purpose string          `json:"artio_purpose"`
+	JTI     string          `json:"jti"`
 }
 
 // Verify checks a compact JWS and returns the identity it establishes. The
@@ -249,7 +252,7 @@ func (v *Verifier) Verify(token string) (Identity, error) {
 	}
 	return Identity{
 		Issuer: c.Iss, Subject: c.Sub, RunID: c.RunID, Job: job,
-		Purpose: c.Purpose, Expires: exp,
+		Purpose: c.Purpose, JTI: c.JTI, Expires: exp,
 	}, nil
 }
 

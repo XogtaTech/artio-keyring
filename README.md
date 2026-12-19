@@ -33,7 +33,7 @@ the [Artio data platform](https://github.com/xogtatech/artio).
 | Resolve index (in-memory or mapped file) | Implemented |
 | Read-only vault on a standby | Implemented; see the threat model for what it can read |
 | KEK rotation | Implemented: online, resumable, approved by a merged pull request |
-| Authorised reads for engines (`POST /v1/reveal/decrypt`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, expiry) instead of the shared token and capability; every request audited without values |
+| Authorised reads for engines (`POST /v1/reveal/decrypt`, `POST /v1/reveal/check`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, expiry) instead of the shared token and capability; a check answers whether a grant covers a request without charging it; every request audited without values |
 | HSM / cloud KMS custody of the KEKs | Not implemented. KEKs come from owner-only files (or, under `-allow-env-secrets`, the environment) |
 
 The current release is v1.3.1 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
@@ -189,11 +189,37 @@ lifetime; a bulk grant names two approvers. A refusal says which term failed
 `request-limit`, `volume`, `rate`). An erased subject is 410 and a subject the
 vault never protected is 404, with no values: nothing is returned in place of
 what cannot be read. Each request, allowed or refused, is one `"msg":"reveal"`
-line on the log with the principal, purpose, column, class, grant, run and
-query ids and counts, and never a subject or a value.
+line on the log with `op` (`decrypt` or `check`), the principal, purpose,
+column, class, grant, run and query ids and counts, and never a subject or a
+value.
+
+An engine can ask whether it holds a grant before it schedules a run:
+
+```
+POST /v1/reveal/check
+Authorization: Bearer <workload identity token>
+{ "purpose": "kyc-review", "column": "raw.customer.email", "class": "pii" }
+
+200 OK
+{ "allowed": true, "grant": "kyc-review-2026q4", "principal": "risk/kyc-review",
+  "purpose": "kyc-review", "column": "raw.customer.email", "class": "pii",
+  "not_after": "2027-01-01T00:00:00Z", "max_rows": 50000, "max_rows_per_request": 10000,
+  "remaining": 48000, "approvers": 0 }
+```
+
+It is routed beside `/v1/reveal/decrypt` when a reveal policy is loaded and
+takes the same identity token. It matches as a reveal does (the token's purpose
+binding, the principal, purpose, column, class and the grant's lifetime) and
+opens and charges nothing: no volume, no rate, no per-request ceiling.
+`remaining` is `max_rows` less what the current window has used; `approvers`
+counts the grant's distinct approvers other than its principal. A refusal is
+401 `identity`, 403 with `reason` and the closest `grant` (empty when the
+principal holds none), or 400 `malformed`; each check is one audit line with
+`op` `check`.
 
 The policy file has the same format as Artio Custody's gateway, so one file
-can serve both vaults; the design is
+can serve both vaults (Keyring accepts the gateway's `bulk_above` and does not
+apply it: the per-run limit is a rule about card numbers); the design is
 [artio-ingest ADR 0004](https://github.com/xogtatech/artio-ingest/blob/main/docs/adr/0004-the-reverse-path.md).
 
 ```json

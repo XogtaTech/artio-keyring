@@ -21,6 +21,12 @@ const DefaultDualApprovalAbove = 100_000
 // DefaultWindow is the volume window when a grant names none.
 const DefaultWindow = 24 * time.Hour
 
+// DefaultBulkAbove is how many values one run may reveal through Custody's
+// gateway before the rest must leave through the sealed export: the same
+// 10,000 rows above which vaultsvc's export needs two approvers. Keyring does
+// not apply it; bulk is a rule about card numbers.
+const DefaultBulkAbove = 10_000
+
 // Reason codes, carried on a refusal and on its audit line. They are the
 // caller's own grant's terms, so naming which one failed discloses nothing
 // the caller could not read in the grant file.
@@ -35,6 +41,22 @@ const (
 	ReasonVolume       = "volume"
 	ReasonRate         = "rate"
 	ReasonMalformed    = "malformed"
+	// ReasonBulk refuses a reveal that would take one run above the
+	// policy's bulk_above: card numbers in bulk leave only through the sealed
+	// export.
+	ReasonBulk = "bulk"
+	// ReasonApproval refuses an export above bulk_above whose grant names
+	// fewer than two approvers other than its principal.
+	ReasonApproval = "approval"
+)
+
+// Operations, carried on the audit line as op, so an auditor can tell the
+// reveal routes apart.
+const (
+	OpDetokenize = "detokenize"
+	OpDecrypt    = "decrypt"
+	OpExport     = "export"
+	OpCheck      = "check"
 )
 
 // ErrRefused is wrapped by every refusal; Refusal carries the reason.
@@ -85,7 +107,12 @@ type Grant struct {
 type File struct {
 	Issuers           []*Issuer `json:"issuers"`
 	DualApprovalAbove int64     `json:"dual_approval_above,omitempty"`
-	Grants            []*Grant  `json:"grants"`
+	// BulkAbove is how many values one run may reveal through Custody's
+	// gateway (POST /v1/reveal/detokenize) before the rest must go through
+	// the sealed export. Zero is DefaultBulkAbove. Keyring loads it and does
+	// not apply it.
+	BulkAbove int      `json:"bulk_above,omitempty"`
+	Grants    []*Grant `json:"grants"`
 }
 
 // Options are the vault's own requirements on its grants.
@@ -109,12 +136,23 @@ type Policy struct {
 	Verifier *Verifier
 
 	grants      map[string][]*Grant // by principal
+	byID        map[string]*Grant
 	dualAbove   int64
+	bulkAbove   int
 	now         func() time.Time
 	mu          sync.Mutex
-	used        map[string]*window // by grant id
-	buckets     map[string]*bucket // by grant id
+	used        map[string]*window   // by grant id
+	buckets     map[string]*bucket   // by grant id
+	runs        map[string]*runCount // by run, for bulk_above
+	lastSweep   time.Time
 	grantsTotal int
+}
+
+// runCount is what one run has revealed, kept until its identity token
+// expires.
+type runCount struct {
+	n       int
+	expires time.Time
 }
 
 type window struct {
@@ -167,10 +205,17 @@ func New(f *File, o Options) (*Policy, error) {
 	p := &Policy{
 		Verifier: ver, grants: map[string][]*Grant{}, now: now,
 		used: map[string]*window{}, buckets: map[string]*bucket{},
-		dualAbove: f.DualApprovalAbove,
+		runs: map[string]*runCount{}, byID: map[string]*Grant{},
+		dualAbove: f.DualApprovalAbove, bulkAbove: f.BulkAbove,
 	}
 	if p.dualAbove <= 0 {
 		p.dualAbove = DefaultDualApprovalAbove
+	}
+	if f.BulkAbove < 0 {
+		return nil, errors.New("reveal: bulk_above is negative")
+	}
+	if p.bulkAbove == 0 {
+		p.bulkAbove = DefaultBulkAbove
 	}
 	seen := map[string]bool{}
 	for _, g := range f.Grants {
@@ -181,6 +226,7 @@ func New(f *File, o Options) (*Policy, error) {
 			return nil, fmt.Errorf("reveal: grant %q listed twice", g.ID)
 		}
 		seen[g.ID] = true
+		p.byID[g.ID] = g
 		p.grants[g.Principal] = append(p.grants[g.Principal], g)
 		p.grantsTotal++
 	}
@@ -189,6 +235,36 @@ func New(f *File, o Options) (*Policy, error) {
 
 // Grants is how many grants the policy holds.
 func (p *Policy) Grants() int { return p.grantsTotal }
+
+// BulkAbove is the most values one run may reveal through Custody's gateway.
+func (p *Policy) BulkAbove() int { return p.bulkAbove }
+
+// Approvers returns a grant's distinct approvers other than its principal: the
+// approval record an export carries to vaultsvc. Nil for an unknown grant.
+func (p *Policy) Approvers(grantID string) []string {
+	g := p.byID[grantID]
+	if g == nil {
+		return nil
+	}
+	return g.approvers()
+}
+
+// approvers is approved_by without blanks, repeats (ignoring case) or the
+// principal itself: an approval the requester gives itself is not one.
+func (g *Grant) approvers() []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, a := range g.ApprovedBy {
+		a = strings.TrimSpace(a)
+		k := strings.ToLower(a)
+		if a == "" || strings.EqualFold(a, g.Principal) || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, a)
+	}
+	return out
+}
 
 func (g *Grant) validate(o Options, dualAbove int64) error {
 	bad := func(format string, a ...any) error {
@@ -263,15 +339,7 @@ func (g *Grant) validate(o Options, dualAbove int64) error {
 	// Bulk needs two people who are not the requester. The grant file is the
 	// approval record, and the review of the change to it is the approval.
 	if g.MaxRows > dualAbove {
-		distinct := map[string]bool{}
-		for _, a := range g.ApprovedBy {
-			a = strings.TrimSpace(a)
-			if a == "" || strings.EqualFold(a, g.Principal) {
-				continue
-			}
-			distinct[strings.ToLower(a)] = true
-		}
-		if len(distinct) < 2 {
+		if len(g.approvers()) < 2 {
 			return bad("reveals up to %d values per window, above %d, and needs two approvers other than the principal",
 				g.MaxRows, dualAbove)
 		}
@@ -285,22 +353,101 @@ type Request struct {
 	Column  string
 	Class   string
 	Rows    int
+	// CountRun applies the policy's bulk_above to the identity's run: the
+	// values every request of one run has revealed, together, may not exceed
+	// it. Custody's gateway sets it on /v1/reveal/detokenize.
+	CountRun bool
+	// Export is a sealed bulk export: one request by design, bounded by the
+	// grant's volume and its approvals rather than by the per-request
+	// ceiling, the rate or bulk_above. Above bulk_above the grant must name
+	// two approvers other than its principal.
+	Export bool
+}
+
+// GrantInfo is what Check reports about the grant that matches.
+type GrantInfo struct {
+	ID                string
+	Principal         string
+	NotAfter          time.Time
+	MaxRows           int64
+	MaxRowsPerRequest int
+	// Remaining is MaxRows less what the current window has used.
+	Remaining int64
+	// Approvers are the grant's distinct approvers other than its principal.
+	Approvers []string
+}
+
+// Check answers whether a grant covers the identity and the request, by the
+// same matching as Authorize (purpose binding, principal, purpose, column,
+// class and lifetime), without charging anything and without the
+// per-request, volume, rate or per-run checks: it asks whether there is a
+// grant, not whether this request may spend it. On no match it returns the
+// same *Refusal Authorize would for the closest grant.
+func (p *Policy) Check(id Identity, r Request) (*GrantInfo, error) {
+	if ref := p.precheck(id, r); ref != nil {
+		return nil, ref
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var best *Refusal
+	bestStage := -1
+	for _, g := range p.grants[id.Subject] {
+		stage, ref := p.match(g, r, now)
+		if ref == nil {
+			info := &GrantInfo{
+				ID: g.ID, Principal: g.Principal, NotAfter: g.notAfter,
+				MaxRows: g.MaxRows, MaxRowsPerRequest: g.MaxRowsPerRequest,
+				Remaining: g.MaxRows - p.usedNow(g, now), Approvers: g.approvers(),
+			}
+			if info.Remaining < 0 {
+				info.Remaining = 0
+			}
+			return info, nil
+		}
+		if stage > bestStage {
+			best, bestStage = ref, stage
+		}
+	}
+	return nil, best
+}
+
+// CheckAnswer is the body of a 200 from POST /v1/reveal/check, the same on
+// both vaults.
+func CheckAnswer(info *GrantInfo, purpose, column, class string) map[string]any {
+	return map[string]any{
+		"allowed": true, "grant": info.ID, "principal": info.Principal,
+		"purpose": purpose, "column": column, "class": class,
+		"not_after":            info.NotAfter.UTC().Format(time.RFC3339),
+		"max_rows":             info.MaxRows,
+		"max_rows_per_request": info.MaxRowsPerRequest,
+		"remaining":            info.Remaining,
+		"approvers":            len(info.Approvers),
+	}
+}
+
+// precheck is what Check and Authorize refuse before looking at grants.
+func (p *Policy) precheck(id Identity, r Request) *Refusal {
+	if !purposeRE.MatchString(r.Purpose) || r.Column == "" || !classRE.MatchString(r.Class) {
+		return &Refusal{Reason: ReasonMalformed, Detail: "purpose, column and class are required"}
+	}
+	if id.Purpose != "" && id.Purpose != r.Purpose {
+		return &Refusal{Reason: ReasonPurpose, Detail: "the identity token is bound to another purpose"}
+	}
+	if len(p.grants[id.Subject]) == 0 {
+		return &Refusal{Reason: ReasonNoGrant}
+	}
+	return nil
 }
 
 // Authorize finds a grant for the identity and the request, and charges the
 // rows against its volume and rate. It returns the grant's id, or a
 // *Refusal.
 func (p *Policy) Authorize(id Identity, r Request) (string, error) {
-	if !purposeRE.MatchString(r.Purpose) || r.Column == "" || !classRE.MatchString(r.Class) {
-		return "", &Refusal{Reason: ReasonMalformed, Detail: "purpose, column and class are required"}
-	}
-	if id.Purpose != "" && id.Purpose != r.Purpose {
-		return "", &Refusal{Reason: ReasonPurpose, Detail: "the identity token is bound to another purpose"}
+	if ref := p.precheck(id, r); ref != nil {
+		return "", ref
 	}
 	grants := p.grants[id.Subject]
-	if len(grants) == 0 {
-		return "", &Refusal{Reason: ReasonNoGrant}
-	}
 	now := p.now()
 
 	p.mu.Lock()
@@ -314,7 +461,16 @@ func (p *Policy) Authorize(id Identity, r Request) (string, error) {
 	for _, g := range grants {
 		stage, ref := p.check(g, r, now)
 		if ref == nil {
-			p.charge(g, r.Rows, now)
+			// The run's count is the identity's, not the grant's, so it
+			// is checked once a grant allows the request, and a refusal
+			// here is final.
+			if r.CountRun && !r.Export {
+				if ref := p.chargeRun(id, r.Rows, now); ref != nil {
+					ref.Grant = g.ID
+					return "", ref
+				}
+			}
+			p.charge(g, r, now)
 			return g.ID, nil
 		}
 		if stage > bestStage {
@@ -324,8 +480,9 @@ func (p *Policy) Authorize(id Identity, r Request) (string, error) {
 	return "", best
 }
 
-// check evaluates one grant in order, returning how far it got.
-func (p *Policy) check(g *Grant, r Request, now time.Time) (int, *Refusal) {
+// match is the part of a grant's terms that says whether it covers the
+// request at all: purpose, column, class and lifetime.
+func (p *Policy) match(g *Grant, r Request, now time.Time) (int, *Refusal) {
 	if !contains(g.Purposes, r.Purpose) {
 		return 0, &Refusal{Reason: ReasonPurpose, Grant: g.ID}
 	}
@@ -338,23 +495,37 @@ func (p *Policy) check(g *Grant, r Request, now time.Time) (int, *Refusal) {
 	if now.After(g.notAfter) || (!g.notBefore.IsZero() && now.Before(g.notBefore)) {
 		return 3, &Refusal{Reason: ReasonExpired, Grant: g.ID}
 	}
-	if r.Rows > g.MaxRowsPerRequest {
+	return 4, nil
+}
+
+// usedNow is what the grant's current window has revealed.
+func (p *Policy) usedNow(g *Grant, now time.Time) int64 {
+	w := p.used[g.ID]
+	if w == nil || now.Sub(w.start) >= g.window {
+		return 0
+	}
+	return w.n
+}
+
+// check evaluates one grant in order, returning how far it got.
+func (p *Policy) check(g *Grant, r Request, now time.Time) (int, *Refusal) {
+	if stage, ref := p.match(g, r, now); ref != nil {
+		return stage, ref
+	}
+	if r.Export {
+		if r.Rows > p.bulkAbove && len(g.approvers()) < 2 {
+			return 4, &Refusal{Reason: ReasonApproval, Grant: g.ID,
+				Detail: fmt.Sprintf("export requires two approvers on the grant above %d rows", p.bulkAbove)}
+		}
+	} else if r.Rows > g.MaxRowsPerRequest {
 		return 4, &Refusal{Reason: ReasonRequestLimit, Grant: g.ID,
 			Detail: fmt.Sprintf("%d values requested, the grant allows %d per request", r.Rows, g.MaxRowsPerRequest)}
 	}
-	w := p.used[g.ID]
-	if w != nil && now.Sub(w.start) >= g.window {
-		w = nil
-	}
-	used := int64(0)
-	if w != nil {
-		used = w.n
-	}
-	if used+int64(r.Rows) > g.MaxRows {
+	if p.usedNow(g, now)+int64(r.Rows) > g.MaxRows {
 		return 5, &Refusal{Reason: ReasonVolume, Grant: g.ID,
 			Detail: fmt.Sprintf("the grant's %d values per %s are spent", g.MaxRows, g.window)}
 	}
-	if g.RatePerSecond > 0 {
+	if g.RatePerSecond > 0 && !r.Export {
 		b := p.bucketFor(g, now)
 		if b.tokens < float64(r.Rows) {
 			burst := p.burst(g)
@@ -390,16 +561,63 @@ func (p *Policy) bucketFor(g *Grant, now time.Time) *bucket {
 	return b
 }
 
-func (p *Policy) charge(g *Grant, rows int, now time.Time) {
+func (p *Policy) charge(g *Grant, r Request, now time.Time) {
 	w := p.used[g.ID]
 	if w == nil || now.Sub(w.start) >= g.window {
 		w = &window{start: now}
 		p.used[g.ID] = w
 	}
-	w.n += int64(rows)
-	if g.RatePerSecond > 0 {
-		p.buckets[g.ID].tokens -= float64(rows)
+	w.n += int64(r.Rows)
+	if g.RatePerSecond > 0 && !r.Export {
+		p.buckets[g.ID].tokens -= float64(r.Rows)
 	}
+}
+
+// runKey names the run an identity belongs to: Orchestra's run_id, else the
+// token's jti, else the subject. The issuer is part of the key so two issuers
+// cannot share a run.
+func runKey(id Identity) string {
+	switch {
+	case id.RunID != "":
+		return id.Issuer + "\x00run\x00" + id.RunID
+	case id.JTI != "":
+		return id.Issuer + "\x00jti\x00" + id.JTI
+	default:
+		return id.Issuer + "\x00sub\x00" + id.Subject
+	}
+}
+
+// chargeRun adds rows to the run's count, or refuses when they would take it
+// above bulk_above. An entry lives until the identity token expires, so a
+// run's count lasts as long as anything can present it. Called under p.mu.
+func (p *Policy) chargeRun(id Identity, rows int, now time.Time) *Refusal {
+	if now.Sub(p.lastSweep) >= time.Minute {
+		for k, rc := range p.runs {
+			if now.After(rc.expires) {
+				delete(p.runs, k)
+			}
+		}
+		p.lastSweep = now
+	}
+	exp := id.Expires.Add(MaxSkew)
+	if id.Expires.IsZero() {
+		exp = now.Add(DefaultWindow)
+	}
+	k := runKey(id)
+	rc := p.runs[k]
+	if rc == nil || now.After(rc.expires) {
+		rc = &runCount{}
+		p.runs[k] = rc
+	}
+	if rc.n+rows > p.bulkAbove {
+		return &Refusal{Reason: ReasonBulk, Detail: fmt.Sprintf(
+			"card numbers above %d per run leave only through the sealed export (POST /v1/reveal/export)", p.bulkAbove)}
+	}
+	rc.n += rows
+	if exp.After(rc.expires) {
+		rc.expires = exp
+	}
+	return nil
 }
 
 func contains(list []string, s string) bool {

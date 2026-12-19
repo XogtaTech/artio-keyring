@@ -22,6 +22,16 @@ Earlier releases are described on the GitHub releases page.
   and counts, never a subject or a value. The policy format is shared with
   Artio Custody's gateway (`keyvault/reveal`); the design is artio-ingest
   ADR 0004.
+- `POST /v1/reveal/check`, routed beside `/v1/reveal/decrypt` when a reveal
+  policy is loaded: under the same workload identity token,
+  `{"purpose","column","class"}` is answered with the matching grant's id,
+  principal, `not_after`, `max_rows`, `max_rows_per_request`, `remaining`
+  (volume left in the current window) and `approvers` (distinct, not the
+  principal). It matches as a reveal does and opens and charges nothing; a
+  refusal is the same 401/403/400 with `reason` and the closest `grant`.
+- Reveal audit lines carry `op` (`decrypt` or `check`). The shared policy
+  format gains Custody's optional `bulk_above`, which Keyring accepts and
+  does not apply.
 
 ## v1.3.1
 
