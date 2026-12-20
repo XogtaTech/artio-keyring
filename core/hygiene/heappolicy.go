@@ -98,7 +98,7 @@ func ApplyHeapPolicy(locked bool) HeapPolicy {
 	return h
 }
 
-func readFile(name string) ([]byte, error) { return os.ReadFile(name) } // #nosec G304 -- the path comes from the operator's flags, environment or configuration
+func readFile(name string) ([]byte, error) { return os.ReadFile(name) } // #nosec G304 -- called only with the fixed cgroup memory-limit paths in cgroupLimitFiles
 
 // heapPolicy is ApplyHeapPolicy without the side effects, for tests.
 func heapPolicy(locked bool, getenv func(string) string, read func(string) ([]byte, error)) HeapPolicy {

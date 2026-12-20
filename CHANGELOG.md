@@ -5,6 +5,15 @@ Earlier releases are described on the GitHub releases page.
 ## Unreleased
 
 ### Fixed
+- An index build no longer corrupts the dataset table when a dataset name is
+  longer than 65,535 bytes. Each name is stored after a 16-bit length, which
+  wrapped, so a reader parsed the rest of the name as further datasets.
+  `shardidx.Writer.SetDatasets` now refuses such a name, and the index build
+  leaves that dataset out of the sighting bitmap, as it does a 65th dataset:
+  its sightings are answered from the delta and the database instead.
+- Each static-analysis suppression now states what bounds the value or why
+  the input is trusted on that specific line, replacing reasons shared across
+  unrelated lines.
 - An index file whose header claims more entries, or a keyed section larger,
   than the file holds is refused at open with an error. The bounds were
   computed by multiplying the counts read from the file, so a crafted count

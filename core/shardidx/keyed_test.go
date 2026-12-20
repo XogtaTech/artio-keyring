@@ -337,3 +337,20 @@ func TestKeyedFileSizeOpenAndBuildRate(t *testing.T) {
 		t.Errorf("%.2f bytes per subject, want about 100", perSubject)
 	}
 }
+
+// A dataset name longer than the table's 16-bit length field is refused rather
+// than written with a wrapped length, which corrupted the table: the reader
+// then parsed the name's tail as further datasets.
+func TestSetDatasetsRefusesANameTheTableCannotHold(t *testing.T) {
+	w, err := Create(filepath.Join(t.TempDir(), "idx"), [16]byte{7}, 12345)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.SetDatasets([]string{"orders", string(bytes.Repeat([]byte("d"), MaxDatasetName))}); err != nil {
+		t.Fatalf("a name of exactly MaxDatasetName bytes was refused: %v", err)
+	}
+	if err := w.SetDatasets([]string{"orders", string(bytes.Repeat([]byte("d"), MaxDatasetName+1))}); err == nil {
+		t.Fatal("a dataset name longer than MaxDatasetName was accepted")
+	}
+}

@@ -18,7 +18,7 @@ import (
 )
 
 var testKey = func() *rsa.PrivateKey {
-	k, err := rsa.GenerateKey(rand.Reader, 2048) // nosemgrep: go.lang.security.audit.crypto.use_of_weak_rsa_key.use-of-weak-rsa-key -- test code
+	k, err := rsa.GenerateKey(rand.Reader, 2048) // nosemgrep: go.lang.security.audit.crypto.use_of_weak_rsa_key.use-of-weak-rsa-key -- test only: a throwaway RS256 signing key for the test's tokens; 2048 bits is RS256's minimum
 	if err != nil {
 		panic(err)
 	}

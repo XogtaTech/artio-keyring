@@ -32,7 +32,8 @@ import (
 // more has sightings in the rest that the file does not carry; the first batch
 // for such a subject and dataset goes to the anti-join, which finds the row
 // already there, and the delta remembers it from then on. Slower for those
-// datasets, never wrong.
+// datasets, never wrong. A dataset whose name is longer than the file's table
+// can hold (shardidx.MaxDatasetName) is left out the same way.
 //
 // Written to a temporary name and renamed, so a process that dies partway
 // leaves the previous index in place rather than a truncated one. A reader that
@@ -120,7 +121,7 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 		for _, d := range seen {
 			b, ok := bitOf[d]
 			if !ok {
-				if len(datasets) == shardidx.MaxDatasets {
+				if len(datasets) == shardidx.MaxDatasets || len(d) > shardidx.MaxDatasetName {
 					continue
 				}
 				b = len(datasets)

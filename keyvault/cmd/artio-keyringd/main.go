@@ -76,7 +76,7 @@ const (
 	// The credential for reaching the vault at all. Unset refuses every data
 	// endpoint, encrypt included; api.Options.APIToken says why writing is not
 	// the harmless direction it looks like.
-	APITokenEnv = "ARTIO_KEYRING_API_TOKEN" // #nosec G101 -- an environment variable, capability or path name, not a credential
+	APITokenEnv = "ARTIO_KEYRING_API_TOKEN" // #nosec G101 -- the name of the environment variable that holds the API token, not the token
 
 	DSNEnv = "ARTIO_KEYRING_DSN"
 
@@ -521,7 +521,7 @@ func serverTLS(clientCA string) (*tls.Config, error) {
 	if clientCA == "" {
 		return cfg, nil
 	}
-	pem, err := os.ReadFile(clientCA) // #nosec G304 -- the path comes from the operator's flags, environment or configuration
+	pem, err := os.ReadFile(clientCA) // #nosec G304 -- the path is artio-keyringd's -client-ca flag
 	if err != nil {
 		return nil, fmt.Errorf("reading client CA: %w", err)
 	}

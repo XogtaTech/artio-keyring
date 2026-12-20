@@ -145,6 +145,10 @@ const (
 	// the file and are answered by the caller's delta and the database.
 	MaxDatasets = 64
 
+	// MaxDatasetName is the longest dataset name, in bytes, the dataset table
+	// can hold: each name is stored after a 16-bit length.
+	MaxDatasetName = 1<<16 - 1
+
 	// KeyedSparseStride is how many records one sparse prefix spans. Smaller
 	// than SparseStride because a record is four times wider, and because the
 	// sparse prefixes live in the file rather than the heap: 8 bytes per 256
