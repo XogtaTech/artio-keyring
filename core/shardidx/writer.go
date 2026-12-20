@@ -102,7 +102,7 @@ func (w *Writer) Add(e Entry) error {
 			return err
 		}
 		_, err := w.buf.Write(b)
-		w.offset += uint64(n + len(b)) // #nosec G115 -- index writer and reader offsets, bounded by the file size checked at open
+		w.offset += uint64(n + len(b)) // #nosec G115 -- n and len(b) are non-negative lengths
 		return err
 	}
 	start := w.offset
@@ -167,7 +167,7 @@ func (w *Writer) Close() error {
 	if err != nil {
 		return fmt.Errorf("shardidx: blob length: %w", err)
 	}
-	if _, err := w.writeKeyed(out, bw, blobStart+uint64(blobLen), hdr); err != nil { // #nosec G115 -- index writer and reader offsets, bounded by the file size checked at open
+	if _, err := w.writeKeyed(out, bw, blobStart+uint64(blobLen), hdr); err != nil { // #nosec G115 -- blobLen is the temp file's position from Seek, non-negative when err is nil
 		return fmt.Errorf("shardidx: keyed section: %w", err)
 	}
 	if err := bw.Flush(); err != nil {

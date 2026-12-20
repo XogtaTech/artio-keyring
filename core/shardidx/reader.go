@@ -55,7 +55,7 @@ func open(path string, rw bool) (*Reader, error) {
 	if rw {
 		flag = os.O_RDWR
 	}
-	f, err := os.OpenFile(path, flag, 0) // #nosec G304 -- the path comes from the operator's flags, environment or configuration
+	f, err := os.OpenFile(path, flag, 0) // #nosec G304 -- the path is artio-keyringd's -index flag (UseMappedIndex), the file it built with BuildIndex
 	if err != nil {
 		return nil, fmt.Errorf("shardidx: open: %w", err)
 	}
