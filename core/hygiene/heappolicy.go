@@ -98,7 +98,7 @@ func ApplyHeapPolicy(locked bool) HeapPolicy {
 	return h
 }
 
-func readFile(name string) ([]byte, error) { return os.ReadFile(name) }
+func readFile(name string) ([]byte, error) { return os.ReadFile(name) } // #nosec G304 -- the path comes from the operator's flags, environment or configuration
 
 // heapPolicy is ApplyHeapPolicy without the side effects, for tests.
 func heapPolicy(locked bool, getenv func(string) string, read func(string) ([]byte, error)) HeapPolicy {

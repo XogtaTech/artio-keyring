@@ -39,7 +39,7 @@ const (
 	CapabilityEnv = "ARTIO_KEYRING_RESTRICTED_CAPABILITY"
 	// The bearer every data endpoint requires, the same value artio-keyringd
 	// reads. Identity operations need it as well as the capability.
-	APITokenEnv = "ARTIO_KEYRING_API_TOKEN"
+	APITokenEnv = "ARTIO_KEYRING_API_TOKEN" // #nosec G101 -- an environment variable, capability or path name, not a credential
 )
 
 func main() {
@@ -353,7 +353,7 @@ func writeEvidence(dir, verb, subject string, body map[string]any) (string, erro
 		time.Now().UTC().Format("20060102T150405.000Z"))
 	path := filepath.Join(dir, name)
 
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640) // #nosec G302 G304 -- the backup is 0640 by design, readable by the operator's backup group; the path comes from the operator's flags, environment or configuration
 	if err != nil {
 		return "", err
 	}
