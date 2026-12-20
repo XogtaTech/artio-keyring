@@ -2,6 +2,22 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## Unreleased
+
+### Fixed
+- An index file whose header claims more entries, or a keyed section larger,
+  than the file holds is refused at open with an error. The bounds were
+  computed by multiplying the counts read from the file, so a crafted count
+  could wrap the sum past the truncation check and panic the reader building
+  its sparse index (version 1 files, which carry no header checksum) or
+  slicing the keyed section (a wrapped keyed-section offset). They are now
+  checked by division against the file size. A fuzz target (`FuzzOpen`)
+  covers `shardidx.Open`.
+- Static-analysis findings that are not defects (gosec, Semgrep, Checkov,
+  hadolint, ShellCheck) carry an inline suppression stating why, one per
+  finding; `deploy/Dockerfile` records why the scratch image has no
+  `HEALTHCHECK`.
+
 ## v1.4.0
 
 ### Added

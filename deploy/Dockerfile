@@ -43,9 +43,16 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
 # A CA bundle for Postgres TLS. Copied from the builder rather than installed at
 # runtime, because the runtime has no package manager.
 FROM alpine:3 AS certs
+# Only the CA bundle leaves this stage; the current ca-certificates of the
+# Alpine release is what is wanted, and Alpine drops superseded versions, so a
+# pin would break the build at the next CA update.
+# hadolint ignore=DL3018
 RUN apk add --no-cache ca-certificates
 
 FROM scratch
+# The runtime is scratch: there is no shell or probe binary for a HEALTHCHECK
+# to run. Kubernetes probes the service's /live and /ready endpoints instead.
+# checkov:skip=CKV_DOCKER_2: scratch image with no probe binary; liveness and readiness are Kubernetes probes
 COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /out/artio-keyringd /artio-keyringd
 

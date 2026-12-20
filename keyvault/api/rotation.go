@@ -88,7 +88,7 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 	if max <= 0 || max > maxRowsPerCall {
 		max = maxRowsPerCall
 	}
-	progress, err := s.store.Rotate(r.Context(), req.From, req.Authorization, req.Batch, max, nil)
+	progress, err := s.store.Rotate(r.Context(), req.From, req.Authorization, req.Batch, max, nil) // nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable -- the error is checked before the result is used
 	if err != nil {
 		// A refusal here is nearly always an approval that does not carry, and
 		// the message says which rule failed. Reported as 403 rather than 400:

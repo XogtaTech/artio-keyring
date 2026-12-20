@@ -174,7 +174,7 @@ var (
 // against the policy file's directory. Any defect is a startup error: a grant
 // the vault half-understands is worse than none.
 func Load(path string, o Options) (*Policy, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- the path comes from the operator's flags, environment or configuration
 	if err != nil {
 		return nil, fmt.Errorf("reveal: policy: %w", err)
 	}

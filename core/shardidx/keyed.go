@@ -99,7 +99,7 @@ func encodeRecord(dst []byte, hash [HashLen]byte, r KeyedRecord) error {
 	copy(dst[:HashLen], hash[:])
 	binary.LittleEndian.PutUint64(dst[recBitmap:], r.Sighted)
 	copy(dst[recKeyID:], kid[:])
-	dst[recCTLen] = byte(len(r.CT))
+	dst[recCTLen] = byte(len(r.CT)) // #nosec G115 -- length of an in-memory buffer, bounded well below the target width
 	copy(dst[recCT:], r.CT)
 	dst[recVersion] = byte(r.Version)
 	dst[recFlags] = flagLive
@@ -176,10 +176,10 @@ func (w *Writer) writeKeyed(out *os.File, bw io.Writer, pos uint64, hdr []byte) 
 
 	var tables bytes.Buffer
 	var u16 [2]byte
-	binary.LittleEndian.PutUint16(u16[:], uint16(len(w.datasets)))
+	binary.LittleEndian.PutUint16(u16[:], uint16(len(w.datasets))) // #nosec G115 -- length of an in-memory buffer, bounded well below the target width
 	tables.Write(u16[:])
 	for _, d := range w.datasets {
-		binary.LittleEndian.PutUint16(u16[:], uint16(len(d)))
+		binary.LittleEndian.PutUint16(u16[:], uint16(len(d))) // #nosec G115 -- length of an in-memory buffer, bounded well below the target width
 		tables.Write(u16[:])
 		tables.WriteString(d)
 	}
@@ -188,13 +188,13 @@ func (w *Writer) writeKeyed(out *os.File, bw io.Writer, pos uint64, hdr []byte) 
 	}
 
 	nSparse := (w.keyed + KeyedSparseStride - 1) / KeyedSparseStride
-	sparseOff := keyedOff + keyedHeaderLen + uint64(tables.Len())
-	recordsOff := sparseOff + uint64(nSparse)*8
+	sparseOff := keyedOff + keyedHeaderLen + uint64(tables.Len()) // #nosec G115 -- length of an in-memory buffer, bounded well below the target width
+	recordsOff := sparseOff + uint64(nSparse)*8                   // #nosec G115 -- index writer and reader offsets, bounded by the file size checked at open
 
 	kh := make([]byte, keyedHeaderLen)
-	binary.LittleEndian.PutUint64(kh[0:8], uint64(w.keyed))
+	binary.LittleEndian.PutUint64(kh[0:8], uint64(w.keyed)) // #nosec G115 -- index writer and reader offsets, bounded by the file size checked at open
 	binary.LittleEndian.PutUint64(kh[8:16], recordsOff)
-	binary.LittleEndian.PutUint32(kh[16:20], uint32(tables.Len()))
+	binary.LittleEndian.PutUint32(kh[16:20], uint32(tables.Len())) // #nosec G115 -- length of an in-memory buffer, bounded well below the target width
 	bw.Write(kh)
 	bw.Write(tables.Bytes())
 	// Sparse prefixes are not known until the records are sorted; reserve them
@@ -243,13 +243,13 @@ func (w *Writer) writeKeyed(out *os.File, bw io.Writer, pos uint64, hdr []byte) 
 			return 0, err
 		}
 	}
-	if _, err := out.WriteAt(sparse, int64(sparseOff)); err != nil {
+	if _, err := out.WriteAt(sparse, int64(sparseOff)); err != nil { // #nosec G115 -- index writer and reader offsets, bounded by the file size checked at open
 		return 0, fmt.Errorf("shardidx: sparse: %w", err)
 	}
 	// The header CRC: the fixed header up to the CRC field, then everything
 	// from the keyed header to the first record.
 	region := make([]byte, recordsOff-keyedOff)
-	if _, err := out.ReadAt(region, int64(keyedOff)); err != nil {
+	if _, err := out.ReadAt(region, int64(keyedOff)); err != nil { // #nosec G115 -- index writer and reader offsets, bounded by the file size checked at open
 		return 0, fmt.Errorf("shardidx: reading back tables: %w", err)
 	}
 	binary.LittleEndian.PutUint64(hdr[48:56], keyedOff)
@@ -285,17 +285,27 @@ func (r *Reader) openKeyed() error {
 	if off == 0 {
 		return errors.New("shardidx: version 2 file with no keyed section")
 	}
-	if off+keyedHeaderLen > uint64(len(d)) {
+	size := uint64(len(d))
+	// Every value below comes from the file, so each bound is checked by
+	// subtraction or division against size: a crafted offset or count must
+	// not wrap a sum past the check and panic on the slice that follows.
+	if off > size || size-off < keyedHeaderLen {
 		return errors.New("shardidx: keyed section is truncated")
 	}
 	k := &keyedView{off: off}
-	k.count = int(binary.LittleEndian.Uint64(d[off : off+8]))
+	count := binary.LittleEndian.Uint64(d[off : off+8])
 	k.records = binary.LittleEndian.Uint64(d[off+8 : off+16])
 	tablesLen := uint64(binary.LittleEndian.Uint32(d[off+16 : off+20]))
-	k.sparse = off + keyedHeaderLen + tablesLen
+	if tablesLen > size-off-keyedHeaderLen {
+		return errors.New("shardidx: keyed section is truncated or inconsistent")
+	}
+	k.sparse = off + keyedHeaderLen + tablesLen // at most size
+	if k.records < k.sparse || k.records > size || count > (size-k.records)/KeyedRecordLen {
+		return errors.New("shardidx: keyed section is truncated or inconsistent")
+	}
+	k.count = int(count) // #nosec G115 -- bounded by size/KeyedRecordLen above
 	k.nSparse = (k.count + KeyedSparseStride - 1) / KeyedSparseStride
-	if k.sparse+uint64(k.nSparse)*8 != k.records ||
-		k.records+uint64(k.count)*KeyedRecordLen > uint64(len(d)) {
+	if k.sparse+uint64(k.nSparse)*8 != k.records { // #nosec G115 -- nSparse is non-negative and at most count
 		return errors.New("shardidx: keyed section is truncated or inconsistent")
 	}
 	want := binary.LittleEndian.Uint32(d[56:60])
@@ -327,7 +337,7 @@ func (r *Reader) openKeyed() error {
 }
 
 func (r *Reader) recordAt(i int) []byte {
-	off := r.keyed.records + uint64(i)*KeyedRecordLen
+	off := r.keyed.records + uint64(i)*KeyedRecordLen // #nosec G115 -- index writer and reader offsets, bounded by the file size checked at open
 	return r.data[off : off+KeyedRecordLen]
 }
 
@@ -341,7 +351,7 @@ func (r *Reader) findKeyed(subject string) (int, [HashLen]byte) {
 	}
 	wp := binary.BigEndian.Uint64(want[:8])
 	prefix := func(i int) uint64 {
-		return binary.BigEndian.Uint64(r.data[k.sparse+uint64(i)*8:])
+		return binary.BigEndian.Uint64(r.data[k.sparse+uint64(i)*8:]) // #nosec G115 -- index writer and reader offsets, bounded by the file size checked at open
 	}
 	// jLow: first stride whose first prefix is >= wp; j: first strictly > wp.
 	jLow := sort.Search(k.nSparse, func(i int) bool { return prefix(i) >= wp })
@@ -452,7 +462,7 @@ func (r *Reader) Rewrap(subject string, version int, ct []byte) (bool, error) {
 	for j := recCT; j < recCT+MaxWrappedLen; j++ {
 		cur[j] = 0
 	}
-	cur[recCTLen] = byte(len(ct))
+	cur[recCTLen] = byte(len(ct)) // #nosec G115 -- length of an in-memory buffer, bounded well below the target width
 	copy(cur[recCT:], ct)
 	cur[recVersion] = byte(version)
 	sealRecord(cur)
@@ -460,7 +470,7 @@ func (r *Reader) Rewrap(subject string, version int, ct []byte) (bool, error) {
 }
 
 func (r *Reader) patch(i, from int, b []byte) error {
-	off := int64(r.keyed.records) + int64(i)*KeyedRecordLen + int64(from)
+	off := int64(r.keyed.records) + int64(i)*KeyedRecordLen + int64(from) // #nosec G115 -- index writer and reader offsets, bounded by the file size checked at open
 	if _, err := r.f.WriteAt(b, off); err != nil {
 		return fmt.Errorf("shardidx: writing record: %w", err)
 	}

@@ -229,7 +229,7 @@ func (w *Warnings) First(name string) bool {
 // are followed, because that is how Kubernetes mounts a secret; the mode
 // checked is the target's.
 func ReadFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- the path comes from the operator's flags, environment or configuration
 	if err != nil {
 		return nil, err
 	}

@@ -194,7 +194,7 @@ func (h header) marshal() []byte {
 	binary.LittleEndian.PutUint64(b[8:16], h.Count)
 	binary.LittleEndian.PutUint64(b[16:24], h.BlobOffset)
 	copy(b[24:40], h.VaultID[:])
-	binary.LittleEndian.PutUint64(b[40:48], uint64(h.Watermark))
+	binary.LittleEndian.PutUint64(b[40:48], uint64(h.Watermark)) // #nosec G115 -- reinterprets the same 64 bits as the format defines (two's complement)
 	binary.LittleEndian.PutUint64(b[48:56], h.KeyedOffset)
 	binary.LittleEndian.PutUint32(b[56:60], h.CRC)
 	return b

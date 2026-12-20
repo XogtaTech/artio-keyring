@@ -55,7 +55,7 @@ func open(path string, rw bool) (*Reader, error) {
 	if rw {
 		flag = os.O_RDWR
 	}
-	f, err := os.OpenFile(path, flag, 0)
+	f, err := os.OpenFile(path, flag, 0) // #nosec G304 -- the path comes from the operator's flags, environment or configuration
 	if err != nil {
 		return nil, fmt.Errorf("shardidx: open: %w", err)
 	}
@@ -71,17 +71,17 @@ func open(path string, rw bool) (*Reader, error) {
 		return nil, fmt.Errorf("shardidx: %s is not an index of this format", path)
 	}
 	r := &Reader{f: f, data: data, version: data[7], writable: rw, copied: mapCopies}
-	r.count = int(binary.LittleEndian.Uint64(data[8:16]))
+	count := binary.LittleEndian.Uint64(data[8:16])
 	r.blobOff = binary.LittleEndian.Uint64(data[16:24])
 	copy(r.vaultID[:], data[24:40])
-	r.watermark = int64(binary.LittleEndian.Uint64(data[40:48]))
+	r.watermark = int64(binary.LittleEndian.Uint64(data[40:48])) // #nosec G115 -- the writer stored an int64 as its two's-complement bits; this reverses it
 
-	need := uint64(HeaderLen + r.count*EntryLen)
-	if r.blobOff < need || uint64(len(data)) < r.blobOff {
+	if !entriesFit(count, r.blobOff, uint64(len(data))) {
 		unmapFile(data)
 		f.Close()
 		return nil, fmt.Errorf("shardidx: %s is truncated", path)
 	}
+	r.count = int(count) // #nosec G115 -- entriesFit bounds count by len(data)/EntryLen
 	if r.version >= 2 {
 		if err := r.openKeyed(); err != nil {
 			unmapFile(data)
@@ -91,6 +91,19 @@ func open(path string, rw bool) (*Reader, error) {
 	}
 	r.buildSparse()
 	return r, nil
+}
+
+// entriesFit reports whether a header's entry count and blob offset describe
+// a file of size bytes: the entries end at or before the blobs, and the blobs
+// start inside the file. The count comes from the file, so it is checked by
+// division and never multiplied first: a crafted count must not wrap the sum
+// past the check.
+func entriesFit(count, blobOff, size uint64) bool {
+	if size < HeaderLen || count > (size-HeaderLen)/EntryLen {
+		return false
+	}
+	need := HeaderLen + count*EntryLen // cannot overflow: at most size
+	return blobOff >= need && blobOff <= size
 }
 
 // buildSparse copies every stride-th hash into RAM. At 50M subjects this is
