@@ -70,8 +70,8 @@ design reasoning and measurements that used to live here.
 ## Install and run
 
 ```sh
-go install github.com/xogtatech/artio-keyring/keyvault/cmd/artio-keyringd@main
-go install github.com/xogtatech/artio-keyring/custodian/cmd/artio-keyring@main
+go install github.com/xogtatech/artio-keyring/keyvault/cmd/artio-keyringd@latest
+go install github.com/xogtatech/artio-keyring/custodian/cmd/artio-keyring@latest
 ```
 
 Secrets are read from **owner-only files** named by `*_FILE` variables. That is

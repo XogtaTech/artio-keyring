@@ -20,8 +20,8 @@ github.com/xogtatech/artio-ingest/artio-obs v1.2.1 h1:Wfr4hdqUTLCZg/JHG1IBcHCLB2
 github.com/xogtatech/artio-ingest/artio-obs v1.2.1/go.mod h1:q7tScdbEDe87JCptfaJoNuKHJwNpMRQSDoyxBMYqnZM=
 github.com/xogtatech/artio-ingest/artio-secrets v1.5.0 h1:v7h3jTSnKmE+gyTXIS3IulllZx8xllB3CXYuWJ7K8eA=
 github.com/xogtatech/artio-ingest/artio-secrets v1.5.0/go.mod h1:O5O6lhaezmWXG6hx8faY9UmkyqaTz8HnyIxk68TI/xI=
-github.com/xogtatech/artio-keyring/core v1.3.0 h1:cXiE5Vfk2Vdlypy2YSZXDqSjfcqim9FJ5efGSCkDqjw=
-github.com/xogtatech/artio-keyring/core v1.3.0/go.mod h1:2cy+ysdCCqJP1iMjmbMWAsIGx+7tbruQCGyCHj7BZVg=
+github.com/xogtatech/artio-keyring/core v1.5.0 h1:NkGJD9aDXl7a4JLI9NfRfwUE37BajUz5GJECDQGB/MI=
+github.com/xogtatech/artio-keyring/core v1.5.0/go.mod h1:2cy+ysdCCqJP1iMjmbMWAsIGx+7tbruQCGyCHj7BZVg=
 golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=
 golang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
