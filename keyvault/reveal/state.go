@@ -4,28 +4,43 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"math"
 	"sync"
 	"time"
 )
 
-// State keeps the counters a grant is charged against: the volume used in the
-// grant's current window, the grant's rate bucket, and what each run has
-// revealed toward bulk_above. They are what make a ceiling a ceiling, so they
-// live in the vault's own Postgres, not in the process: a restart does not
-// reset them and two replicas share them rather than each granting the full
-// ceiling. Artio Keyring keeps them in its database directly; Artio Custody's
+// State keeps the counters a grant is charged against: what the grant has
+// revealed in its window (in all, in the clear, sealed in exports, and what
+// failed), the grant's rate bucket, and what each run has revealed toward
+// bulk_above. They are what make a ceiling a ceiling, so they live in the
+// vault's own Postgres, not in the process: a restart does not reset them
+// and two replicas share them rather than each granting the full ceiling.
+// Artio Keyring keeps them in its database directly; Artio Custody's
 // gateway, which by design holds no database connection, keeps them in
 // vaultsvc's database through vaultsvc (POST /v1/reveal/state/charge).
 //
-// Charge is all or nothing: it charges the window, the rate bucket and the
-// run together, each increment checking its ceiling in the same statement, or
-// charges nothing and says which ceiling refused.
+// The window slides. It is kept as WindowSlots slots of window/WindowSlots
+// each, and a charge counts the current slot and the WindowSlots before it,
+// so whatever was charged in the last window (and up to one slot more) is
+// counted: there is no boundary at which a fresh window lets a grant take its
+// ceiling twice.
+//
+// Charge is all or nothing: it checks every ceiling and charges them
+// together, or charges nothing and says which ceiling refused. Refund gives
+// back what a charged request did not reveal.
 type State interface {
 	Charge(ctx context.Context, c Charge) (Outcome, error)
-	// Used is what the grant's current window has revealed.
+	// Refund returns values a charge spent and did not reveal, and counts
+	// the failed ones toward the grant's failure ceiling.
+	Refund(ctx context.Context, r Refund) error
+	// Used is what the grant's current window has charged.
 	Used(ctx context.Context, grant string, window time.Duration, now time.Time) (int64, error)
 }
+
+// WindowSlots is how many slots a grant's window is kept in. A charge counts
+// these and the current one.
+const WindowSlots = 64
 
 // Charge is one request's charge against a grant.
 type Charge struct {
@@ -33,6 +48,21 @@ type Charge struct {
 	Rows   int64
 	Max    int64
 	Window time.Duration
+	// Export counts the rows as sealed in an export rather than revealed in
+	// the clear.
+	Export bool
+	// ClearMax is the most the grant may reveal in the clear in its window
+	// (the policy's bulk_above). It applies to a charge that is not an
+	// export, and must then be positive.
+	ClearMax int64
+	// ExportApproved is set when the grant names two approvers. Without it
+	// the grant's exports together may not exceed ExportMax in its window
+	// (the policy's bulk_above), and ExportMax must be positive.
+	ExportApproved bool
+	ExportMax      int64
+	// MaxFailed is how many failed values the grant's window may hold before
+	// the grant refuses; it must be positive.
+	MaxFailed int64
 	// Rate is the grant's rate_per_second; zero charges no rate bucket.
 	Rate  float64
 	Burst float64
@@ -45,10 +75,27 @@ type Charge struct {
 }
 
 // Outcome is a Charge's answer: Refused is empty when everything was charged,
-// else one of RefusedVolume, RefusedRate or RefusedBulk, and nothing was.
+// else one of the Refused* ceilings, and nothing was. Slot is the slot the
+// charge was made in, which a Refund names.
 type Outcome struct {
 	Refused    string
 	RetryAfter time.Duration
+	Slot       int64
+}
+
+// Refund gives back Rows of a charge made in Slot: the window, the clear or
+// export count and the run, so a request that revealed nothing spends
+// nothing. Failed of them are counted toward the grant's MaxFailed. The rate
+// bucket is not refunded: it bounds requests, failed or not.
+type Refund struct {
+	Grant  string
+	Window time.Duration
+	Slot   int64
+	Rows   int64
+	Export bool
+	Run    string
+	Failed int64
+	Now    time.Time
 }
 
 // The ceilings a Charge can be refused by.
@@ -56,7 +103,37 @@ const (
 	RefusedVolume = "volume"
 	RefusedRate   = "rate"
 	RefusedBulk   = "bulk"
+	// RefusedApproval is an unapproved grant's exports past ExportMax.
+	RefusedApproval = "approval"
+	// RefusedFailures is a grant whose window holds MaxFailed failed values.
+	RefusedFailures = "failures"
 )
+
+// ValidCharge is what every State refuses before touching a counter: a
+// ceiling of zero is never "no ceiling".
+func ValidCharge(c Charge) error {
+	switch {
+	case c.Grant == "" || c.Rows < 0 || c.Window <= 0 || c.Max <= 0 || c.Now.IsZero():
+		return errors.New("reveal state: a charge names a grant, a window, a ceiling, a time and a row count")
+	case c.MaxFailed <= 0:
+		return errors.New("reveal state: a charge names its grant's failure ceiling")
+	case !c.Export && c.ClearMax <= 0:
+		return errors.New("reveal state: a reveal names its grant's bulk_above")
+	case c.Export && !c.ExportApproved && c.ExportMax <= 0:
+		return errors.New("reveal state: an unapproved export names its grant's bulk_above")
+	}
+	return nil
+}
+
+// SlotLength is the length of one of a window's slots, in microseconds.
+func SlotLength(window time.Duration) int64 {
+	return max(1, window.Microseconds()/WindowSlots)
+}
+
+// SlotOf is the slot now falls in for a window.
+func SlotOf(window time.Duration, now time.Time) int64 {
+	return now.UnixMicro() / SlotLength(window)
+}
 
 // RunKeyHash is the key a run is counted under in State: a hash of the
 // issuer and the run id (or jti, or subject), so the table holds no
@@ -71,16 +148,18 @@ func RunKeyHash(id Identity) string {
 // a restart would reset it and replicas would multiply it.
 type MemoryState struct {
 	mu        sync.Mutex
-	used      map[string]*window
+	grants    map[string]*grantSlots
 	buckets   map[string]*bucket
 	runs      map[string]*runCount
 	lastSweep time.Time
 }
 
-type window struct {
-	start time.Time
-	n     int64
+type grantSlots struct {
+	slotLen int64
+	slots   map[int64]*slotCounts
 }
+
+type slotCounts struct{ used, clear, exported, failed int64 }
 
 type bucket struct {
 	tokens float64
@@ -94,36 +173,59 @@ type runCount struct {
 
 // NewMemoryState returns an empty MemoryState.
 func NewMemoryState() *MemoryState {
-	return &MemoryState{used: map[string]*window{}, buckets: map[string]*bucket{}, runs: map[string]*runCount{}}
+	return &MemoryState{grants: map[string]*grantSlots{}, buckets: map[string]*bucket{}, runs: map[string]*runCount{}}
+}
+
+// window returns the grant's slots for this window length, dropping those
+// that have aged out, and the sum of what remains.
+func (m *MemoryState) window(grant string, win time.Duration, now time.Time) (*grantSlots, slotCounts, int64) {
+	sl, k := SlotLength(win), SlotOf(win, now)
+	g := m.grants[grant]
+	if g == nil || g.slotLen != sl {
+		g = &grantSlots{slotLen: sl, slots: map[int64]*slotCounts{}}
+		m.grants[grant] = g
+	}
+	var sum slotCounts
+	for s, c := range g.slots {
+		if s < k-WindowSlots {
+			delete(g.slots, s)
+			continue
+		}
+		if s > k {
+			continue
+		}
+		sum.used += c.used
+		sum.clear += c.clear
+		sum.exported += c.exported
+		sum.failed += c.failed
+	}
+	return g, sum, k
 }
 
 // Used implements State.
 func (m *MemoryState) Used(_ context.Context, grant string, win time.Duration, now time.Time) (int64, error) {
+	if win <= 0 {
+		return 0, errors.New("reveal state: no window")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	w := m.used[grant]
-	if w == nil || now.Sub(w.start) >= win {
-		return 0, nil
-	}
-	return w.n, nil
+	_, sum, _ := m.window(grant, win, now)
+	return sum.used, nil
 }
 
 // Charge implements State. Every ceiling is checked before anything is
 // charged, so a refusal charges nothing.
 func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
+	if err := ValidCharge(c); err != nil {
+		return Outcome{}, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := c.Now
 
-	// Volume.
-	w := m.used[c.Grant]
-	fresh := w == nil || now.Sub(w.start) >= c.Window
-	used := int64(0)
-	if !fresh {
-		used = w.n
-	}
-	if used+c.Rows > c.Max {
-		return Outcome{Refused: RefusedVolume}, nil
+	g, sum, k := m.window(c.Grant, c.Window, now)
+	if refused := windowRefusal(c, sum.used, sum.clear, sum.exported, sum.failed); refused != "" {
+		return Outcome{Refused: refused}, nil
 	}
 
 	// Rate.
@@ -142,9 +244,9 @@ func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 	runN := int64(0)
 	if c.Run != "" {
 		if now.Sub(m.lastSweep) >= time.Minute {
-			for k, r := range m.runs {
+			for key, r := range m.runs {
 				if now.After(r.expires) {
-					delete(m.runs, k)
+					delete(m.runs, key)
 				}
 			}
 			m.lastSweep = now
@@ -161,11 +263,17 @@ func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 	}
 
 	// Everything allows the request: charge it all.
-	if fresh {
-		w = &window{start: now}
-		m.used[c.Grant] = w
+	s := g.slots[k]
+	if s == nil {
+		s = &slotCounts{}
+		g.slots[k] = s
 	}
-	w.n += c.Rows
+	s.used += c.Rows
+	if c.Export {
+		s.exported += c.Rows
+	} else {
+		s.clear += c.Rows
+	}
 	if c.Rate > 0 {
 		b := m.buckets[c.Grant]
 		if b == nil {
@@ -187,7 +295,55 @@ func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 			rc.expires = c.RunExpires
 		}
 	}
-	return Outcome{}, nil
+	return Outcome{Slot: k}, nil
+}
+
+// Refund implements State.
+func (m *MemoryState) Refund(_ context.Context, r Refund) error {
+	if r.Grant == "" || r.Window <= 0 || r.Rows < 0 || r.Failed < 0 || r.Failed > r.Rows || r.Now.IsZero() {
+		return errors.New("reveal state: a refund names a grant, a window, a time and its counts")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, _, k := m.window(r.Grant, r.Window, r.Now)
+	if s := g.slots[r.Slot]; s != nil {
+		s.used = max(0, s.used-r.Rows)
+		if r.Export {
+			s.exported = max(0, s.exported-r.Rows)
+		} else {
+			s.clear = max(0, s.clear-r.Rows)
+		}
+	}
+	if r.Failed > 0 {
+		s := g.slots[k]
+		if s == nil {
+			s = &slotCounts{}
+			g.slots[k] = s
+		}
+		s.failed += r.Failed
+	}
+	if r.Run != "" {
+		if rc := m.runs[r.Run]; rc != nil {
+			rc.n = max(0, rc.n-r.Rows)
+		}
+	}
+	return nil
+}
+
+// windowRefusal is the window's ceilings, in the order they are reported:
+// a grant locked by failures says so first.
+func windowRefusal(c Charge, used, clear, exported, failed int64) string {
+	switch {
+	case failed >= c.MaxFailed:
+		return RefusedFailures
+	case used+c.Rows > c.Max:
+		return RefusedVolume
+	case !c.Export && clear+c.Rows > c.ClearMax:
+		return RefusedBulk
+	case c.Export && !c.ExportApproved && exported+c.Rows > c.ExportMax:
+		return RefusedApproval
+	}
+	return ""
 }
 
 // retryAfter is how long until the bucket holds c.Rows tokens.

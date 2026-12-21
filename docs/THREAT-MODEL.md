@@ -34,8 +34,11 @@ Decryption needs a DEK, and a DEK needs a wrapped key **and** the KEK that wrapp
 - **A workload with a reveal grant** can call `/v1/reveal/decrypt` and read
   back the values its grant covers: the columns and classes it names, for
   the purposes it names, up to its ceilings (kept in the database, so shared
-  by replicas and kept across restarts) and its run's `bulk_above`, until it
-  expires; bulk leaves only sealed to a recipient key the grant names. It presents a
+  by replicas and kept across restarts) and `bulk_above` in the clear per
+  grant per window and per run, until it expires; bulk leaves only sealed to
+  a recipient key the grant names. Failed reveals are refunded and bounded by
+  `max_failed_rows`, and an erasure waits for any reveal in flight on its
+  subject. It presents a
   short-lived identity token, not the API token or the capability, so a
   leaked engine configuration holds no standing vault secret; a leaked token
   opens only that principal's grants, and only until it expires. Each

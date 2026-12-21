@@ -222,7 +222,7 @@ func TestRevealExportIsSealedToTheGrantsRecipient(t *testing.T) {
 	if len(rows) != 5 || rows[0] != "person1@example.test" || rows[4] != "person5@example.test" {
 		t.Fatalf("rows %v", rows)
 	}
-	if m.Recipient != "kyc-vendor" || m.Requester != "risk/kyc-review" || m.Rows != 5 ||
+	if m.Recipient != reveal.RecipientFingerprint(pub) || m.Requester != "risk/kyc-review" || m.Rows != 5 ||
 		strings.Join(m.Approvals, ",") != "alice,bob" || m.ExpiresAt.Sub(m.CreatedAt) != time.Hour {
 		t.Fatalf("manifest %+v", m)
 	}
@@ -257,7 +257,7 @@ func TestRevealExportIsSealedToTheGrantsRecipient(t *testing.T) {
 	for name, mut := range map[string]func(map[string]any){
 		"not hex":       func(b map[string]any) { b["recipient_key"] = "zz" },
 		"classical key": func(b map[string]any) { b["recipient_key"] = strings.Repeat("ab", 32) },
-		"no name":       func(b map[string]any) { delete(b, "recipient_name") },
+		"long label":    func(b map[string]any) { b["recipient_name"] = strings.Repeat("n", 129) },
 		"mismatched":    func(b map[string]any) { b["subjects"] = []string{"customer:1"} },
 		"approvals":     func(b map[string]any) { b["approvals"] = []string{"mallory", "eve"} },
 	} {
@@ -309,6 +309,9 @@ func (d dbState) Charge(ctx context.Context, c reveal.Charge) (reveal.Outcome, e
 	o, err := d.s.Charge(ctx, revealstate.Charge(c))
 	return reveal.Outcome(o), err
 }
+func (d dbState) Refund(ctx context.Context, r reveal.Refund) error {
+	return d.s.Refund(ctx, revealstate.Refund(r))
+}
 func (d dbState) Used(ctx context.Context, g string, w time.Duration, now time.Time) (int64, error) {
 	return d.s.Used(ctx, g, w, now)
 }
@@ -340,24 +343,22 @@ func TestRevealCountersAreSharedThroughTheDatabase(t *testing.T) {
 	if code, out := revealCall(t, a, who, body); code != 200 {
 		t.Fatalf("a: %d %v", code, out)
 	}
-	// run-9 is at 3 of 4 on every instance.
+	// run-9, and the grant, are at 3 of 4 on every instance.
 	if code, out := revealCall(t, b, who, slice(body, 2)); code != 403 || out["reason"] != "bulk" {
 		t.Fatalf("b, bulk_above across instances: %d %v", code, out)
 	}
 	if code, out := revealCall(t, b, who, slice(body, 1)); code != 200 {
 		t.Fatalf("b, to bulk_above: %d %v", code, out)
 	}
-	// A restarted instance: 4 of 6 spent, 2 left.
+	// A restarted instance: the grant has revealed its 4 in the clear, so
+	// another run is refused too.
 	c := instance()
 	who2 := workloadTokenForRun(t, "risk/kyc-review", "run-10")
-	if code, out := revealCall(t, c, who2, slice(body, 3)); code != 403 || out["reason"] != "volume" {
-		t.Fatalf("restarted, over the shared ceiling: %d %v", code, out)
+	if code, out := revealCall(t, c, who2, slice(body, 1)); code != 403 || out["reason"] != "bulk" {
+		t.Fatalf("restarted, the grant's bulk_above: %d %v", code, out)
 	}
-	if code, out := revealCall(t, c, who2, slice(body, 2)); code != 200 {
-		t.Fatalf("restarted, to the shared ceiling: %d %v", code, out)
-	}
-	if code, out := revealCall(t, a, who2, slice(body, 1)); code != 403 || out["reason"] != "volume" {
-		t.Fatalf("a, ceiling spent elsewhere: %d %v", code, out)
+	if code, out := revealCall(t, a, who2, slice(body, 1)); code != 403 || out["reason"] != "bulk" {
+		t.Fatalf("a, the grant's bulk_above spent elsewhere: %d %v", code, out)
 	}
 }
 
@@ -368,6 +369,9 @@ func (downState) Charge(context.Context, reveal.Charge) (reveal.Outcome, error) 
 }
 func (downState) Used(context.Context, string, time.Duration, time.Time) (int64, error) {
 	return 0, errors.New("database unreachable")
+}
+func (downState) Refund(context.Context, reveal.Refund) error {
+	return errors.New("database unreachable")
 }
 
 // Counters that cannot be read are not ceilings: 503, nothing opened.

@@ -88,7 +88,8 @@ func store(t *testing.T, p *pgxpool.Pool) *Store {
 }
 
 func charge(rows int64, now time.Time) Charge {
-	return Charge{Grant: "recon", Rows: rows, Max: 1000, Window: time.Hour, Now: now}
+	return Charge{Grant: "recon", Rows: rows, Max: 1000, Window: time.Hour, Now: now,
+		ClearMax: 1_000_000, MaxFailed: 1_000_000}
 }
 
 func TestRestartKeepsTheCounts(t *testing.T) {
@@ -98,8 +99,8 @@ func TestRestartKeepsTheCounts(t *testing.T) {
 
 	p := open()
 	s := store(t, p)
-	run := Charge{Grant: "recon", Rows: 200, Max: 1000, Window: time.Hour, Now: now,
-		Run: "run-a", RunExpires: now.Add(time.Hour), BulkAbove: 300}
+	run := charge(200, now)
+	run.Run, run.RunExpires, run.BulkAbove = "run-a", now.Add(time.Hour), 300
 	if out, err := s.Charge(ctx, run); err != nil || out.Refused != "" {
 		t.Fatalf("first charge: %v %v", out, err)
 	}
@@ -115,8 +116,8 @@ func TestRestartKeepsTheCounts(t *testing.T) {
 	if out, _ := s2.Charge(ctx, run); out.Refused != RefusedBulk {
 		t.Fatalf("after a restart the run's count was reset: %v", out)
 	}
-	// The window still ends on time.
-	if used, _ := s2.Used(ctx, "recon", time.Hour, now.Add(time.Hour)); used != 0 {
+	// The window still ends on time: a window and a slot later.
+	if used, _ := s2.Used(ctx, "recon", time.Hour, now.Add(time.Hour+2*time.Minute)); used != 0 {
 		t.Fatalf("a spent window was carried past its end: %d", used)
 	}
 }
@@ -176,8 +177,9 @@ func TestBulkBoundaryHoldsAcrossInstances(t *testing.T) {
 	defer pb.Close()
 	a, b := store(t, pa), store(t, pb)
 	c := func(rows int64) Charge {
-		return Charge{Grant: "recon", Rows: rows, Max: 10_000, Window: time.Hour, Now: now,
-			Run: "run-a", RunExpires: now.Add(time.Hour), BulkAbove: 150}
+		ch := charge(rows, now)
+		ch.Max, ch.Run, ch.RunExpires, ch.BulkAbove = 10_000, "run-a", now.Add(time.Hour), 150
+		return ch
 	}
 	if out, err := a.Charge(ctx, c(100)); err != nil || out.Refused != "" {
 		t.Fatalf("a: %v %v", out, err)
@@ -237,7 +239,9 @@ func TestRateBucketIsShared(t *testing.T) {
 	defer pb.Close()
 	a, b := store(t, pa), store(t, pb)
 	c := func(rows int64, at time.Time) Charge {
-		return Charge{Grant: "recon", Rows: rows, Max: 1_000_000, Window: time.Hour, Now: at, Rate: 10, Burst: 20}
+		ch := charge(rows, at)
+		ch.Max, ch.Rate, ch.Burst = 1_000_000, 10, 20
+		return ch
 	}
 	if out, err := a.Charge(ctx, c(15, now)); err != nil || out.Refused != "" {
 		t.Fatalf("a: %v %v", out, err)
@@ -254,6 +258,185 @@ func TestRateBucketIsShared(t *testing.T) {
 	}
 	if out, _ := a.Charge(ctx, c(21, now.Add(time.Hour))); out.Refused != RefusedRate {
 		t.Fatalf("above the burst: %v", out)
+	}
+}
+
+// bulk_above is the grant's, not only the run's: what a grant reveals in the
+// clear in its window is held to ClearMax whatever the runs, on every
+// instance, and concurrently.
+func TestClearCountIsPerGrantAcrossRunsAndInstances(t *testing.T) {
+	open := schema(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	pa, pb := open(), open()
+	defer pa.Close()
+	defer pb.Close()
+	a, b := store(t, pa), store(t, pb)
+	c := func(rows int64, run string) Charge {
+		ch := charge(rows, now)
+		ch.Max, ch.ClearMax = 1_000_000, 150
+		ch.Run, ch.RunExpires, ch.BulkAbove = run, now.Add(time.Hour), 150
+		return ch
+	}
+	var allowed atomic.Int64
+	var wg sync.WaitGroup
+	for i := 0; i < 30; i++ {
+		s := a
+		if i%2 == 1 {
+			s = b
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, err := s.Charge(ctx, c(10, "run-"+strings.Repeat("x", i+1)))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if out.Refused == "" {
+				allowed.Add(10)
+			} else if out.Refused != RefusedBulk {
+				t.Errorf("refused %q", out.Refused)
+			}
+		}()
+	}
+	wg.Wait()
+	if allowed.Load() != 150 {
+		t.Fatalf("30 runs revealed %d in the clear across two instances, bulk_above is 150", allowed.Load())
+	}
+	// Exports are counted apart: an approved grant's export is not held to it.
+	exp := charge(500, now)
+	exp.Max, exp.Export, exp.ExportApproved = 1_000_000, true, true
+	if out, err := a.Charge(ctx, exp); err != nil || out.Refused != "" {
+		t.Fatalf("approved export: %v %v", out, err)
+	}
+}
+
+// An unapproved grant's exports together are held to ExportMax per window.
+func TestUnapprovedExportsArePerGrant(t *testing.T) {
+	open := schema(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	p := open()
+	defer p.Close()
+	s := store(t, p)
+	exp := func(rows int64) Charge {
+		ch := charge(rows, now)
+		ch.Max, ch.Export, ch.ExportMax = 1_000_000, true, 100
+		return ch
+	}
+	for i := 0; i < 2; i++ {
+		if out, err := s.Charge(ctx, exp(50)); err != nil || out.Refused != "" {
+			t.Fatalf("export %d: %v %v", i, out, err)
+		}
+	}
+	if out, _ := s.Charge(ctx, exp(1)); out.Refused != RefusedApproval {
+		t.Fatalf("past the threshold in aggregate: %v", out)
+	}
+}
+
+// The window slides: what was charged just before a boundary still counts
+// just after it.
+func TestWindowSlides(t *testing.T) {
+	open := schema(t)
+	ctx := context.Background()
+	t0 := time.Now().UTC().Truncate(time.Microsecond)
+	p := open()
+	defer p.Close()
+	s := store(t, p)
+	at := func(rows int64, now time.Time) Charge {
+		ch := charge(rows, now)
+		ch.Max, ch.Window = 4, 2*time.Minute
+		return ch
+	}
+	if out, _ := s.Charge(ctx, at(1, t0)); out.Refused != "" {
+		t.Fatal(out)
+	}
+	if out, _ := s.Charge(ctx, at(3, t0.Add(2*time.Minute-time.Second))); out.Refused != "" {
+		t.Fatal(out)
+	}
+	if out, _ := s.Charge(ctx, at(4, t0.Add(2*time.Minute+time.Second))); out.Refused != RefusedVolume {
+		t.Fatalf("just past the boundary: %v", out)
+	}
+	// The first value has aged out a window and a slot after it.
+	if out, _ := s.Charge(ctx, at(1, t0.Add(2*time.Minute+5*time.Second))); out.Refused != "" {
+		t.Fatalf("the first value has aged out: %v", out)
+	}
+	if out, _ := s.Charge(ctx, at(4, t0.Add(4*time.Minute+10*time.Second))); out.Refused != "" {
+		t.Fatalf("a window later: %v", out)
+	}
+}
+
+// A refund gives back the window, the clear count and the run, and counts
+// failures toward MaxFailed, which refuses once reached.
+func TestRefundGivesBackAndCountsFailures(t *testing.T) {
+	open := schema(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	p := open()
+	defer p.Close()
+	s := store(t, p)
+	c := charge(10, now)
+	c.Max, c.ClearMax, c.MaxFailed = 10, 10, 15
+	c.Run, c.RunExpires, c.BulkAbove = "run-a", now.Add(time.Hour), 10
+	out, err := s.Charge(ctx, c)
+	if err != nil || out.Refused != "" {
+		t.Fatalf("charge: %v %v", out, err)
+	}
+	if err := s.Refund(ctx, Refund{Grant: "recon", Window: time.Hour, Slot: out.Slot, Rows: 10,
+		Run: "run-a", Failed: 10, Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if used, _ := s.Used(ctx, "recon", time.Hour, now); used != 0 {
+		t.Fatalf("used %d after the refund", used)
+	}
+	// The window, the clear count and the run are all whole again.
+	out, err = s.Charge(ctx, c)
+	if err != nil || out.Refused != "" {
+		t.Fatalf("after the refund: %v %v", out, err)
+	}
+	if err := s.Refund(ctx, Refund{Grant: "recon", Window: time.Hour, Slot: out.Slot, Rows: 10,
+		Run: "run-a", Failed: 10, Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	// 20 failed, MaxFailed 15: the grant refuses.
+	if out, _ := s.Charge(ctx, c); out.Refused != RefusedFailures {
+		t.Fatalf("past MaxFailed: %v", out)
+	}
+	// A vault-side failure refunds without counting.
+	c2 := c
+	c2.Grant, c2.Run = "other", ""
+	out, _ = s.Charge(ctx, c2)
+	if err := s.Refund(ctx, Refund{Grant: "other", Window: time.Hour, Slot: out.Slot, Rows: 10, Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		out, _ := s.Charge(ctx, c2)
+		if out.Refused != "" {
+			t.Fatalf("uncounted refund %d: %v", i, out)
+		}
+		_ = s.Refund(ctx, Refund{Grant: "other", Window: time.Hour, Slot: out.Slot, Rows: 10, Now: now})
+	}
+}
+
+// A ceiling of zero is never "no ceiling": such a charge is an error.
+func TestZeroCeilingsAreRefused(t *testing.T) {
+	open := schema(t)
+	p := open()
+	defer p.Close()
+	s := store(t, p)
+	now := time.Now()
+	for name, mut := range map[string]func(*Charge){
+		"max":        func(c *Charge) { c.Max = 0 },
+		"clear":      func(c *Charge) { c.ClearMax = 0 },
+		"failed":     func(c *Charge) { c.MaxFailed = 0 },
+		"export max": func(c *Charge) { c.Export, c.ExportMax = true, 0 },
+	} {
+		c := charge(1, now)
+		mut(&c)
+		if _, err := s.Charge(context.Background(), c); err == nil {
+			t.Errorf("%s: a zero ceiling was charged", name)
+		}
 	}
 }
 

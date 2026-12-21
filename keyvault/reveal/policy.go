@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // DefaultDualApprovalAbove is the window volume above which a grant must name
@@ -24,11 +26,20 @@ const DefaultDualApprovalAbove = 100_000
 // DefaultWindow is the volume window when a grant names none.
 const DefaultWindow = 24 * time.Hour
 
-// DefaultBulkAbove is how many values one run may reveal before the rest must
-// leave through the sealed export: the same 10,000 rows above which an export
-// needs two approvers. Both vaults apply it, Custody on
-// /v1/reveal/detokenize and Keyring on /v1/reveal/decrypt.
+// DefaultBulkAbove is how many values a grant may reveal in the clear in its
+// window, and one run in all, before the rest must leave through the sealed
+// export: the same 10,000 rows above which an export needs two approvers,
+// which it also is, counted over the grant's window. Both vaults apply it,
+// Custody on /v1/reveal/detokenize and Keyring on /v1/reveal/decrypt.
 const DefaultBulkAbove = 10_000
+
+// Caller strings are written to the audit stream, so they are bounded:
+// MaxColumnLength for a column, MaxLabelLength for a query id or an export's
+// recipient label. Each must be printable text without control characters.
+const (
+	MaxColumnLength = 256
+	MaxLabelLength  = 128
+)
 
 // Reason codes, carried on a refusal and on its audit line. They are the
 // caller's own grant's terms, so naming which one failed discloses nothing
@@ -54,6 +65,11 @@ const (
 	// ReasonRecipient refuses an export sealed to a key the grant does not
 	// name in its recipients.
 	ReasonRecipient = "recipient"
+	// ReasonFailures refuses a grant whose window holds max_failed_rows
+	// values that failed (tokens not in the vault, subjects unknown or
+	// erased, values that do not open): failed reveals are refunded, and
+	// this bounds how far that can be used to probe.
+	ReasonFailures = "failures"
 )
 
 // Operations, carried on the audit line as op, so an auditor can tell the
@@ -109,6 +125,10 @@ type Grant struct {
 	// cannot export. The caller supplies the key with the export, and an
 	// export to any key not named here is refused.
 	Recipients []string `json:"recipients,omitempty"`
+	// MaxFailedRows is how many values that failed after the grant was
+	// charged (and were refunded) its window may hold before the grant
+	// refuses with ReasonFailures. Zero is max_rows_per_request.
+	MaxFailedRows int64 `json:"max_failed_rows,omitempty"`
 
 	window     time.Duration
 	notBefore  time.Time
@@ -120,9 +140,11 @@ type Grant struct {
 type File struct {
 	Issuers           []*Issuer `json:"issuers"`
 	DualApprovalAbove int64     `json:"dual_approval_above,omitempty"`
-	// BulkAbove is how many values one run may reveal (Custody's POST
-	// /v1/reveal/detokenize, Keyring's POST /v1/reveal/decrypt) before the
-	// rest must go through the sealed export. Zero is DefaultBulkAbove.
+	// BulkAbove is how many values a grant may reveal in the clear in its
+	// window, and one run in all (Custody's POST /v1/reveal/detokenize,
+	// Keyring's POST /v1/reveal/decrypt), before the rest must go through
+	// the sealed export; and how many a grant without two approvers may
+	// export in its window. Zero is DefaultBulkAbove.
 	BulkAbove int      `json:"bulk_above,omitempty"`
 	Grants    []*Grant `json:"grants"`
 }
@@ -334,6 +356,12 @@ func (g *Grant) validate(o Options, dualAbove int64) error {
 			return bad("not_before is not before not_after")
 		}
 	}
+	if g.MaxFailedRows < 0 {
+		return bad("max_failed_rows is negative")
+	}
+	if g.MaxFailedRows == 0 {
+		g.MaxFailedRows = int64(g.MaxRowsPerRequest)
+	}
 	if g.RatePerSecond < 0 || g.Burst < 0 {
 		return bad("negative rate or burst")
 	}
@@ -449,8 +477,9 @@ func CheckAnswer(info *GrantInfo, purpose, column, class string) map[string]any 
 
 // precheck is what Check and Authorize refuse before looking at grants.
 func (p *Policy) precheck(id Identity, r Request) *Refusal {
-	if !purposeRE.MatchString(r.Purpose) || r.Column == "" || !classRE.MatchString(r.Class) {
-		return &Refusal{Reason: ReasonMalformed, Detail: "purpose, column and class are required"}
+	if !purposeRE.MatchString(r.Purpose) || !CallerText(r.Column, MaxColumnLength) || !classRE.MatchString(r.Class) {
+		return &Refusal{Reason: ReasonMalformed, Detail: fmt.Sprintf(
+			"purpose, column and class are required; a column is printable text of up to %d bytes", MaxColumnLength)}
 	}
 	if id.Purpose != "" && id.Purpose != r.Purpose {
 		return &Refusal{Reason: ReasonPurpose, Detail: "the identity token is bound to another purpose"}
@@ -461,14 +490,35 @@ func (p *Policy) precheck(id Identity, r Request) *Refusal {
 	return nil
 }
 
+// Spend is what Authorize charged: the grant, and what Refund needs to give
+// back the values a request did not reveal.
+type Spend struct {
+	Grant  string
+	rows   int64
+	slot   int64
+	export bool
+	run    string
+	window time.Duration
+}
+
 // Authorize finds a grant for the identity and the request, and charges the
 // rows against its volume, its rate and the run's bulk_above in the policy's
 // State, all or nothing. It returns the grant's id, or a *Refusal. Any other
 // error is the State being unreachable, and nothing is revealed: a ceiling
 // that cannot be checked is not one.
 func (p *Policy) Authorize(ctx context.Context, id Identity, r Request) (string, error) {
+	s, err := p.AuthorizeSpend(ctx, id, r)
+	if err != nil {
+		return "", err
+	}
+	return s.Grant, nil
+}
+
+// AuthorizeSpend is Authorize, returning what was charged so that a request
+// that then fails can Refund it.
+func (p *Policy) AuthorizeSpend(ctx context.Context, id Identity, r Request) (*Spend, error) {
 	if ref := p.precheck(id, r); ref != nil {
-		return "", ref
+		return nil, ref
 	}
 	now := p.now()
 
@@ -480,25 +530,53 @@ func (p *Policy) Authorize(ctx context.Context, id Identity, r Request) (string,
 	for _, g := range p.grants[id.Subject] {
 		stage, ref := p.check(g, r, now)
 		if ref == nil {
-			var err error
-			stage, ref, err = p.charge(ctx, g, id, r, now)
+			var (
+				err   error
+				spend *Spend
+			)
+			stage, ref, spend, err = p.charge(ctx, g, id, r, now)
 			if err != nil {
-				return "", err
+				return nil, err
 			}
 			if ref == nil {
-				return g.ID, nil
+				return spend, nil
 			}
 			if ref.Reason == ReasonBulk {
-				// The run's count is the identity's, not the grant's, so
-				// a refusal here is final.
-				return "", ref
+				// The run's count is the identity's, and the clear count
+				// the grant's own bulk_above, so a refusal here is final.
+				return nil, ref
 			}
 		}
 		if stage > bestStage {
 			best, bestStage = ref, stage
 		}
 	}
-	return "", best
+	return nil, best
+}
+
+// Refund gives back n of the values s charged, which the request did not
+// reveal. failed says the caller's input was why (a token not in the vault,
+// a subject unknown or erased, a value that does not open); those count
+// toward the grant's max_failed_rows. A vault-side failure refunds without
+// counting. An error is the State failing, and leaves the grant charged:
+// over-charged, never under.
+func (p *Policy) Refund(ctx context.Context, s *Spend, n int, failed bool) error {
+	if s == nil || n <= 0 {
+		return nil
+	}
+	rows := min(int64(n), s.rows)
+	f := int64(0)
+	if failed {
+		f = rows
+	}
+	if err := p.state.Refund(ctx, Refund{
+		Grant: s.Grant, Window: s.window, Slot: s.slot, Rows: rows, Export: s.export,
+		Run: s.run, Failed: f, Now: p.now(),
+	}); err != nil {
+		return fmt.Errorf("reveal: grant state: %w", err)
+	}
+	s.rows -= rows
+	return nil
 }
 
 // match is the part of a grant's terms that says whether it covers the
@@ -560,8 +638,13 @@ func (p *Policy) volumeRefusal(g *Grant) *Refusal {
 
 // charge spends the request against the grant's counters in State, or
 // refuses and spends nothing. An error is State failing.
-func (p *Policy) charge(ctx context.Context, g *Grant, id Identity, r Request, now time.Time) (int, *Refusal, error) {
-	c := Charge{Grant: g.ID, Rows: int64(r.Rows), Max: g.MaxRows, Window: g.window, Now: now}
+func (p *Policy) charge(ctx context.Context, g *Grant, id Identity, r Request, now time.Time) (int, *Refusal, *Spend, error) {
+	c := Charge{
+		Grant: g.ID, Rows: int64(r.Rows), Max: g.MaxRows, Window: g.window, Now: now,
+		Export: r.Export, ClearMax: int64(p.bulkAbove),
+		ExportApproved: len(g.approvers()) >= 2, ExportMax: int64(p.bulkAbove),
+		MaxFailed: g.MaxFailedRows,
+	}
 	if g.RatePerSecond > 0 && !r.Export {
 		c.Rate, c.Burst = g.RatePerSecond, p.burst(g)
 	}
@@ -576,20 +659,27 @@ func (p *Policy) charge(ctx context.Context, g *Grant, id Identity, r Request, n
 	}
 	out, err := p.state.Charge(ctx, c)
 	if err != nil {
-		return 0, nil, fmt.Errorf("reveal: grant state: %w", err)
+		return 0, nil, nil, fmt.Errorf("reveal: grant state: %w", err)
 	}
 	switch out.Refused {
 	case "":
-		return 7, nil, nil
+		return 7, nil, &Spend{Grant: g.ID, rows: c.Rows, slot: out.Slot, export: c.Export, run: c.Run, window: g.window}, nil
+	case RefusedFailures:
+		return 5, &Refusal{Reason: ReasonFailures, Grant: g.ID, Detail: fmt.Sprintf(
+			"%d values that failed under this grant in its %s window reach its max_failed_rows", g.MaxFailedRows, g.window)}, nil, nil
 	case RefusedVolume:
-		return 5, p.volumeRefusal(g), nil
+		return 5, p.volumeRefusal(g), nil, nil
 	case RefusedRate:
-		return 6, &Refusal{Reason: ReasonRate, Grant: g.ID, RetryAfter: out.RetryAfter}, nil
+		return 6, &Refusal{Reason: ReasonRate, Grant: g.ID, RetryAfter: out.RetryAfter}, nil, nil
+	case RefusedApproval:
+		return 6, &Refusal{Reason: ReasonApproval, Grant: g.ID, Detail: fmt.Sprintf(
+			"the grant's exports in its %s window would pass %d rows, and above that it needs two approvers", g.window, p.bulkAbove)}, nil, nil
 	case RefusedBulk:
 		return 7, &Refusal{Reason: ReasonBulk, Grant: g.ID, Detail: fmt.Sprintf(
-			"values above %d per run leave only through the sealed export (POST /v1/reveal/export)", p.bulkAbove)}, nil
+			"values above %d per run, or per grant in its %s window, leave only through the sealed export (POST /v1/reveal/export)",
+			p.bulkAbove, g.window)}, nil, nil
 	default:
-		return 0, nil, fmt.Errorf("reveal: grant state answered %q", out.Refused)
+		return 0, nil, nil, fmt.Errorf("reveal: grant state answered %q", out.Refused)
 	}
 }
 
@@ -642,6 +732,21 @@ func recipientFingerprint(s string) (string, error) {
 func RecipientFingerprint(pub []byte) string {
 	sum := sha256.Sum256(pub)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// CallerText reports whether s is printable text of at most max bytes: valid
+// UTF-8 with no control characters. Caller strings are written to the audit
+// stream; one that is not is refused rather than recorded.
+func CallerText(s string, max int) bool {
+	if s == "" || len(s) > max || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return false
+		}
+	}
+	return true
 }
 
 func contains(list []string, s string) bool {

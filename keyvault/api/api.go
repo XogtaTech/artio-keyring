@@ -190,16 +190,20 @@ func Routes(o Options) http.Handler {
 	// may reach the vault at all, and writing is not exempt from that — see
 	// Options.APIToken for why an unauthenticated /v1/encrypt reads a column
 	// out of the lake without ever calling /v1/decrypt.
-	mux.HandleFunc("POST /v1/encrypt", s.authenticated(s.limited(s.encrypt)))
-	mux.HandleFunc("POST /v1/decrypt", s.authenticated(s.restricted(s.limited(s.decrypt))))
+	//
+	// Every body is bounded (bounded): the data routes by maxDataBytes, the
+	// operator routes by maxAdminBytes. Past it the answer is 413 and
+	// nothing is decoded.
+	mux.HandleFunc("POST /v1/encrypt", s.authenticated(s.limited(bounded(maxDataBytes, s.encrypt))))
+	mux.HandleFunc("POST /v1/decrypt", s.authenticated(s.restricted(s.limited(bounded(maxDataBytes, s.decrypt)))))
 	mux.HandleFunc("GET /v1/subject", s.authenticated(s.restricted(s.limited(s.subject))))
-	mux.HandleFunc("POST /v1/link", s.authenticated(s.restricted(s.limited(s.link))))
-	mux.HandleFunc("POST /v1/erase", s.authenticated(s.restricted(s.limited(s.erase))))
+	mux.HandleFunc("POST /v1/link", s.authenticated(s.restricted(s.limited(bounded(maxAdminBytes, s.link)))))
+	mux.HandleFunc("POST /v1/erase", s.authenticated(s.restricted(s.limited(bounded(maxAdminBytes, s.erase)))))
 	mux.HandleFunc("GET /v1/rotation", s.authenticated(s.restricted(s.limited(s.coverage))))
-	mux.HandleFunc("POST /v1/rotate", s.authenticated(s.restricted(s.limited(s.rotate))))
+	mux.HandleFunc("POST /v1/rotate", s.authenticated(s.restricted(s.limited(bounded(maxAdminBytes, s.rotate)))))
 	mux.HandleFunc("GET /v1/holds", s.authenticated(s.restricted(s.limited(s.holds))))
-	mux.HandleFunc("POST /v1/investigate", s.authenticated(s.restricted(s.limited(s.investigate))))
-	mux.HandleFunc("POST /v1/purge", s.authenticated(s.restricted(s.limited(s.purge))))
+	mux.HandleFunc("POST /v1/investigate", s.authenticated(s.restricted(s.limited(bounded(maxAdminBytes, s.investigate)))))
+	mux.HandleFunc("POST /v1/purge", s.authenticated(s.restricted(s.limited(bounded(maxAdminBytes, s.purge)))))
 	// Authorised reads for engines. Behind s.identified rather than
 	// s.authenticated and s.restricted: the caller holds no vault secret, only
 	// a workload identity token, and a grant in the reveal policy is the
@@ -618,4 +622,27 @@ func complianceJSON(c *pgstore.Compliance) map[string]any {
 			"rather than left to be reconstructed."
 	}
 	return out
+}
+
+// maxDataBytes bounds a /v1/encrypt or /v1/decrypt body, as maxRevealBytes
+// bounds a reveal: a few hundred thousand values, well above the engines'
+// batches. maxAdminBytes bounds the operator routes (link, erase, rotate,
+// investigate, purge), whose bodies are a few fields and an authorization.
+const (
+	maxDataBytes  = maxRevealBytes
+	maxAdminBytes = 1 << 20
+)
+
+// bounded refuses a body larger than limit with 413 before the handler reads
+// it, and caps what the handler can read at limit, so a body without a
+// declared length cannot run past it either.
+func bounded(limit int64, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > limit {
+			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		h(w, r)
+	}
 }

@@ -699,12 +699,17 @@ func kekSetFrom(env secretenv.Env, name, priorName string, version int, label st
 }
 
 // dbRevealState is the reveal policy's State over this vault's database: the
-// two packages' Charge and Outcome have the same fields, so each converts.
+// two packages' Charge, Outcome and Refund have the same fields, so each
+// converts.
 type dbRevealState struct{ s *revealstate.Store }
 
 func (d dbRevealState) Charge(ctx context.Context, c reveal.Charge) (reveal.Outcome, error) {
 	o, err := d.s.Charge(ctx, revealstate.Charge(c))
 	return reveal.Outcome(o), err
+}
+
+func (d dbRevealState) Refund(ctx context.Context, r reveal.Refund) error {
+	return d.s.Refund(ctx, revealstate.Refund(r))
 }
 
 func (d dbRevealState) Used(ctx context.Context, grant string, window time.Duration, now time.Time) (int64, error) {

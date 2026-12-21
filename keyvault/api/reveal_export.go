@@ -89,9 +89,13 @@ func (s *server) revealExport(w http.ResponseWriter, r *http.Request) {
 		malformed("malformed request body")
 		return
 	}
-	ev.Purpose, ev.Column, ev.Class, ev.QueryID = req.Purpose, req.Column, req.Class, req.QueryID
-	ev.Recipient = req.RecipientName
 	ev.Requested = len(req.Values)
+	if !callerStrings(req.Column, req.QueryID, req.RecipientName) {
+		malformed(callerStringsMsg)
+		return
+	}
+	ev.Purpose, ev.Column, ev.Class, ev.QueryID = req.Purpose, req.Column, req.Class, req.QueryID
+	ev.RecipientLabel = req.RecipientName
 	distinct := map[string]struct{}{}
 	for _, sub := range req.Subjects {
 		distinct[sub] = struct{}{}
@@ -104,10 +108,6 @@ func (s *server) revealExport(w http.ResponseWriter, r *http.Request) {
 		malformed("an export names at least one value; subjects and values are positional and the same length")
 		return
 	}
-	if strings.TrimSpace(req.RecipientName) == "" {
-		malformed("recipient_name is required: it names the key on the manifest and the audit line")
-		return
-	}
 	keyBytes, err := hex.DecodeString(req.RecipientKey)
 	var pub hpke.PublicKey
 	if err == nil {
@@ -117,12 +117,15 @@ func (s *server) revealExport(w http.ResponseWriter, r *http.Request) {
 		malformed("recipient_key is not a hex MLKEM768-X25519 public key")
 		return
 	}
+	// The recipient is the key, by its fingerprint, which the grant checks.
+	// recipient_name is the caller's label and decides nothing.
+	ev.Recipient = reveal.RecipientFingerprint(keyBytes)
 	if req.TTLSeconds < 0 {
 		malformed("ttl_seconds is negative")
 		return
 	}
 
-	grant, err := s.reveal.Authorize(r.Context(), id, reveal.Request{
+	spend, err := s.reveal.AuthorizeSpend(r.Context(), id, reveal.Request{
 		Purpose: req.Purpose, Column: req.Column, Class: req.Class, Rows: len(req.Values),
 		Export: true, RecipientKey: keyBytes,
 	})
@@ -130,10 +133,14 @@ func (s *server) revealExport(w http.ResponseWriter, r *http.Request) {
 		s.revealRefused(r, w, &ev, done, err)
 		return
 	}
+	grant := spend.Grant
 	ev.Grant = grant
 
-	keys, err := s.store.Resolve(r.Context(), req.Subjects)
+	// Held until the artifact is written, as for a reveal: an erasure waits.
+	keys, release, err := s.store.ResolveHeld(r.Context(), req.Subjects)
+	defer release()
 	if err != nil {
+		s.refund(r, spend, len(req.Values), revealFailedByCaller(err))
 		var shredded *pgstore.ErrShredded
 		switch {
 		case errors.As(err, &shredded):
@@ -157,6 +164,7 @@ func (s *server) revealExport(w http.ResponseWriter, r *http.Request) {
 	for i, k := range keys {
 		plain, err := batch.Decrypt(k.DEK, req.Values[i])
 		if err != nil {
+			s.refund(r, spend, len(req.Values), true)
 			done(http.StatusBadRequest, reveal.OutcomeFailed, "does-not-open")
 			fail(http.StatusBadRequest, "does-not-open",
 				"value at position "+itoa(i)+" does not open under its subject's key")
@@ -170,7 +178,7 @@ func (s *server) revealExport(w http.ResponseWriter, r *http.Request) {
 		ttl = maxRevealExportTTL
 	}
 	manifest := sealed.Manifest{
-		Recipient: req.RecipientName, Requester: id.Subject, RequestID: ev.RequestID,
+		Recipient: ev.Recipient, Requester: id.Subject, RequestID: ev.RequestID,
 		CreatedAt: start.UTC(), ExpiresAt: start.Add(ttl).UTC(), Rows: len(req.Values),
 		Approvals: s.reveal.Approvers(grant),
 	}
@@ -180,6 +188,7 @@ func (s *server) revealExport(w http.ResponseWriter, r *http.Request) {
 	h.Set("Trailer", "X-Rows")
 	sw, err := sealed.NewWriter(w, pub, manifest, 0)
 	if err != nil {
+		s.refund(r, spend, len(req.Values), false)
 		s.log.ErrorContext(r.Context(), "reveal export could not start", "error", err)
 		done(http.StatusInternalServerError, reveal.OutcomeFailed, "internal")
 		return
@@ -214,7 +223,7 @@ func (s *server) revealExport(w http.ResponseWriter, r *http.Request) {
 	}
 	s.m.values.With("reveal_export").Add(float64(rows))
 	s.log.WarnContext(r.Context(), "sealed export written: the artifact holds revealed values",
-		"grant", grant, "recipient", req.RecipientName, "rows", rows,
+		"grant", grant, "recipient", ev.Recipient, "recipient_label", req.RecipientName, "rows", rows,
 		"expires_at", manifest.ExpiresAt, "request_id", ev.RequestID)
 	done(http.StatusOK, reveal.OutcomeAllowed, "")
 }

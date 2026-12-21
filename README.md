@@ -33,7 +33,7 @@ the [Artio data platform](https://github.com/xogtatech/artio).
 | Resolve index (in-memory or mapped file) | Implemented |
 | Read-only vault on a standby | Implemented; see the threat model for what it can read |
 | KEK rotation | Implemented: online, resumable, approved by a merged pull request |
-| Authorised reads for engines (`POST /v1/reveal/decrypt`, `POST /v1/reveal/check`, `POST /v1/reveal/export`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, optional rate, expiry) instead of the shared token and capability; one run reveals at most `bulk_above` values (default 10,000), beyond which values leave only as an HPKE-sealed export to a recipient key the grant names; ceilings, rate and run counts are kept in the vault's Postgres, shared by replicas and kept across restarts; a check answers whether a grant covers a request without charging it; every request audited without values |
+| Authorised reads for engines (`POST /v1/reveal/decrypt`, `POST /v1/reveal/check`, `POST /v1/reveal/export`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, optional rate, expiry) instead of the shared token and capability; a grant reveals at most `bulk_above` values in the clear per (sliding) window and one run at most `bulk_above` in all (default 10,000), beyond which values leave only as an HPKE-sealed export to a recipient key the grant names; failed reveals are refunded and bounded by `max_failed_rows`; ceilings, rate and run counts are kept in the vault's Postgres, shared by replicas and kept across restarts; an erasure waits for reveals in flight on its subject; a check answers whether a grant covers a request without charging it; every request audited without values |
 | HSM / cloud KMS custody of the KEKs | Not implemented. KEKs come from owner-only files (or, under `-allow-env-secrets`, the environment) |
 
 The current release is v1.5.0 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
@@ -197,14 +197,31 @@ open only when a grant covers the principal, the purpose, the column and the
 class, within its per-request ceiling, its volume per window and its
 lifetime; a bulk grant names two approvers. A refusal says which term failed
 (`identity`, `no-grant`, `purpose`, `column`, `class`, `expired`,
-`request-limit`, `volume`, `bulk`, `rate` as 429 with `Retry-After`, and for
-an export `recipient` and `approval`). A grant may carry `rate_per_second`
+`request-limit`, `volume`, `bulk`, `failures`, `rate` as 429 with
+`Retry-After`, and for an export `recipient` and `approval`). A grant may carry `rate_per_second`
 and `burst`; Keyring applies them when present and does not require them.
-One run (the identity token's `run_id`, else its `jti`, else its `sub`) may
-reveal at most `bulk_above` values through this route; past that it is 403
-`bulk` and the values leave only through the sealed export. An erased subject is 410 and a subject the
-vault never protected is 404, with no values: nothing is returned in place of
-what cannot be read. Each request, allowed or refused, is one `"msg":"reveal"`
+A grant may reveal at most `bulk_above` values in the clear through this
+route in its window, whatever the runs, tokens or replicas, and one run (the
+identity token's `run_id`, else its `jti`, else its `sub`) at most
+`bulk_above` in all; past either it is 403 `bulk` and the values leave only
+through the sealed export. The window slides: it is kept as 64 slots of
+`window`/64 and a request counts the current slot and the 64 before it, so
+there is no boundary at which a grant can take `max_rows` twice. An erased
+subject is 410 and a subject the vault never protected is 404, with no
+values: nothing is returned in place of what cannot be read. Those answers
+are the grant holder's: a caller holding no grant gets 403 `no-grant`
+whatever the subjects. A request that reveals nothing is refunded (its
+values go back to the window, the clear count and the run; the rate bucket
+is not refunded), and values that failed because of the request (erased or
+unknown subjects, values that do not open) count toward the grant's
+`max_failed_rows` per window (default its `max_rows_per_request`), past which
+the grant is 403 `failures` until they age out. A reveal holds its subjects'
+rows (`FOR SHARE`) until it has answered, and an erasure locks them, so an
+erasure waits for reveals in flight and no value is revealed after its
+subject's `erased_at`; a read-only vault, which cannot lock its standby's
+rows, sees the erasure as the standby replays it. `column` is printable text
+of up to 256 bytes and `query_id` and `recipient_name` up to 128 (400
+`malformed` otherwise); every string on the audit line is capped. Each request, allowed or refused, is one `"msg":"reveal"`
 line on the log with `op` (`decrypt`, `check` or `export`), the principal, purpose,
 column, class, grant, run and query ids and counts, and never a subject or a
 value.
@@ -252,9 +269,14 @@ Trailer: X-Rows
 The artifact is HPKE-sealed to the recipient's public key; nothing in the
 platform can open it. The grant must name that key in `recipients` (the hex
 key, or `sha256:` and the hex SHA-256 of its bytes); any other key is 403
-`recipient` before anything is charged or opened. Above `bulk_above` values
-the grant must name two approvers other than its principal (403 `approval`),
-and they go on the artifact's manifest. The grant's volume window is charged
+`recipient` before anything is charged or opened. The manifest and the audit
+line name the recipient by that key's fingerprint; `recipient_name` is an
+optional label, logged as `recipient_label`, which decides nothing. Above
+`bulk_above` values the grant must name two approvers other than its
+principal (403 `approval`), and they go on the artifact's manifest; a grant
+without two approvers may export at most `bulk_above` values per window in
+all, so repeated exports at or under it are refused `approval` once they add
+up past it. The grant's volume window is charged
 with the whole export; the per-request ceiling, the rate and the run count do
 not apply. Every value is opened once before anything is written, so an erased
 or unknown subject, or a value that does not open, fails the request with its
@@ -268,12 +290,14 @@ artio-keyring export-keygen -pub recipient.pub -priv recipient.key
 artio-keyring export-open -in export.sealed -priv recipient.key > values.ndjson 2> manifest.json
 ```
 
-The grant counters (each grant's volume window and rate bucket, each run's
-count toward `bulk_above`) are rows in the vault's Postgres
-(`reveal_grant_window`, `reveal_grant_rate`, `reveal_run_count`, in the
-schema `-migrate` applies). Every replica charges the same rows and a restart
-resumes them; each increment checks its ceiling in the statement that makes
-it, and a request refused by one ceiling charges none. When the counters
+The grant counters (each grant's sliding window of values revealed, in the
+clear, exported and failed, its rate bucket, each run's count toward
+`bulk_above`) are rows in the vault's Postgres (`reveal_grant_slot`,
+`reveal_grant_rate`, `reveal_run_count`, in the schema `-migrate` applies).
+Every replica charges the same rows and a restart resumes them; a charge
+holds a transaction-scoped lock on its grant while it checks every ceiling
+and charges them, and a request refused by one ceiling charges none. A
+ceiling of zero is refused, never read as "no ceiling". When the counters
 cannot be reached the request is 503 `state` and nothing is opened.
 Replicas need synchronised clocks, as they already do for token expiry.
 

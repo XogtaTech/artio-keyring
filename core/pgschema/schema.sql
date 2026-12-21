@@ -377,11 +377,18 @@ CREATE OR REPLACE TRIGGER vault_state_ratchet_trg
 -- Reveal grant counters (Artio's reveal policy). A grant's ceilings are only
 -- ceilings if every replica, and the process after a restart, reads and
 -- charges the same counters. No column holds a value, a subject or a token;
--- run_key is a SHA-256 of the identity's issuer and run.
-CREATE TABLE IF NOT EXISTS reveal_grant_window (
-    grant_id     text        PRIMARY KEY,
-    window_start timestamptz NOT NULL,
-    used         bigint      NOT NULL CHECK (used >= 0)
+-- run_key is a SHA-256 of the identity's issuer and run. A grant's window is
+-- kept in slots of slot_len microseconds and slides.
+DROP TABLE IF EXISTS reveal_grant_window;
+CREATE TABLE IF NOT EXISTS reveal_grant_slot (
+    grant_id text   NOT NULL,
+    slot_len bigint NOT NULL CHECK (slot_len > 0),
+    slot     bigint NOT NULL,
+    used     bigint NOT NULL DEFAULT 0 CHECK (used >= 0),
+    clear    bigint NOT NULL DEFAULT 0 CHECK (clear >= 0),
+    exported bigint NOT NULL DEFAULT 0 CHECK (exported >= 0),
+    failed   bigint NOT NULL DEFAULT 0 CHECK (failed >= 0),
+    PRIMARY KEY (grant_id, slot_len, slot)
 );
 CREATE TABLE IF NOT EXISTS reveal_grant_rate (
     grant_id text             PRIMARY KEY,
