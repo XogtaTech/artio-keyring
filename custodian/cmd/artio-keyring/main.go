@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xogtatech/artio-keyring/core/link"
 	"github.com/xogtatech/artio-keyring/core/secretenv"
 )
 
@@ -51,6 +52,9 @@ func main() {
 	allowEnv := flag.Bool(secretenv.AllowEnvFlag, false,
 		"accept a credential from its plain environment variable NAME, warned about, "+
 			"instead of only from NAME_FILE (or "+secretenv.AllowEnvEnv+"=1)")
+	allowLoopback := flag.Bool(link.AllowLoopbackHTTPFlag, false,
+		"development only: accept "+EndpointEnv+" as plain http to a loopback address, warned about "+
+			"(or "+link.AllowLoopbackHTTPEnv+"=1); http to any other host is refused")
 	flag.Usage = usage
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
@@ -63,6 +67,13 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
+	// The recipient's side of a sealed export touches no vault.
+	switch args[0] {
+	case "export-keygen":
+		os.Exit(cmdExportKeygen(args[1:]))
+	case "export-open":
+		os.Exit(cmdExportOpen(args[1:]))
+	}
 	strict, err := secretenv.Strict(secretenv.OS, *requireFiles, *allowEnv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -71,6 +82,10 @@ func main() {
 	endpoint := strings.TrimRight(strings.TrimSpace(getenv(EndpointEnv)), "/")
 	if endpoint == "" {
 		fmt.Fprintf(os.Stderr, "%s is required\n", EndpointEnv)
+		os.Exit(2)
+	}
+	if err := checkEndpoint(endpoint, *allowLoopback); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	// Both credentials from NAME_FILE (owner-only) or, only under the opt-in,
@@ -89,7 +104,13 @@ func main() {
 		endpoint: endpoint,
 		cap:      capability,
 		token:    token,
-		http:     &http.Client{Timeout: 30 * time.Second},
+		http: &http.Client{Timeout: 30 * time.Second,
+			// An endpoint changes by configuration, never by a Location
+			// header: a redirect could replay the credentials elsewhere or
+			// over plain http.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("artio-keyring: vault redirects are not permitted")
+			}},
 	}
 
 	var code int
@@ -131,9 +152,14 @@ func usage() {
   sweep        purge retained copies whose obligation has expired
   rotation     which KEK version the estate's keys sit under
   rotate       move keys onto the current KEK, given an approved authorization
+  export-keygen  make a recipient key pair for a sealed export (no vault)
+  export-open    open a sealed export with the recipient's private key (no vault)
 
 Environment:
-  ARTIO_KEYRING_URI                      vault endpoint (required)
+  ARTIO_KEYRING_URI                      vault endpoint (required), https
+  ARTIO_ALLOW_LOOPBACK_HTTP=1            same as -allow-loopback-http: accept
+                                         http to a loopback address, for
+                                         development only
   ARTIO_KEYRING_RESTRICTED_CAPABILITY    credential for identity operations
   ARTIO_KEYRING_API_TOKEN                the vault's bearer token (required)
   ARTIO_ALLOW_ENV_SECRETS=1              same as -allow-env-secrets
@@ -576,4 +602,21 @@ func firstTen(v any) string {
 		return s[:10]
 	}
 	return s
+}
+
+// checkEndpoint applies the link rule (core/link) to ARTIO_KEYRING_URI, and
+// warns on stderr for an accepted plaintext loopback endpoint.
+func checkEndpoint(endpoint string, flagAllow bool) error {
+	allow, err := link.LoopbackHTTPAllowed(flagAllow)
+	if err != nil {
+		return err
+	}
+	plaintext, err := link.Check(EndpointEnv, endpoint, allow)
+	if err != nil {
+		return err
+	}
+	if plaintext {
+		fmt.Fprintln(os.Stderr, "warning:", link.Warning(EndpointEnv))
+	}
+	return nil
 }

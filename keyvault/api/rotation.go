@@ -74,8 +74,12 @@ type rotateResponse struct {
 // makes: a vault that asked GitHub itself would be authorised by whatever could
 // answer as GitHub.
 func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
+	// Strict, as the CLI is: a misspelt key in the authorization is refused
+	// rather than read as an empty field.
 	var req rotateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "malformed request")
 		return
 	}

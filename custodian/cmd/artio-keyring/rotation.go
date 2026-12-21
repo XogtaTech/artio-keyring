@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"os"
 	"sort"
 	"strconv"
+
+	"github.com/xogtatech/artio-keyring/core/rotation"
 )
 
 // cmdRotation reports where the estate sits: how many keys under each KEK
@@ -103,9 +106,17 @@ func cmdRotate(c *client, args []string) int {
 		fmt.Fprintf(os.Stderr, "reading the authorization: %v\n", err)
 		return 2
 	}
-	var authorization map[string]any
-	if err := json.Unmarshal(raw, &authorization); err != nil {
-		fmt.Fprintf(os.Stderr, "the authorization is not JSON: %v\n", err)
+	// Strict: a misspelt key (an "Aprovals") is refused here, naming it,
+	// rather than sent as an authorization with nothing in that field.
+	var authorization rotation.Authorization
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&authorization); err != nil {
+		fmt.Fprintf(os.Stderr, "the authorization is not a rotation authorization: %v\n", err)
+		return 2
+	}
+	if dec.More() {
+		fmt.Fprintln(os.Stderr, "the authorization has trailing data after the JSON document")
 		return 2
 	}
 

@@ -33,7 +33,7 @@ the [Artio data platform](https://github.com/xogtatech/artio).
 | Resolve index (in-memory or mapped file) | Implemented |
 | Read-only vault on a standby | Implemented; see the threat model for what it can read |
 | KEK rotation | Implemented: online, resumable, approved by a merged pull request |
-| Authorised reads for engines (`POST /v1/reveal/decrypt`, `POST /v1/reveal/check`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, expiry) instead of the shared token and capability; a check answers whether a grant covers a request without charging it; every request audited without values |
+| Authorised reads for engines (`POST /v1/reveal/decrypt`, `POST /v1/reveal/check`, `POST /v1/reveal/export`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, optional rate, expiry) instead of the shared token and capability; one run reveals at most `bulk_above` values (default 10,000), beyond which values leave only as an HPKE-sealed export to a recipient key the grant names; ceilings, rate and run counts are kept in the vault's Postgres, shared by replicas and kept across restarts; a check answers whether a grant covers a request without charging it; every request audited without values |
 | HSM / cloud KMS custody of the KEKs | Not implemented. KEKs come from owner-only files (or, under `-allow-env-secrets`, the environment) |
 
 The current release is v1.4.0 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
@@ -136,6 +136,13 @@ The operator CLI `artio-keyring` reads `ARTIO_KEYRING_URI`, and reads
 `ARTIO_KEYRING_API_TOKEN` and `ARTIO_KEYRING_RESTRICTED_CAPABILITY` the same
 way: `_FILE` by default, the plain variable only under the same opt-in.
 
+`ARTIO_KEYRING_URI`, and the Go client's `Endpoint`, are https: plain http is
+refused, except to a loopback address (127.0.0.0/8, `::1`, `localhost`) under
+`-allow-loopback-http` (the client's `Options.AllowLoopbackHTTP`) or
+`ARTIO_ALLOW_LOOPBACK_HTTP=1`, for development, with a `PLAINTEXT LINK`
+warning. Neither follows a redirect. A rotation authorization is decoded
+strictly: a misspelt key is refused, naming it.
+
 Operational flags worth knowing:
 
 - **Minting needs a synchronous standby.** Without one, new subjects get a
@@ -186,10 +193,15 @@ open only when a grant covers the principal, the purpose, the column and the
 class, within its per-request ceiling, its volume per window and its
 lifetime; a bulk grant names two approvers. A refusal says which term failed
 (`identity`, `no-grant`, `purpose`, `column`, `class`, `expired`,
-`request-limit`, `volume`, `rate`). An erased subject is 410 and a subject the
+`request-limit`, `volume`, `bulk`, `rate` as 429 with `Retry-After`, and for
+an export `recipient` and `approval`). A grant may carry `rate_per_second`
+and `burst`; Keyring applies them when present and does not require them.
+One run (the identity token's `run_id`, else its `jti`, else its `sub`) may
+reveal at most `bulk_above` values through this route; past that it is 403
+`bulk` and the values leave only through the sealed export. An erased subject is 410 and a subject the
 vault never protected is 404, with no values: nothing is returned in place of
 what cannot be read. Each request, allowed or refused, is one `"msg":"reveal"`
-line on the log with `op` (`decrypt` or `check`), the principal, purpose,
+line on the log with `op` (`decrypt`, `check` or `export`), the principal, purpose,
 column, class, grant, run and query ids and counts, and never a subject or a
 value.
 
@@ -217,9 +229,53 @@ counts the grant's distinct approvers other than its principal. A refusal is
 principal holds none), or 400 `malformed`; each check is one audit line with
 `op` `check`.
 
+Values in bulk leave sealed, in Artio Custody's export format:
+
+```
+POST /v1/reveal/export
+Authorization: Bearer <workload identity token>
+{ "purpose": "kyc-review", "column": "raw.customer.email", "class": "pii",
+  "query_id": "vendor-20261220", "subjects": ["customer:1", "..."], "values": ["enc:…", "..."],
+  "recipient_key": "<hex MLKEM768-X25519 public key>", "recipient_name": "kyc-vendor",
+  "ttl_seconds": 86400 }
+
+200 OK
+Content-Type: application/octet-stream
+Trailer: X-Rows
+<sealed artifact>
+```
+
+The artifact is HPKE-sealed to the recipient's public key; nothing in the
+platform can open it. The grant must name that key in `recipients` (the hex
+key, or `sha256:` and the hex SHA-256 of its bytes); any other key is 403
+`recipient` before anything is charged or opened. Above `bulk_above` values
+the grant must name two approvers other than its principal (403 `approval`),
+and they go on the artifact's manifest. The grant's volume window is charged
+with the whole export; the per-request ceiling, the rate and the run count do
+not apply. Every value is opened once before anything is written, so an erased
+or unknown subject, or a value that does not open, fails the request with its
+status rather than a short artifact. Row *i* is value *i*, JSON-encoded. The
+recipient makes the key pair and opens the artifact with the CLI, which needs
+no vault:
+
+```sh
+artio-keyring export-keygen -pub recipient.pub -priv recipient.key
+# prints {"recipient_key": "<hex>", "fingerprint": "sha256:..."}
+artio-keyring export-open -in export.sealed -priv recipient.key > values.ndjson 2> manifest.json
+```
+
+The grant counters (each grant's volume window and rate bucket, each run's
+count toward `bulk_above`) are rows in the vault's Postgres
+(`reveal_grant_window`, `reveal_grant_rate`, `reveal_run_count`, in the
+schema `-migrate` applies). Every replica charges the same rows and a restart
+resumes them; each increment checks its ceiling in the statement that makes
+it, and a request refused by one ceiling charges none. When the counters
+cannot be reached the request is 503 `state` and nothing is opened.
+Replicas need synchronised clocks, as they already do for token expiry.
+
 The policy file has the same format as Artio Custody's gateway, so one file
-can serve both vaults (Keyring accepts the gateway's `bulk_above` and does not
-apply it: the per-run limit is a rule about card numbers); the design is
+can serve both vaults, `bulk_above` included; it is decoded strictly, an
+unknown key refused at startup. The design is
 [artio-ingest ADR 0004](https://github.com/xogtatech/artio-ingest/blob/main/docs/adr/0004-the-reverse-path.md).
 
 ```json
@@ -229,13 +285,12 @@ apply it: the per-run limit is a rule about card numbers); the design is
     "id": "kyc-review-2026q4", "principal": "risk/kyc-review",
     "purposes": ["kyc-review"], "columns": ["raw.customer.email"], "classes": ["pii"],
     "max_rows_per_request": 10000, "max_rows": 50000, "window": "24h",
-    "not_after": "2027-01-01T00:00:00Z"
-  }]
+    "rate_per_second": 5000, "not_after": "2027-01-01T00:00:00Z",
+    "recipients": ["sha256:3f6c...e1"]
+  }],
+  "bulk_above": 10000
 }
 ```
-
-The volume window is counted in the vault process: with several vaults behind
-one address, divide the ceiling or pin reveal traffic to one.
 
 ## Invariants the database enforces
 

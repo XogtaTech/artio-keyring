@@ -1,6 +1,10 @@
 package reveal
 
 import (
+	"context"
+	"crypto/hpke"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +13,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -21,10 +24,10 @@ const DefaultDualApprovalAbove = 100_000
 // DefaultWindow is the volume window when a grant names none.
 const DefaultWindow = 24 * time.Hour
 
-// DefaultBulkAbove is how many values one run may reveal through Custody's
-// gateway before the rest must leave through the sealed export: the same
-// 10,000 rows above which vaultsvc's export needs two approvers. Keyring does
-// not apply it; bulk is a rule about card numbers.
+// DefaultBulkAbove is how many values one run may reveal before the rest must
+// leave through the sealed export: the same 10,000 rows above which an export
+// needs two approvers. Both vaults apply it, Custody on
+// /v1/reveal/detokenize and Keyring on /v1/reveal/decrypt.
 const DefaultBulkAbove = 10_000
 
 // Reason codes, carried on a refusal and on its audit line. They are the
@@ -48,6 +51,9 @@ const (
 	// ReasonApproval refuses an export above bulk_above whose grant names
 	// fewer than two approvers other than its principal.
 	ReasonApproval = "approval"
+	// ReasonRecipient refuses an export sealed to a key the grant does not
+	// name in its recipients.
+	ReasonRecipient = "recipient"
 )
 
 // Operations, carried on the audit line as op, so an auditor can tell the
@@ -97,20 +103,26 @@ type Grant struct {
 	NotAfter          string   `json:"not_after"`
 	ApprovedBy        []string `json:"approved_by,omitempty"`
 	CDEAttested       bool     `json:"cde_attested,omitempty"`
+	// Recipients are the keys a sealed export under this grant may be sealed
+	// to: each a hex MLKEM768-X25519 public key or its fingerprint,
+	// "sha256:" and the hex SHA-256 of the key's bytes. A grant naming none
+	// cannot export. The caller supplies the key with the export, and an
+	// export to any key not named here is refused.
+	Recipients []string `json:"recipients,omitempty"`
 
-	window    time.Duration
-	notBefore time.Time
-	notAfter  time.Time
+	window     time.Duration
+	notBefore  time.Time
+	notAfter   time.Time
+	recipients map[string]bool // by fingerprint
 }
 
 // File is the policy file's shape.
 type File struct {
 	Issuers           []*Issuer `json:"issuers"`
 	DualApprovalAbove int64     `json:"dual_approval_above,omitempty"`
-	// BulkAbove is how many values one run may reveal through Custody's
-	// gateway (POST /v1/reveal/detokenize) before the rest must go through
-	// the sealed export. Zero is DefaultBulkAbove. Keyring loads it and does
-	// not apply it.
+	// BulkAbove is how many values one run may reveal (Custody's POST
+	// /v1/reveal/detokenize, Keyring's POST /v1/reveal/decrypt) before the
+	// rest must go through the sealed export. Zero is DefaultBulkAbove.
 	BulkAbove int      `json:"bulk_above,omitempty"`
 	Grants    []*Grant `json:"grants"`
 }
@@ -129,6 +141,10 @@ type Options struct {
 	RequireRate bool
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
+	// State keeps the grant counters. The services pass their database's
+	// (see State); nil is a MemoryState, which a restart resets and replicas
+	// do not share, for tests.
+	State State
 }
 
 // Policy is a loaded, validated grant table and its issuers.
@@ -140,29 +156,8 @@ type Policy struct {
 	dualAbove   int64
 	bulkAbove   int
 	now         func() time.Time
-	mu          sync.Mutex
-	used        map[string]*window   // by grant id
-	buckets     map[string]*bucket   // by grant id
-	runs        map[string]*runCount // by run, for bulk_above
-	lastSweep   time.Time
+	state       State
 	grantsTotal int
-}
-
-// runCount is what one run has revealed, kept until its identity token
-// expires.
-type runCount struct {
-	n       int
-	expires time.Time
-}
-
-type window struct {
-	start time.Time
-	n     int64
-}
-
-type bucket struct {
-	tokens float64
-	last   time.Time
 }
 
 var (
@@ -202,10 +197,13 @@ func New(f *File, o Options) (*Policy, error) {
 	if err != nil {
 		return nil, err
 	}
+	state := o.State
+	if state == nil {
+		state = NewMemoryState()
+	}
 	p := &Policy{
-		Verifier: ver, grants: map[string][]*Grant{}, now: now,
-		used: map[string]*window{}, buckets: map[string]*bucket{},
-		runs: map[string]*runCount{}, byID: map[string]*Grant{},
+		Verifier: ver, grants: map[string][]*Grant{}, now: now, state: state,
+		byID:      map[string]*Grant{},
 		dualAbove: f.DualApprovalAbove, bulkAbove: f.BulkAbove,
 	}
 	if p.dualAbove <= 0 {
@@ -231,6 +229,15 @@ func New(f *File, o Options) (*Policy, error) {
 		p.grantsTotal++
 	}
 	return p, nil
+}
+
+// UseState replaces the policy's grant counters with s. It is for wiring at
+// startup, before the policy serves a request: Custody's gateway reaches its
+// State through vaultsvc, which it can only do once it is built.
+func (p *Policy) UseState(s State) {
+	if s != nil {
+		p.state = s
+	}
 }
 
 // Grants is how many grants the policy holds.
@@ -333,6 +340,14 @@ func (g *Grant) validate(o Options, dualAbove int64) error {
 	if o.RequireRate && g.RatePerSecond <= 0 {
 		return bad("has no rate_per_second; a volume ceiling does not bound the rate of requests")
 	}
+	g.recipients = map[string]bool{}
+	for _, r := range g.Recipients {
+		fp, err := recipientFingerprint(r)
+		if err != nil {
+			return bad("recipient %.24q: %v", r, err)
+		}
+		g.recipients[fp] = true
+	}
 	if o.RequireCDE && !g.CDEAttested {
 		return bad("is not cde_attested; a workload receiving card numbers is in the cardholder data environment by definition")
 	}
@@ -355,13 +370,16 @@ type Request struct {
 	Rows    int
 	// CountRun applies the policy's bulk_above to the identity's run: the
 	// values every request of one run has revealed, together, may not exceed
-	// it. Custody's gateway sets it on /v1/reveal/detokenize.
+	// it. Both vaults set it on their reveal route.
 	CountRun bool
 	// Export is a sealed bulk export: one request by design, bounded by the
 	// grant's volume and its approvals rather than by the per-request
 	// ceiling, the rate or bulk_above. Above bulk_above the grant must name
-	// two approvers other than its principal.
+	// two approvers other than its principal, and RecipientKey must be one
+	// of the grant's recipients.
 	Export bool
+	// RecipientKey is the export's recipient public key, as sent.
+	RecipientKey []byte
 }
 
 // GrantInfo is what Check reports about the grant that matches.
@@ -382,23 +400,26 @@ type GrantInfo struct {
 // class and lifetime), without charging anything and without the
 // per-request, volume, rate or per-run checks: it asks whether there is a
 // grant, not whether this request may spend it. On no match it returns the
-// same *Refusal Authorize would for the closest grant.
-func (p *Policy) Check(id Identity, r Request) (*GrantInfo, error) {
+// same *Refusal Authorize would for the closest grant. An error that is not a
+// *Refusal is the grant state being unreachable.
+func (p *Policy) Check(ctx context.Context, id Identity, r Request) (*GrantInfo, error) {
 	if ref := p.precheck(id, r); ref != nil {
 		return nil, ref
 	}
 	now := p.now()
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	var best *Refusal
 	bestStage := -1
 	for _, g := range p.grants[id.Subject] {
 		stage, ref := p.match(g, r, now)
 		if ref == nil {
+			used, err := p.state.Used(ctx, g.ID, g.window, now)
+			if err != nil {
+				return nil, fmt.Errorf("reveal: grant state: %w", err)
+			}
 			info := &GrantInfo{
 				ID: g.ID, Principal: g.Principal, NotAfter: g.notAfter,
 				MaxRows: g.MaxRows, MaxRowsPerRequest: g.MaxRowsPerRequest,
-				Remaining: g.MaxRows - p.usedNow(g, now), Approvers: g.approvers(),
+				Remaining: g.MaxRows - used, Approvers: g.approvers(),
 			}
 			if info.Remaining < 0 {
 				info.Remaining = 0
@@ -441,37 +462,37 @@ func (p *Policy) precheck(id Identity, r Request) *Refusal {
 }
 
 // Authorize finds a grant for the identity and the request, and charges the
-// rows against its volume and rate. It returns the grant's id, or a
-// *Refusal.
-func (p *Policy) Authorize(id Identity, r Request) (string, error) {
+// rows against its volume, its rate and the run's bulk_above in the policy's
+// State, all or nothing. It returns the grant's id, or a *Refusal. Any other
+// error is the State being unreachable, and nothing is revealed: a ceiling
+// that cannot be checked is not one.
+func (p *Policy) Authorize(ctx context.Context, id Identity, r Request) (string, error) {
 	if ref := p.precheck(id, r); ref != nil {
 		return "", ref
 	}
-	grants := p.grants[id.Subject]
 	now := p.now()
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
 
 	// The refusal reported is the one from the grant that came closest, so a
 	// principal with several grants is told what to fix rather than the
 	// first mismatch of an unrelated grant.
 	var best *Refusal
 	bestStage := -1
-	for _, g := range grants {
+	for _, g := range p.grants[id.Subject] {
 		stage, ref := p.check(g, r, now)
 		if ref == nil {
-			// The run's count is the identity's, not the grant's, so it
-			// is checked once a grant allows the request, and a refusal
-			// here is final.
-			if r.CountRun && !r.Export {
-				if ref := p.chargeRun(id, r.Rows, now); ref != nil {
-					ref.Grant = g.ID
-					return "", ref
-				}
+			var err error
+			stage, ref, err = p.charge(ctx, g, id, r, now)
+			if err != nil {
+				return "", err
 			}
-			p.charge(g, r, now)
-			return g.ID, nil
+			if ref == nil {
+				return g.ID, nil
+			}
+			if ref.Reason == ReasonBulk {
+				// The run's count is the identity's, not the grant's, so
+				// a refusal here is final.
+				return "", ref
+			}
 		}
 		if stage > bestStage {
 			best, bestStage = ref, stage
@@ -498,21 +519,22 @@ func (p *Policy) match(g *Grant, r Request, now time.Time) (int, *Refusal) {
 	return 4, nil
 }
 
-// usedNow is what the grant's current window has revealed.
-func (p *Policy) usedNow(g *Grant, now time.Time) int64 {
-	w := p.used[g.ID]
-	if w == nil || now.Sub(w.start) >= g.window {
-		return 0
-	}
-	return w.n
-}
-
-// check evaluates one grant in order, returning how far it got.
+// check evaluates the grant's terms that need no counter, returning how far
+// it got.
 func (p *Policy) check(g *Grant, r Request, now time.Time) (int, *Refusal) {
 	if stage, ref := p.match(g, r, now); ref != nil {
 		return stage, ref
 	}
 	if r.Export {
+		fp := ""
+		if len(r.RecipientKey) > 0 {
+			sum := sha256.Sum256(r.RecipientKey)
+			fp = hex.EncodeToString(sum[:])
+		}
+		if fp == "" || !g.recipients[fp] {
+			return 4, &Refusal{Reason: ReasonRecipient, Grant: g.ID,
+				Detail: "the grant does not name this export's recipient key in its recipients"}
+		}
 		if r.Rows > p.bulkAbove && len(g.approvers()) < 2 {
 			return 4, &Refusal{Reason: ReasonApproval, Grant: g.ID,
 				Detail: fmt.Sprintf("export requires two approvers on the grant above %d rows", p.bulkAbove)}
@@ -521,23 +543,54 @@ func (p *Policy) check(g *Grant, r Request, now time.Time) (int, *Refusal) {
 		return 4, &Refusal{Reason: ReasonRequestLimit, Grant: g.ID,
 			Detail: fmt.Sprintf("%d values requested, the grant allows %d per request", r.Rows, g.MaxRowsPerRequest)}
 	}
-	if p.usedNow(g, now)+int64(r.Rows) > g.MaxRows {
-		return 5, &Refusal{Reason: ReasonVolume, Grant: g.ID,
-			Detail: fmt.Sprintf("the grant's %d values per %s are spent", g.MaxRows, g.window)}
+	if int64(r.Rows) > g.MaxRows {
+		return 5, p.volumeRefusal(g)
 	}
-	if g.RatePerSecond > 0 && !r.Export {
-		b := p.bucketFor(g, now)
-		if b.tokens < float64(r.Rows) {
-			burst := p.burst(g)
-			if float64(r.Rows) > burst {
-				return 6, &Refusal{Reason: ReasonRate, Grant: g.ID,
-					Detail: "one request is larger than the grant's burst"}
-			}
-			wait := time.Duration((float64(r.Rows) - b.tokens) / g.RatePerSecond * float64(time.Second))
-			return 6, &Refusal{Reason: ReasonRate, Grant: g.ID, RetryAfter: wait}
-		}
+	if g.RatePerSecond > 0 && !r.Export && float64(r.Rows) > p.burst(g) {
+		return 6, &Refusal{Reason: ReasonRate, Grant: g.ID,
+			Detail: "one request is larger than the grant's burst"}
 	}
 	return 7, nil
+}
+
+func (p *Policy) volumeRefusal(g *Grant) *Refusal {
+	return &Refusal{Reason: ReasonVolume, Grant: g.ID,
+		Detail: fmt.Sprintf("the grant's %d values per %s are spent", g.MaxRows, g.window)}
+}
+
+// charge spends the request against the grant's counters in State, or
+// refuses and spends nothing. An error is State failing.
+func (p *Policy) charge(ctx context.Context, g *Grant, id Identity, r Request, now time.Time) (int, *Refusal, error) {
+	c := Charge{Grant: g.ID, Rows: int64(r.Rows), Max: g.MaxRows, Window: g.window, Now: now}
+	if g.RatePerSecond > 0 && !r.Export {
+		c.Rate, c.Burst = g.RatePerSecond, p.burst(g)
+	}
+	if r.CountRun && !r.Export {
+		// An entry lives until the identity token expires, so a run's count
+		// lasts as long as anything can present it.
+		c.Run, c.BulkAbove = RunKeyHash(id), int64(p.bulkAbove)
+		c.RunExpires = id.Expires.Add(MaxSkew)
+		if id.Expires.IsZero() {
+			c.RunExpires = now.Add(DefaultWindow)
+		}
+	}
+	out, err := p.state.Charge(ctx, c)
+	if err != nil {
+		return 0, nil, fmt.Errorf("reveal: grant state: %w", err)
+	}
+	switch out.Refused {
+	case "":
+		return 7, nil, nil
+	case RefusedVolume:
+		return 5, p.volumeRefusal(g), nil
+	case RefusedRate:
+		return 6, &Refusal{Reason: ReasonRate, Grant: g.ID, RetryAfter: out.RetryAfter}, nil
+	case RefusedBulk:
+		return 7, &Refusal{Reason: ReasonBulk, Grant: g.ID, Detail: fmt.Sprintf(
+			"values above %d per run leave only through the sealed export (POST /v1/reveal/export)", p.bulkAbove)}, nil
+	default:
+		return 0, nil, fmt.Errorf("reveal: grant state answered %q", out.Refused)
+	}
 }
 
 func (p *Policy) burst(g *Grant) float64 {
@@ -546,31 +599,6 @@ func (p *Policy) burst(g *Grant) float64 {
 	}
 	// A grant without a burst may take one full request at once.
 	return math.Max(g.RatePerSecond, float64(g.MaxRowsPerRequest))
-}
-
-func (p *Policy) bucketFor(g *Grant, now time.Time) *bucket {
-	b := p.buckets[g.ID]
-	burst := p.burst(g)
-	if b == nil {
-		b = &bucket{tokens: burst, last: now}
-		p.buckets[g.ID] = b
-		return b
-	}
-	b.tokens = math.Min(burst, b.tokens+now.Sub(b.last).Seconds()*g.RatePerSecond)
-	b.last = now
-	return b
-}
-
-func (p *Policy) charge(g *Grant, r Request, now time.Time) {
-	w := p.used[g.ID]
-	if w == nil || now.Sub(w.start) >= g.window {
-		w = &window{start: now}
-		p.used[g.ID] = w
-	}
-	w.n += int64(r.Rows)
-	if g.RatePerSecond > 0 && !r.Export {
-		p.buckets[g.ID].tokens -= float64(r.Rows)
-	}
 }
 
 // runKey names the run an identity belongs to: Orchestra's run_id, else the
@@ -587,37 +615,33 @@ func runKey(id Identity) string {
 	}
 }
 
-// chargeRun adds rows to the run's count, or refuses when they would take it
-// above bulk_above. An entry lives until the identity token expires, so a
-// run's count lasts as long as anything can present it. Called under p.mu.
-func (p *Policy) chargeRun(id Identity, rows int, now time.Time) *Refusal {
-	if now.Sub(p.lastSweep) >= time.Minute {
-		for k, rc := range p.runs {
-			if now.After(rc.expires) {
-				delete(p.runs, k)
-			}
+// recipientFingerprint reads a grant's recipient: "sha256:" and 64 hex
+// characters, or a hex MLKEM768-X25519 public key, which is fingerprinted.
+func recipientFingerprint(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if rest, ok := strings.CutPrefix(strings.ToLower(s), "sha256:"); ok {
+		b, err := hex.DecodeString(rest)
+		if err != nil || len(b) != sha256.Size {
+			return "", errors.New("a fingerprint is sha256: and 64 hex characters")
 		}
-		p.lastSweep = now
+		return rest, nil
 	}
-	exp := id.Expires.Add(MaxSkew)
-	if id.Expires.IsZero() {
-		exp = now.Add(DefaultWindow)
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return "", errors.New("not a hex public key or a sha256: fingerprint")
 	}
-	k := runKey(id)
-	rc := p.runs[k]
-	if rc == nil || now.After(rc.expires) {
-		rc = &runCount{}
-		p.runs[k] = rc
+	if _, err := hpke.MLKEM768X25519().NewPublicKey(b); err != nil {
+		return "", errors.New("not an MLKEM768-X25519 public key")
 	}
-	if rc.n+rows > p.bulkAbove {
-		return &Refusal{Reason: ReasonBulk, Detail: fmt.Sprintf(
-			"card numbers above %d per run leave only through the sealed export (POST /v1/reveal/export)", p.bulkAbove)}
-	}
-	rc.n += rows
-	if exp.After(rc.expires) {
-		rc.expires = exp
-	}
-	return nil
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// RecipientFingerprint is the fingerprint a grant names a recipient key by:
+// "sha256:" and the hex SHA-256 of the public key's bytes.
+func RecipientFingerprint(pub []byte) string {
+	sum := sha256.Sum256(pub)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 func contains(list []string, s string) bool {

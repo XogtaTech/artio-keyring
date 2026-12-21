@@ -207,6 +207,7 @@ func Routes(o Options) http.Handler {
 	if s.reveal != nil {
 		mux.HandleFunc("POST /v1/reveal/decrypt", s.identified(reveal.OpDecrypt, s.limited(s.revealDecrypt)))
 		mux.HandleFunc("POST /v1/reveal/check", s.identified(reveal.OpCheck, s.revealCheck))
+		mux.HandleFunc("POST /v1/reveal/export", s.identified(reveal.OpExport, s.limited(s.revealExport)))
 	}
 	// healthz is kept because things point at it; livez and readyz are the
 	// ones that answer different questions.

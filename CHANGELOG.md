@@ -4,6 +4,41 @@ Earlier releases are described on the GitHub releases page.
 
 ## Unreleased
 
+### Security
+- Reveal grant counters are persisted and shared. Each grant's volume window
+  and rate bucket, and each run's count, were kept in the process: a restart
+  reset them and every replica granted the full ceiling again. They are now
+  rows in the vault's Postgres (`reveal_grant_window`, `reveal_grant_rate`,
+  `reveal_run_count`, added to the schema; `artio-keyringd` refuses to start
+  with a reveal policy on a schema without them). Each increment checks its
+  ceiling in the statement that makes it and a request's increments commit
+  together, so racing replicas cannot both take the last of a ceiling and a
+  refused request charges nothing; unreachable counters refuse with 503
+  `state`. Tests against Postgres: a restart keeps the counts, two instances
+  share one ceiling under concurrency, and the bulk boundary holds across
+  instances.
+- Parity with Artio Custody on the reveal path. `bulk_above` (default 10,000)
+  now applies to `/v1/reveal/decrypt` per run (403 `bulk`). A new
+  `POST /v1/reveal/export` writes values in bulk as an HPKE-sealed
+  (MLKEM768-X25519) artifact in Custody's export format (`core/sealed`, a copy
+  of Custody's `core/envelope`), with approvals from the grant above
+  `bulk_above`. A grant's optional `rate_per_second`/`burst` is applied (429)
+  and tested; Keyring still does not require one.
+- An export's recipient is bound to its grant: the grant names its keys in
+  `recipients` (hex key or `sha256:` fingerprint), and an export to any other
+  key is refused 403 `recipient` before anything is charged or opened.
+  `artio-keyring export-keygen` and `export-open` make a recipient key pair
+  and open an export without touching a vault.
+- Links are https only. `ARTIO_KEYRING_URI` (the CLI) and the Go client's
+  `Endpoint` refuse plain http, except to a loopback address under
+  `-allow-loopback-http` / `Options.AllowLoopbackHTTP` /
+  `ARTIO_ALLOW_LOOPBACK_HTTP=1`, warned about. The CLI no longer follows
+  redirects. A consumer whose tests use an httptest server must set the
+  opt-in.
+- Strict config: a rotation authorization is decoded strictly by the CLI and
+  by `POST /v1/rotate`, so a misspelt key is refused, naming it. (The reveal
+  policy was already strict.)
+
 ### Fixed
 - An index build no longer corrupts the dataset table when a dataset name is
   longer than 65,535 bytes. Each name is stored after a 16-bit length, which

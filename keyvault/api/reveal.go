@@ -112,31 +112,14 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 	}
 	ev.Distinct = len(distinct)
 
-	grant, err := s.reveal.Authorize(id, reveal.Request{
+	// CountRun holds the run to the policy's bulk_above: beyond it, values
+	// leave only through the sealed export, as card numbers do in Custody.
+	grant, err := s.reveal.Authorize(r.Context(), id, reveal.Request{
 		Purpose: req.Purpose, Column: req.Column, Class: req.Class, Rows: len(req.Values),
+		CountRun: true,
 	})
 	if err != nil {
-		var ref *reveal.Refusal
-		if !errors.As(err, &ref) {
-			ref = &reveal.Refusal{Reason: reveal.ReasonNoGrant}
-		}
-		ev.Grant = ref.Grant
-		status := http.StatusForbidden
-		switch ref.Reason {
-		case reveal.ReasonRate:
-			status = http.StatusTooManyRequests
-			if ref.RetryAfter > 0 {
-				w.Header().Set("retry-after", strconv.Itoa(int(ref.RetryAfter/time.Second)+1))
-			}
-		case reveal.ReasonMalformed:
-			status = http.StatusBadRequest
-		}
-		done(status, reveal.OutcomeRefused, ref.Reason)
-		msg := "reveal refused"
-		if ref.Detail != "" {
-			msg += ": " + ref.Detail
-		}
-		fail(status, ref.Reason, msg)
+		s.revealRefused(r, w, &ev, done, err)
 		return
 	}
 	ev.Grant = grant
@@ -217,28 +200,48 @@ func (s *server) revealCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev.Purpose, ev.Column, ev.Class = req.Purpose, req.Column, req.Class
-	info, err := s.reveal.Check(id, reveal.Request{Purpose: req.Purpose, Column: req.Column, Class: req.Class})
+	info, err := s.reveal.Check(r.Context(), id, reveal.Request{Purpose: req.Purpose, Column: req.Column, Class: req.Class})
 	if err != nil {
-		var ref *reveal.Refusal
-		if !errors.As(err, &ref) {
-			ref = &reveal.Refusal{Reason: reveal.ReasonNoGrant}
-		}
-		ev.Grant = ref.Grant
-		status := http.StatusForbidden
-		if ref.Reason == reveal.ReasonMalformed {
-			status = http.StatusBadRequest
-		}
-		done(status, reveal.OutcomeRefused, ref.Reason)
-		msg := "reveal refused"
-		if ref.Detail != "" {
-			msg += ": " + ref.Detail
-		}
-		writeJSON(w, status, map[string]string{"error": msg, "reason": ref.Reason, "grant": ref.Grant})
+		s.revealRefused(r, w, &ev, done, err)
 		return
 	}
 	ev.Grant = info.ID
 	done(http.StatusOK, reveal.OutcomeAllowed, "")
 	writeJSON(w, http.StatusOK, reveal.CheckAnswer(info, req.Purpose, req.Column, req.Class))
+}
+
+// revealRefused answers and audits a refusal from Authorize or Check. A
+// *reveal.Refusal is the caller's own grant's terms, so naming the reason
+// discloses nothing the grant file does not. Any other error is the grant
+// counters being unreachable: a ceiling that cannot be checked is not one, so
+// the request fails with 503 and nothing is opened.
+func (s *server) revealRefused(r *http.Request, w http.ResponseWriter, ev *reveal.Event,
+	done func(status int, outcome, reason string), err error) {
+	var ref *reveal.Refusal
+	if !errors.As(err, &ref) {
+		s.log.ErrorContext(r.Context(), "reveal grant state unavailable", "error", err)
+		done(http.StatusServiceUnavailable, reveal.OutcomeFailed, "state")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "reveal grant state unavailable", "reason": "state"})
+		return
+	}
+	ev.Grant = ref.Grant
+	status := http.StatusForbidden
+	switch ref.Reason {
+	case reveal.ReasonRate:
+		status = http.StatusTooManyRequests
+		if ref.RetryAfter > 0 {
+			w.Header().Set("retry-after", strconv.Itoa(int(ref.RetryAfter/time.Second)+1))
+		}
+	case reveal.ReasonMalformed:
+		status = http.StatusBadRequest
+	}
+	done(status, reveal.OutcomeRefused, ref.Reason)
+	msg := "reveal refused"
+	if ref.Detail != "" {
+		msg += ": " + ref.Detail
+	}
+	writeJSON(w, status, map[string]string{"error": msg, "reason": ref.Reason, "grant": ref.Grant})
 }
 
 // maxRevealBytes bounds a reveal request: a few hundred thousand enciphered

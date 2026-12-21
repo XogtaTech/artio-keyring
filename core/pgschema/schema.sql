@@ -373,3 +373,24 @@ END $$ LANGUAGE plpgsql;
 CREATE OR REPLACE TRIGGER vault_state_ratchet_trg
     BEFORE UPDATE ON vault_state
     FOR EACH ROW EXECUTE FUNCTION vault_state_ratchet();
+
+-- Reveal grant counters (Artio's reveal policy). A grant's ceilings are only
+-- ceilings if every replica, and the process after a restart, reads and
+-- charges the same counters. No column holds a value, a subject or a token;
+-- run_key is a SHA-256 of the identity's issuer and run.
+CREATE TABLE IF NOT EXISTS reveal_grant_window (
+    grant_id     text        PRIMARY KEY,
+    window_start timestamptz NOT NULL,
+    used         bigint      NOT NULL CHECK (used >= 0)
+);
+CREATE TABLE IF NOT EXISTS reveal_grant_rate (
+    grant_id text             PRIMARY KEY,
+    tokens   double precision NOT NULL,
+    last     timestamptz      NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reveal_run_count (
+    run_key text        PRIMARY KEY,
+    n       bigint      NOT NULL CHECK (n >= 0),
+    expires timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reveal_run_count_expires_idx ON reveal_run_count (expires);
