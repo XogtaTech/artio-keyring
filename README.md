@@ -319,6 +319,10 @@ make test-db && make test   # Postgres on :5455, then every module
 ci/check.sh                 # gofmt, vet, build, go test -race over every module
 ```
 
+`ci/check.sh` needs network access to the Go module proxy (the modules
+`go.mod` pins, and the toolchain it names if the local Go is older); for an
+air-gapped run, fill the module cache first and run it with `GOPROXY=off`.
+
 CI (`.github/workflows/ci.yml`) runs `ci/check.sh` on every push and pull
 request, against PostgreSQL 17 and 18, with `ARTIO_KEYRING_TEST_DSN` set so
 the store and API tests run rather than skip.
