@@ -2,7 +2,7 @@
 
 Earlier releases are described on the GitHub releases page.
 
-## Unreleased
+## v1.5.0
 
 ### Security
 - The Go client refuses an `Options.HTTPClient` whose `*http.Transport` sets
@@ -44,6 +44,12 @@ Earlier releases are described on the GitHub releases page.
 - Strict config: a rotation authorization is decoded strictly by the CLI and
   by `POST /v1/rotate`, so a misspelt key is refused, naming it. (The reveal
   policy was already strict.)
+
+### Changed
+- `artio-keyringd` moves to artio-obs v1.2.1 (with artio-secrets v1.5.0):
+  an OTLP exporter header that carries a credential is read from
+  `OTEL_EXPORTER_OTLP_HEADERS_FILE` under the strict-secrets rule, and the
+  metrics textfile is written 0600.
 
 ### Fixed
 - An index build no longer corrupts the dataset table when a dataset name is
