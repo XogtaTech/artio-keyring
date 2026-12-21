@@ -45,6 +45,7 @@ import (
 	"github.com/xogtatech/artio-keyring/keyvault/api"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 	"github.com/xogtatech/artio-keyring/keyvault/reveal"
+	"github.com/xogtatech/artio-keyring/keyvault/revealstate"
 )
 
 // version is set at link time, as the estate release does:
@@ -199,7 +200,8 @@ func main() {
 		"values one caller may encrypt deterministically at once under -deterministic-rate; "+
 			"at least the largest batch a client sends (default one second's worth)")
 	revealPolicy := flag.String("reveal-policy", "",
-		"reveal policy (trusted workload identity issuers and grants, JSON); routes POST /v1/reveal/decrypt. "+
+		"reveal policy (trusted workload identity issuers and grants, JSON); routes POST /v1/reveal/decrypt, "+
+			"/v1/reveal/check and /v1/reveal/export. "+
 			"Empty leaves the route off")
 	revealAudience := flag.String("reveal-audience", "artio-keyring",
 		"the audience workload identity tokens must name for this vault")
@@ -458,7 +460,18 @@ func main() {
 
 	var policy *reveal.Policy
 	if *revealPolicy != "" {
-		policy, err = reveal.Load(*revealPolicy, reveal.Options{Audience: *revealAudience})
+		// The grant counters (ceilings, rate, bulk_above) live in this
+		// vault's database, so replicas share them and a restart keeps them.
+		// A schema without their tables is refused here, not at the first
+		// reveal.
+		st, err := revealstate.New(pool)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		if err := st.Ping(ctx); err != nil {
+			fatalf("%v (run artio-keyringd -migrate)", err)
+		}
+		policy, err = reveal.Load(*revealPolicy, reveal.Options{Audience: *revealAudience, State: dbRevealState{st}})
 		if err != nil {
 			fatalf("%v", err)
 		}
@@ -683,4 +696,17 @@ func kekSetFrom(env secretenv.Env, name, priorName string, version int, label st
 		keks = append(keks, k)
 	}
 	return subjectkey.NewSet(keks...)
+}
+
+// dbRevealState is the reveal policy's State over this vault's database: the
+// two packages' Charge and Outcome have the same fields, so each converts.
+type dbRevealState struct{ s *revealstate.Store }
+
+func (d dbRevealState) Charge(ctx context.Context, c reveal.Charge) (reveal.Outcome, error) {
+	o, err := d.s.Charge(ctx, revealstate.Charge(c))
+	return reveal.Outcome(o), err
+}
+
+func (d dbRevealState) Used(ctx context.Context, grant string, window time.Duration, now time.Time) (int64, error) {
+	return d.s.Used(ctx, grant, window, now)
 }

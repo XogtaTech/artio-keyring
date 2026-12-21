@@ -264,14 +264,14 @@ func TestNewValidates(t *testing.T) {
 	if _, err := New(Options{}); err == nil {
 		t.Error("accepted an empty endpoint")
 	}
-	c, err := New(Options{Endpoint: "http://example.test/"})
+	c, err := New(Options{Endpoint: "https://example.test/"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.window != DefaultWindow || c.concurrency != DefaultConcurrency || c.attempts != DefaultAttempts {
 		t.Error("defaults were not applied")
 	}
-	if c.endpoint != "http://example.test" {
+	if c.endpoint != "https://example.test" {
 		t.Errorf("endpoint = %q, want the trailing slash trimmed", c.endpoint)
 	}
 }
@@ -353,7 +353,7 @@ func TestOneWindowStillOverlaps(t *testing.T) {
 // Splitting must not go below MinPerRequest: past that the round trips cost
 // more than the overlap recovers.
 func TestPlanRespectsMinPerRequest(t *testing.T) {
-	c, err := New(Options{Endpoint: "http://x.test", Concurrency: 8})
+	c, err := New(Options{Endpoint: "https://x.test", Concurrency: 8})
 	if err != nil {
 		t.Fatal(err)
 	}

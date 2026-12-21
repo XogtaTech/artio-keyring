@@ -66,12 +66,15 @@ func (v *vault) start() *client {
 	return &client{token: "test-token", endpoint: srv.URL, cap: "test-capability", http: srv.Client()}
 }
 
-// authFile writes an authorization for the command to send. Its contents do
-// not matter here — the vault verifies it, and these tests are about the loop.
+// authFile writes an authorization for the command to send. Its terms do not
+// matter here — the vault verifies them, and these tests are about the loop —
+// but its shape does: the command decodes it strictly.
 func authFile(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "authorization.json")
-	if err := os.WriteFile(path, []byte(`{"rotation":{"from":1,"to":2}}`), 0o600); err != nil {
+	auth := `{"Request":{"Vault":"artio-keyring","From":1,"To":2},"Repository":"estate/keyring-ops",` +
+		`"PullRequest":7,"Requester":"alice","Merged":true,"MergeCommit":"abc123","Approvals":[]}`
+	if err := os.WriteFile(path, []byte(auth), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -251,5 +254,26 @@ func TestRotateRejectsAnAuthorizationThatIsNotJSON(t *testing.T) {
 	}
 	if v.calls != 0 {
 		t.Errorf("sent an unparseable authorization to the vault %d times, want 0", v.calls)
+	}
+}
+
+// The authorization is Artio's own document, decoded strictly: a misspelt key
+// is refused, naming it, before anything reaches the vault.
+func TestRotateRefusesAMisspeltAuthorization(t *testing.T) {
+	v := &vault{t: t}
+	c := v.start()
+	path := filepath.Join(t.TempDir(), "authorization.json")
+	if err := os.WriteFile(path, []byte(`{"Repository":"estate/keyring-ops","Merged":true,"Aprovals":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr := quiet(t)
+	if got := cmdRotate(c, []string{"-from", "1", "-authorization", path}); got != 2 {
+		t.Fatalf("exited %d, want 2", got)
+	}
+	if !strings.Contains(stderr(), "Aprovals") {
+		t.Error("the refusal does not name the misspelt key")
+	}
+	if v.calls != 0 {
+		t.Errorf("sent a misspelt authorization to the vault %d times, want 0", v.calls)
 	}
 }

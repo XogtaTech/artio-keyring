@@ -8,6 +8,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -85,8 +86,14 @@ func (e *ErrMintingPaused) Error() string {
 }
 
 type Options struct {
-	// Endpoint is the vault's base URL.
+	// Endpoint is the vault's base URL: https. Plain http is refused unless
+	// it is to a loopback address and AllowLoopbackHTTP (or
+	// ARTIO_ALLOW_LOOPBACK_HTTP=1) is set, for development; then it is
+	// warned about. The link carries values and the authority to open them.
 	Endpoint string
+
+	// AllowLoopbackHTTP accepts an http Endpoint to a loopback address.
+	AllowLoopbackHTTP bool
 
 	// Dataset travels with every request so that a later erasure can name
 	// which datasets hold this subject's ciphertext, from what the vault
@@ -160,6 +167,17 @@ func New(o Options) (*Client, error) {
 	}
 	if _, err := url.Parse(ep); err != nil {
 		return nil, fmt.Errorf("artio-keyring: endpoint: %w", err)
+	}
+	allow, err := loopbackHTTPAllowed(o.AllowLoopbackHTTP)
+	if err != nil {
+		return nil, fmt.Errorf("artio-keyring: %w", err)
+	}
+	plaintext, err := checkEndpoint("the artio-keyring endpoint", ep, allow)
+	if err != nil {
+		return nil, err
+	}
+	if plaintext {
+		slog.Warn(linkWarning("the artio-keyring endpoint"), "endpoint", ep)
 	}
 	c := &Client{
 		endpoint: ep, dataset: o.Dataset, auth: o.Auth, capability: o.RestrictedCapability,

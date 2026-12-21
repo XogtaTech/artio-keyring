@@ -36,9 +36,14 @@ func b64u(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
 func workloadToken(t *testing.T, sub string) string {
 	t.Helper()
+	return workloadTokenForRun(t, sub, "run-9")
+}
+
+func workloadTokenForRun(t *testing.T, sub, run string) string {
+	t.Helper()
 	h, _ := json.Marshal(map[string]string{"alg": "RS256", "kid": "k1"})
 	c, _ := json.Marshal(map[string]any{
-		"iss": revealIss, "aud": "artio-keyring", "sub": sub, "run_id": "run-9",
+		"iss": revealIss, "aud": "artio-keyring", "sub": sub, "run_id": run,
 		"exp": time.Now().Add(5 * time.Minute).Unix(),
 	})
 	in := b64u(h) + "." + b64u(c)
