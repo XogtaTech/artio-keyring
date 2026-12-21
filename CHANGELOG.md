@@ -2,6 +2,18 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.5.1
+
+### Fixed
+- `keyvault` and `custodian` now require `artio-keyring/core` v1.5.0, the
+  version whose packages (`core/sealed`, `core/link`) they import. They
+  required core v1.3.0 and built only inside the repository's `go.work`, so
+  `go install …/keyvault/cmd/artio-keyringd@…` and any build with
+  `GOWORK=off` failed. Both modules are now tagged (`keyvault/v1.5.1`,
+  `custodian/v1.5.1`) alongside the release, so the binaries install by
+  version:
+  `go install github.com/xogtatech/artio-keyring/keyvault/cmd/artio-keyringd@v1.5.1`.
+
 ## v1.5.0
 
 ### Security
