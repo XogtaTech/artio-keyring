@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -291,7 +292,7 @@ func TestAuthorizeChecksEveryTerm(t *testing.T) {
 		t.Fatalf("volume: got %s", reason(err))
 	}
 	// The window rolls over.
-	now = now.Add(time.Hour + time.Second)
+	now = now.Add(time.Hour + 2*time.Minute) // a window and a slot
 	if _, err := p.Authorize(t.Context(), who, ok); err != nil {
 		t.Fatalf("after the window: %v", err)
 	}
@@ -392,7 +393,7 @@ func TestCheckChargesNothing(t *testing.T) {
 		t.Fatalf("volume: %s", reason(err))
 	}
 	// The window rolls over and the remaining count with it.
-	now = now.Add(time.Hour + time.Second)
+	now = now.Add(time.Hour + 2*time.Minute) // a window and a slot
 	if info, err := p.Check(t.Context(), who, req); err != nil || info.Remaining != 250 {
 		t.Fatalf("remaining after the window: %+v %v", info, err)
 	}
@@ -449,61 +450,79 @@ func TestCheckRefusesAsAuthorizeDoes(t *testing.T) {
 	}
 }
 
-func TestBulkAboveCountsPerRun(t *testing.T) {
+// bulk_above holds a run (across grants, since a run is the identity's) and
+// a grant (across runs, over its window): past either, values leave only
+// through the sealed export.
+func TestBulkAboveCountsPerRunAndPerGrant(t *testing.T) {
 	now := time.Now()
 	g := baseGrant()
 	g["max_rows"] = 10000
-	p, err := loadPolicyWith(t, map[string]any{"bulk_above": 150}, []map[string]any{g},
-		Options{RequireCDE: true, RequireRate: true, Now: func() time.Time { return now }})
-	if err != nil {
-		t.Fatal(err)
+	other := baseGrant()
+	other["id"], other["columns"] = "recon-2", []string{"raw.card_txn.card_number_2"}
+	load := func() *Policy {
+		p, err := loadPolicyWith(t, map[string]any{"bulk_above": 150}, []map[string]any{g, other},
+			Options{RequireCDE: true, RequireRate: true, Now: func() time.Time { return now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
 	}
+	p := load()
 	if p.BulkAbove() != 150 {
 		t.Fatalf("bulk_above %d", p.BulkAbove())
 	}
-	req := func(rows int) Request {
-		return Request{Purpose: "chargeback", Column: "raw.card_txn.card_number", Class: "pci", Rows: rows, CountRun: true}
+	req := func(col string, rows int) Request {
+		return Request{Purpose: "chargeback", Column: col, Class: "pci", Rows: rows, CountRun: true}
 	}
+	col, col2 := "raw.card_txn.card_number", "raw.card_txn.card_number_2"
 	runA := Identity{Issuer: testIss, Subject: "payments/recon", RunID: "a", Expires: now.Add(10 * time.Minute)}
 	runB := Identity{Issuer: testIss, Subject: "payments/recon", RunID: "b", Expires: now.Add(10 * time.Minute)}
-	if _, err := p.Authorize(t.Context(), runA, req(100)); err != nil {
+	if _, err := p.Authorize(t.Context(), runA, req(col, 100)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.Authorize(t.Context(), runA, req(50)); err != nil {
+	if _, err := p.Authorize(t.Context(), runA, req(col, 50)); err != nil {
 		t.Fatalf("up to the threshold: %v", err)
 	}
 	var r *Refusal
-	if _, err := p.Authorize(t.Context(), runA, req(1)); !errors.As(err, &r) || r.Reason != ReasonBulk ||
-		!strings.Contains(r.Detail, "above 150 per run") || !strings.Contains(r.Detail, "/v1/reveal/export") {
+	if _, err := p.Authorize(t.Context(), runA, req(col, 1)); !errors.As(err, &r) || r.Reason != ReasonBulk ||
+		!strings.Contains(r.Detail, "above 150 per run, or per grant") || !strings.Contains(r.Detail, "/v1/reveal/export") {
 		t.Fatalf("above the threshold: %v", err)
 	}
-	// Another run is counted on its own; the refusal spent nothing.
-	if _, err := p.Authorize(t.Context(), runB, req(100)); err != nil {
-		t.Fatalf("second run: %v", err)
+	// Another run on the same grant: the grant has revealed its 150 in the
+	// clear this window, so it is refused too; the refusals spent nothing.
+	if _, err := p.Authorize(t.Context(), runB, req(col, 1)); reason(err) != ReasonBulk {
+		t.Fatalf("second run on the grant: %s", reason(err))
 	}
-	if info, _ := p.Check(t.Context(), runA, req(1)); info.Remaining != 10000-250 {
-		t.Fatalf("remaining %d, want %d", info.Remaining, 10000-250)
+	if info, _ := p.Check(t.Context(), runA, req(col, 1)); info.Remaining != 10000-150 {
+		t.Fatalf("remaining %d, want %d", info.Remaining, 10000-150)
+	}
+	// The run is held across grants: run a has revealed 150 and the other
+	// grant's clear count is untouched, but the run's is not.
+	if _, err := p.Authorize(t.Context(), runA, req(col2, 1)); reason(err) != ReasonBulk {
+		t.Fatalf("run a on another grant: %s", reason(err))
+	}
+	if _, err := p.Authorize(t.Context(), runB, req(col2, 100)); err != nil {
+		t.Fatalf("run b on another grant: %v", err)
 	}
 	// Without run_id the token's jti names the run.
+	p = load()
+	now = now.Add(time.Hour + 2*time.Minute)
 	j1 := Identity{Issuer: testIss, Subject: "payments/recon", JTI: "j1", Expires: now.Add(10 * time.Minute)}
-	if _, err := p.Authorize(t.Context(), j1, req(100)); err != nil {
+	if _, err := p.Authorize(t.Context(), j1, req(col, 100)); err != nil {
 		t.Fatalf("jti run: %v", err)
 	}
-	if _, err := p.Authorize(t.Context(), j1, req(100)); reason(err) != ReasonBulk {
+	if _, err := p.Authorize(t.Context(), j1, req(col2, 100)); reason(err) != ReasonBulk {
 		t.Fatalf("jti run above: %s", reason(err))
 	}
-	// A route that does not count runs (Keyring's) is not held to it.
-	plain := req(100)
-	plain.CountRun = false
-	if _, err := p.Authorize(t.Context(), runA, plain); err != nil {
-		t.Fatalf("uncounted: %v", err)
+	// Once the window has passed and the token expired, the run and the
+	// grant start again.
+	now = now.Add(time.Hour + 2*time.Minute)
+	j1.Expires = now.Add(10 * time.Minute)
+	if _, err := p.Authorize(t.Context(), j1, req(col, 150)); err == nil {
+		t.Fatal("150 in one request is above max_rows_per_request")
 	}
-	// The count lives as long as the token: once it has expired, the entry
-	// is gone and a new token for the same run starts again.
-	now = now.Add(20 * time.Minute)
-	runA.Expires = now.Add(10 * time.Minute)
-	if _, err := p.Authorize(t.Context(), runA, req(100)); err != nil {
-		t.Fatalf("after the token expired: %v", err)
+	if _, err := p.Authorize(t.Context(), j1, req(col, 100)); err != nil {
+		t.Fatalf("after the window: %v", err)
 	}
 }
 
@@ -606,7 +625,7 @@ func TestCountersLiveInTheState(t *testing.T) {
 	now := time.Now()
 	state := NewMemoryState()
 	g := baseGrant()
-	g["max_rows"] = 1000
+	g["max_rows"] = 400
 	g["max_rows_per_request"] = 1000
 	g["rate_per_second"] = 1_000_000
 	load := func() *Policy {
@@ -627,8 +646,8 @@ func TestCountersLiveInTheState(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted := load()
-	if info, _ := restarted.Check(t.Context(), a, req(1, true)); info.Remaining != 800 {
-		t.Fatalf("after a restart: remaining %d, want 800", info.Remaining)
+	if info, _ := restarted.Check(t.Context(), a, req(1, true)); info.Remaining != 200 {
+		t.Fatalf("after a restart: remaining %d, want 200", info.Remaining)
 	}
 	replica := load()
 	// The run is at 200 of 300 on either replica.
@@ -639,13 +658,11 @@ func TestCountersLiveInTheState(t *testing.T) {
 		t.Fatalf("up to bulk_above: %v", err)
 	}
 	b := Identity{Issuer: testIss, Subject: "payments/recon", RunID: "b", Expires: now.Add(time.Hour)}
-	if _, err := replica.Authorize(t.Context(), b, req(300, true)); err != nil {
-		t.Fatal(err)
+	// The grant has revealed 300 of its 300 in the clear, on any replica.
+	if _, err := replica.Authorize(t.Context(), b, req(1, true)); reason(err) != ReasonBulk {
+		t.Fatalf("the grant's bulk_above across replicas: %s", reason(err))
 	}
-	if _, err := first.Authorize(t.Context(), b, req(300, false)); err != nil {
-		t.Fatal(err)
-	}
-	// 900 of 1000 spent across three policies; the ceiling is one ceiling.
+	// 300 of 400 spent across three policies; the ceiling is one ceiling.
 	if _, err := first.Authorize(t.Context(), b, req(101, false)); reason(err) != ReasonVolume {
 		t.Fatalf("volume across replicas: %s", reason(err))
 	}
@@ -658,6 +675,9 @@ func (brokenState) Charge(context.Context, Charge) (Outcome, error) {
 }
 func (brokenState) Used(context.Context, string, time.Duration, time.Time) (int64, error) {
 	return 0, errors.New("database unreachable")
+}
+func (brokenState) Refund(context.Context, Refund) error {
+	return errors.New("database unreachable")
 }
 
 // A ceiling that cannot be checked is not one: an unreachable State refuses
@@ -675,5 +695,50 @@ func TestUnreachableStateFailsClosed(t *testing.T) {
 	}
 	if _, err := p.Check(t.Context(), Identity{Subject: "payments/recon"}, req); err == nil || errors.As(err, &r) {
 		t.Fatalf("check with unreachable state: %v", err)
+	}
+}
+
+// Caller strings are bounded printable text, and every audit string is
+// capped whatever reaches it.
+func TestCallerStringsAreBounded(t *testing.T) {
+	for s, want := range map[string]bool{
+		"raw.card_txn.card_number":     true,
+		"":                             false,
+		strings.Repeat("a", 129):       false,
+		"q\n{\"outcome\":\"allowed\"}": false,
+		"q\x00":                        false,
+		"\xff":                         false,
+		"spaces are fine":              true,
+	} {
+		if got := CallerText(s, MaxLabelLength); got != want {
+			t.Errorf("CallerText(%.20q) = %v", s, got)
+		}
+	}
+	var buf strings.Builder
+	Record(t.Context(), slog.New(slog.NewJSONHandler(&buf, nil)), Event{QueryID: strings.Repeat("x", 100_000)})
+	if buf.Len() > 4096 || !strings.Contains(buf.String(), "(truncated)") {
+		t.Fatalf("audit line of %d bytes", buf.Len())
+	}
+}
+
+// MemoryState, like the database, refuses a charge whose ceilings are zero:
+// zero is never "no ceiling".
+func TestStateRefusesZeroCeilings(t *testing.T) {
+	m := NewMemoryState()
+	ok := Charge{Grant: "g", Rows: 1, Max: 10, Window: time.Hour, ClearMax: 10, MaxFailed: 10, Now: time.Now()}
+	if _, err := m.Charge(t.Context(), ok); err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(*Charge){
+		"max":    func(c *Charge) { c.Max = 0 },
+		"clear":  func(c *Charge) { c.ClearMax = 0 },
+		"failed": func(c *Charge) { c.MaxFailed = 0 },
+		"export": func(c *Charge) { c.Export, c.ExportMax = true, 0 },
+	} {
+		c := ok
+		mut(&c)
+		if _, err := m.Charge(t.Context(), c); err == nil {
+			t.Errorf("%s: a zero ceiling was charged", name)
+		}
 	}
 }

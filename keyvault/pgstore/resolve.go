@@ -45,6 +45,39 @@ type subjectRow struct {
 //
 // The returned DEKs are live key material. The caller must Zero them.
 func (s *Store) Resolve(ctx context.Context, subjects []string) ([]Key, error) {
+	return s.resolve(ctx, s.pool, false, subjects)
+}
+
+// ResolveHeld is Resolve for a reveal: it holds the subjects' rows (FOR
+// SHARE, in a transaction) until release is called, which the caller does
+// once the values have been answered. An erasure locks the same rows FOR
+// UPDATE, so it waits for every reveal in flight on them, on any vault
+// process; and a reveal that arrives during an erasure waits for it and then
+// reads the subject as erased. No value is revealed after its subject's
+// erased_at. release must be called, also on an error (it is then a no-op).
+//
+// A read-only vault cannot lock rows on its standby: it resolves as Resolve
+// does, and an erasure reaches it as the standby replays it.
+func (s *Store) ResolveHeld(ctx context.Context, subjects []string) (keys []Key, release func(), err error) {
+	release = func() {}
+	if s.role == RoleReadOnly {
+		keys, err = s.resolve(ctx, s.pool, false, subjects)
+		return keys, release, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, release, fmt.Errorf("pgstore: begin: %w", err)
+	}
+	release = func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+	keys, err = s.resolve(ctx, tx, true, subjects)
+	if err != nil {
+		release()
+		return nil, func() {}, err
+	}
+	return keys, release, nil
+}
+
+func (s *Store) resolve(ctx context.Context, q querier, hold bool, subjects []string) ([]Key, error) {
 	distinct := make([]string, 0, len(subjects))
 	seen := make(map[string]struct{}, len(subjects))
 	for _, subject := range subjects {
@@ -58,7 +91,7 @@ func (s *Store) Resolve(ctx context.Context, subjects []string) ([]Key, error) {
 		distinct = append(distinct, subject)
 	}
 
-	live, erased, err := s.lookupSubjects(ctx, distinct)
+	live, erased, err := s.lookupSubjects(ctx, q, hold, distinct)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +143,8 @@ func Zero(keys []Key) {
 
 // lookupSubjects reads what the table holds for these subjects: the live ones
 // with their key material, and the moment each erased one was destroyed.
-func (s *Store) lookupSubjects(ctx context.Context, subjects []string) (
+// With hold, the rows are locked FOR SHARE until q's transaction ends.
+func (s *Store) lookupSubjects(ctx context.Context, q querier, hold bool, subjects []string) (
 	map[string]subjectRow, map[string]time.Time, error,
 ) {
 	live := map[string]subjectRow{}
@@ -118,9 +152,13 @@ func (s *Store) lookupSubjects(ctx context.Context, subjects []string) (
 	if len(subjects) == 0 {
 		return live, erased, nil
 	}
-	rows, err := s.pool.Query(ctx, `
+	query := `
 		SELECT subject_id, canonical_id, key_id, dek_ct, dek_version, shredded_at
-		  FROM subject WHERE subject_id = ANY($1)`, subjects)
+		  FROM subject WHERE subject_id = ANY($1)`
+	if hold {
+		query += ` ORDER BY subject_id FOR SHARE`
+	}
+	rows, err := q.Query(ctx, query, subjects)
 	if err != nil {
 		return nil, nil, fmt.Errorf("pgstore: resolving subjects: %w", err)
 	}

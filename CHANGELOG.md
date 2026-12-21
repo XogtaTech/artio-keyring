@@ -24,6 +24,41 @@ Earlier releases are described on the GitHub releases page.
   structured warning with credentials redacted; and every custodian
   evidence file records `proxy` (redacted, or `null`). A caller-supplied
   `Options.HTTPClient` keeps its own proxy handling.
+- Reveal grant ceilings hold in aggregate (`keyvault/reveal`,
+  `keyvault/revealstate`; the same change is in Artio Custody):
+  - `bulk_above` is the grant's per window as well as the run's: splitting
+    a reveal across runs or tokens no longer takes more than `bulk_above`
+    values out of `/v1/reveal/decrypt` in the clear; the rest leave
+    through the sealed export.
+  - A grant without two approvers may export at most `bulk_above` values
+    per window in all: exports at or under the threshold, repeated, are
+    refused `approval` once they add up past it.
+  - A reveal or export that reveals nothing (an erased or unknown subject,
+    a value that does not open, a vault failure) is refunded atomically,
+    so bogus input no longer spends a grant's volume; values that failed
+    because of the request count toward a new `max_failed_rows` per window
+    (default `max_rows_per_request`), past which the grant is refused
+    `failures`.
+  - The volume window slides (64 slots per window) instead of resetting,
+    so a grant can no longer take twice its `max_rows` across a window
+    boundary.
+  - The counters are `reveal_grant_slot` (replacing
+    `reveal_grant_window`), charged under a per-grant transaction lock. A
+    charge with a ceiling of zero is refused, never read as "no ceiling".
+- An erasure waits for reveals in flight on its subject: a reveal or
+  export holds its subjects' rows (`FOR SHARE`) until it has answered, and
+  the erasure's group lock (`FOR UPDATE`, now in subject order) waits for
+  it, so no value is revealed after its subject's `erased_at`.
+- A sealed export's manifest and audit line name the recipient by its
+  key's fingerprint (`sha256:...`); `recipient_name` is an optional label,
+  logged as `recipient_label`, and decides nothing.
+- Reveal caller strings are bounded: `column` up to 256 bytes, `query_id`
+  and `recipient_name` up to 128, printable text only (400 `malformed`
+  otherwise), and every string on a `reveal` audit line is capped.
+- Every request body is bounded: `/v1/encrypt` and `/v1/decrypt` at
+  64 MiB, as the reveal routes are, and `/v1/link`, `/v1/erase`,
+  `/v1/rotate`, `/v1/investigate` and `/v1/purge` at 1 MiB; past it the
+  answer is 413.
 
 ## v1.5.1
 

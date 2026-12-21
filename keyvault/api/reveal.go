@@ -104,8 +104,13 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 			"malformed request: subjects and values are positional and the same length")
 		return
 	}
-	ev.Purpose, ev.Column, ev.Class, ev.QueryID = req.Purpose, req.Column, req.Class, req.QueryID
 	ev.Requested = len(req.Values)
+	if !callerStrings(req.Column, req.QueryID, "") {
+		done(http.StatusBadRequest, reveal.OutcomeRefused, reveal.ReasonMalformed)
+		fail(http.StatusBadRequest, reveal.ReasonMalformed, callerStringsMsg)
+		return
+	}
+	ev.Purpose, ev.Column, ev.Class, ev.QueryID = req.Purpose, req.Column, req.Class, req.QueryID
 	distinct := map[string]struct{}{}
 	for _, sub := range req.Subjects {
 		distinct[sub] = struct{}{}
@@ -114,7 +119,7 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 
 	// CountRun holds the run to the policy's bulk_above: beyond it, values
 	// leave only through the sealed export, as card numbers do in Custody.
-	grant, err := s.reveal.Authorize(r.Context(), id, reveal.Request{
+	spend, err := s.reveal.AuthorizeSpend(r.Context(), id, reveal.Request{
 		Purpose: req.Purpose, Column: req.Column, Class: req.Class, Rows: len(req.Values),
 		CountRun: true,
 	})
@@ -122,7 +127,7 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 		s.revealRefused(r, w, &ev, done, err)
 		return
 	}
-	ev.Grant = grant
+	ev.Grant = spend.Grant
 
 	if len(req.Values) == 0 {
 		done(http.StatusOK, reveal.OutcomeAllowed, "")
@@ -130,8 +135,13 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	keys, err := s.store.Resolve(r.Context(), req.Subjects)
+	// The subjects' rows are held until the answer is written, so an
+	// erasure waits for this reveal and a reveal never answers after its
+	// subject's erased_at.
+	keys, release, err := s.store.ResolveHeld(r.Context(), req.Subjects)
+	defer release()
 	if err != nil {
+		s.refund(r, spend, len(req.Values), revealFailedByCaller(err))
 		var shredded *pgstore.ErrShredded
 		switch {
 		case errors.As(err, &shredded):
@@ -150,12 +160,16 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer pgstore.Zero(keys)
+	if afterRevealResolve != nil {
+		afterRevealResolve()
+	}
 
 	out := make([]string, len(keys))
 	batch := envelope.NewBatch(0)
 	for i, k := range keys {
 		plain, err := batch.Decrypt(k.DEK, req.Values[i])
 		if err != nil {
+			s.refund(r, spend, len(req.Values), true)
 			ev.Returned = 0
 			done(http.StatusBadRequest, reveal.OutcomeFailed, "does-not-open")
 			fail(http.StatusBadRequest, "does-not-open",
@@ -193,7 +207,7 @@ func (s *server) revealCheck(w http.ResponseWriter, r *http.Request) {
 	var req revealCheckRequest
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
+	if err := dec.Decode(&req); err != nil || !callerStrings(req.Column, "", "") {
 		done(http.StatusBadRequest, reveal.OutcomeRefused, reveal.ReasonMalformed)
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error": "malformed request body", "reason": reveal.ReasonMalformed})
@@ -247,3 +261,35 @@ func (s *server) revealRefused(r *http.Request, w http.ResponseWriter, ev *revea
 // maxRevealBytes bounds a reveal request: a few hundred thousand enciphered
 // values, well above the engines' batches.
 const maxRevealBytes = 64 << 20
+
+// afterRevealResolve, when set (by a test), runs while a reveal holds its
+// subjects' keys, before it answers.
+var afterRevealResolve func()
+
+// callerStrings checks the caller strings a reveal writes to the audit
+// stream: a column, and when given a query id and a recipient label. Each is
+// printable text of bounded length, or the request is malformed.
+func callerStrings(column, queryID, label string) bool {
+	return reveal.CallerText(column, reveal.MaxColumnLength) &&
+		(queryID == "" || reveal.CallerText(queryID, reveal.MaxLabelLength)) &&
+		(label == "" || reveal.CallerText(label, reveal.MaxLabelLength))
+}
+
+var callerStringsMsg = "column (up to " + itoa(reveal.MaxColumnLength) + " bytes), query_id and recipient_name (up to " +
+	itoa(reveal.MaxLabelLength) + ") are printable text"
+
+// revealFailedByCaller says whether a key request failed because of what the
+// caller sent (an erased or unknown subject), which counts toward the grant's
+// max_failed_rows, rather than because of the vault.
+func revealFailedByCaller(err error) bool {
+	var shredded *pgstore.ErrShredded
+	return errors.As(err, &shredded) || errors.Is(err, pgstore.ErrUnknownSubject)
+}
+
+// refund gives the grant back n values a reveal did not reveal. A failure to
+// refund leaves the grant charged (over, never under) and is logged.
+func (s *server) refund(r *http.Request, spend *reveal.Spend, n int, failed bool) {
+	if err := s.reveal.Refund(r.Context(), spend, n, failed); err != nil {
+		s.log.ErrorContext(r.Context(), "reveal refund failed; the grant stays charged", "error", err)
+	}
+}

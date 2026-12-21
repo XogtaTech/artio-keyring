@@ -3,6 +3,7 @@ package reveal
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 )
 
@@ -37,8 +38,22 @@ type Event struct {
 	Status    int
 	Duration  time.Duration
 	Remote    string
-	// Recipient is the name an export was sealed to.
-	Recipient string
+	// Recipient is the fingerprint ("sha256:" and hex) of the key an export
+	// was sealed to, which the grant names. RecipientLabel is the caller's
+	// recipient_name: a label, which no decision uses.
+	Recipient      string
+	RecipientLabel string
+}
+
+// maxAuditString bounds every string on an audit line. The routes refuse
+// longer caller strings before they get here; this is the backstop.
+const maxAuditString = 256
+
+func clip(s string) string {
+	if len(s) <= maxAuditString {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxAuditString], "") + "...(truncated)"
 }
 
 // Record writes the event as one structured line with msg "reveal": the line
@@ -49,24 +64,25 @@ func Record(ctx context.Context, log *slog.Logger, ev Event) {
 		level = slog.LevelWarn
 	}
 	log.LogAttrs(ctx, level, "reveal",
-		slog.String("op", ev.Op),
-		slog.String("outcome", ev.Outcome),
-		slog.String("reason", ev.Reason),
-		slog.String("principal", ev.Principal),
-		slog.String("issuer", ev.Issuer),
-		slog.String("purpose", ev.Purpose),
-		slog.String("column", ev.Column),
-		slog.String("class", ev.Class),
-		slog.String("grant", ev.Grant),
-		slog.String("job", ev.Job),
-		slog.String("run_id", ev.RunID),
-		slog.String("query_id", ev.QueryID),
-		slog.String("request_id", ev.RequestID),
+		slog.String("op", clip(ev.Op)),
+		slog.String("outcome", clip(ev.Outcome)),
+		slog.String("reason", clip(ev.Reason)),
+		slog.String("principal", clip(ev.Principal)),
+		slog.String("issuer", clip(ev.Issuer)),
+		slog.String("purpose", clip(ev.Purpose)),
+		slog.String("column", clip(ev.Column)),
+		slog.String("class", clip(ev.Class)),
+		slog.String("grant", clip(ev.Grant)),
+		slog.String("job", clip(ev.Job)),
+		slog.String("run_id", clip(ev.RunID)),
+		slog.String("query_id", clip(ev.QueryID)),
+		slog.String("request_id", clip(ev.RequestID)),
 		slog.Int("requested", ev.Requested),
 		slog.Int("distinct", ev.Distinct),
 		slog.Int("returned", ev.Returned),
 		slog.Int("status", ev.Status),
 		slog.Duration("duration", ev.Duration),
-		slog.String("remote", ev.Remote),
-		slog.String("recipient", ev.Recipient))
+		slog.String("remote", clip(ev.Remote)),
+		slog.String("recipient", clip(ev.Recipient)),
+		slog.String("recipient_label", clip(ev.RecipientLabel)))
 }

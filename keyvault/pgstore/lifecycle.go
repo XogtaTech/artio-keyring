@@ -223,9 +223,12 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	}
 
 	// Lock the whole group for the duration, so a concurrent mint cannot
-	// slip a key in between the tombstone and the commit.
+	// slip a key in between the tombstone and the commit, and so the
+	// erasure waits for every reveal holding one of its rows (ResolveHeld).
+	// In subject order, the order ResolveHeld takes them in, so the two
+	// cannot deadlock.
 	if _, err := tx.Exec(ctx,
-		`SELECT 1 FROM subject WHERE canonical_id = $1 FOR UPDATE`, canonical); err != nil {
+		`SELECT 1 FROM subject WHERE canonical_id = $1 ORDER BY subject_id FOR UPDATE`, canonical); err != nil {
 		return nil, fmt.Errorf("pgstore: locking group: %w", err)
 	}
 
