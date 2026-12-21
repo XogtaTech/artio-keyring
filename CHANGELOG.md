@@ -5,6 +5,12 @@ Earlier releases are described on the GitHub releases page.
 ## Unreleased
 
 ### Security
+- The Go client refuses an `Options.HTTPClient` whose `*http.Transport` sets
+  `InsecureSkipVerify` (`ErrSkipVerify`): `client.New` already refused plain
+  http to a non-loopback host, loopback http without the opt-in, and
+  credentials in the URL, and follows no redirect, but a caller-supplied
+  client could switch verification off. Tested with https and loopback
+  endpoints.
 - Reveal grant counters are persisted and shared. Each grant's volume window
   and rate bucket, and each run's count, were kept in the process: a restart
   reset them and every replica granted the full ceiling again. They are now

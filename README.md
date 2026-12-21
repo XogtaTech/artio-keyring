@@ -140,7 +140,11 @@ way: `_FILE` by default, the plain variable only under the same opt-in.
 refused, except to a loopback address (127.0.0.0/8, `::1`, `localhost`) under
 `-allow-loopback-http` (the client's `Options.AllowLoopbackHTTP`) or
 `ARTIO_ALLOW_LOOPBACK_HTTP=1`, for development, with a `PLAINTEXT LINK`
-warning. Neither follows a redirect. A rotation authorization is decoded
+warning. Credentials in the URL are refused. The client's constructor
+(`client.New`) enforces this itself, and refuses an `Options.HTTPClient` whose
+`*http.Transport` sets `InsecureSkipVerify`. Neither follows a redirect, so a
+`Location` header can never carry the token, the capability or a value to
+another host. A rotation authorization is decoded
 strictly: a misspelt key is refused, naming it.
 
 Operational flags worth knowing:

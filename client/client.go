@@ -128,6 +128,9 @@ type Options struct {
 	Attempts      int
 	// MaxElapsed bounds a whole batch. Zero means DefaultMaxElapsed.
 	MaxElapsed time.Duration
+	// HTTPClient replaces the default client, for mTLS or a private CA. Its
+	// redirect policy is replaced: no redirect is followed. One whose
+	// *http.Transport sets InsecureSkipVerify is refused.
 	HTTPClient *http.Client
 }
 
@@ -174,6 +177,9 @@ func New(o Options) (*Client, error) {
 	}
 	plaintext, err := checkEndpoint("the artio-keyring endpoint", ep, allow)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkHTTPClient(o.HTTPClient); err != nil {
 		return nil, err
 	}
 	if plaintext {

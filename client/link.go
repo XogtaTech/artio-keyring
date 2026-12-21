@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -86,4 +87,24 @@ func isLoopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsLoopback()
+}
+
+// ErrSkipVerify is a caller-supplied HTTP client that does not verify the
+// vault's certificate.
+var ErrSkipVerify = errors.New("artio-keyring: an HTTP client that skips certificate verification is refused")
+
+// checkHTTPClient refuses an Options.HTTPClient whose transport is an
+// *http.Transport with InsecureSkipVerify set: the link carries values and
+// the authority to open them, so the chain and host name are always verified.
+// A transport of another type cannot be inspected and is the caller's
+// responsibility.
+func checkHTTPClient(hc *http.Client) error {
+	if hc == nil {
+		return nil
+	}
+	if tr, ok := hc.Transport.(*http.Transport); ok && tr != nil &&
+		tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
+		return fmt.Errorf("%w: the chain and host name of the artio-keyring endpoint are always verified", ErrSkipVerify)
+	}
+	return nil
 }
