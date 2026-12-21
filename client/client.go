@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/xogtatech/artio-keyring/client/internal/netproxy"
 )
 
 // Defaults chosen the way the 50M measurement report chose them: the window is
@@ -210,7 +212,15 @@ func New(o Options) (*Client, error) {
 		// two idle connections per host. With this client's concurrency that
 		// means a fresh socket per request and, at volume, an exhausted
 		// ephemeral port range. Size the pool to the concurrency it is allowed.
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		//
+		// Proxies by the estate's rule (internal/netproxy): HTTPS_PROXY and
+		// NO_PROXY honoured, the host-local destinations always direct, a
+		// malformed variable refused here, a proxy in use logged once with its
+		// credentials redacted. A caller's own HTTPClient keeps its own proxy.
+		tr, err := netproxy.Transport()
+		if err != nil {
+			return nil, fmt.Errorf("artio-keyring: %w", err)
+		}
 		tr.MaxIdleConnsPerHost = c.concurrency
 		tr.MaxIdleConns = c.concurrency * 2
 		c.http = &http.Client{Timeout: 60 * time.Second, Transport: tr}

@@ -50,6 +50,26 @@ for m in $modules; do
 	)
 done
 
+echo "== shared proxy rule vectors"
+# testdata/proxy-conformance.json is a copy of artio-ingest's
+# docs/proxy-conformance.json, the test vectors of the estate's one outbound
+# proxy rule (artio-ingest docs/PROXY.md), which internal/netproxy (client
+# and custodian) is tested against. The copy must equal artio-ingest's, so the
+# implementations cannot drift apart. An unreachable or missing upstream file
+# fails the check: it is never a pass.
+vectors_ref=${ARTIO_INGEST_PROXY_VECTORS_REF:-main}
+upstream=$(mktemp)
+if ! curl -fsSL --retry 3 --retry-delay 5 -o "$upstream" \
+	"https://raw.githubusercontent.com/XogtaTech/artio-ingest/$vectors_ref/docs/proxy-conformance.json"; then
+	echo "could not read artio-ingest's docs/proxy-conformance.json at $vectors_ref; the shared proxy vectors were not checked" >&2
+	exit 1
+fi
+diff -u "$upstream" testdata/proxy-conformance.json || {
+	echo "testdata/proxy-conformance.json differs from artio-ingest's docs/proxy-conformance.json at $vectors_ref; copy it and make internal/netproxy (client and custodian) pass it" >&2
+	exit 1
+}
+rm -f "$upstream"
+
 cat <<'GAPS'
 
 == passed. what this gate does not cover:

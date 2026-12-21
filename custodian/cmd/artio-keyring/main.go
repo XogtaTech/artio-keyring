@@ -16,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/xogtatech/artio-keyring/core/link"
 	"github.com/xogtatech/artio-keyring/core/secretenv"
+	"github.com/xogtatech/artio-keyring/custodian/internal/netproxy"
 )
 
 // version is set at link time, as the estate release does:
@@ -100,11 +102,29 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	// Proxies by the estate's rule (internal/netproxy): HTTPS_PROXY and
+	// NO_PROXY honoured, the host-local destinations always direct, a
+	// malformed variable refused here, a proxy in use warned once with its
+	// credentials redacted and recorded in every evidence file.
+	proxy, err := netproxy.Startup(slog.New(slog.NewTextHandler(os.Stderr,
+		&slog.HandlerOptions{Level: slog.LevelWarn})))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if proxy != "" {
+		evidenceProxy = proxy
+	}
+	tr, err := netproxy.Transport()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	c := &client{
 		endpoint: endpoint,
 		cap:      capability,
 		token:    token,
-		http: &http.Client{Timeout: 30 * time.Second,
+		http: &http.Client{Timeout: 30 * time.Second, Transport: tr,
 			// An endpoint changes by configuration, never by a Location
 			// header: a redirect could replay the credentials elsewhere or
 			// over plain http.
@@ -365,12 +385,22 @@ func cmdLink(c *client, args []string) int {
 	return 0
 }
 
+// evidenceProxy is the outbound proxy as evidence records it: the redacted
+// proxy URL, or nil (null) when none is in use.
+var evidenceProxy any
+
 // writeEvidence writes a record that will not overwrite an existing one.
 //
 // O_EXCL because two custodians acting on the same instruction must not
 // silently produce one file: the second attempt failing is how anyone finds
 // out that it happened twice.
+//
+// Every record names the outbound proxy the command reached the vault
+// through, redacted, or null when there was none.
 func writeEvidence(dir, verb, subject string, body map[string]any) (string, error) {
+	if _, ok := body["proxy"]; !ok {
+		body["proxy"] = evidenceProxy
+	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", err
 	}
