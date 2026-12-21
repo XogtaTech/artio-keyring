@@ -4,6 +4,16 @@ Earlier releases are described on the GitHub releases page.
 
 ## Unreleased
 
+- Proxies (security): an always-direct destination written in a form the
+  URL parser does not read as an address was proxied. `2852039166`,
+  `0xa9fea9fe`, `0251.0376.0251.0376` and `169.254.43518` (inet_aton's forms
+  of 169.254.169.254) and `64:ff9b::a9fe:a9fe` (its NAT64 form) are an address
+  to a resolver that reads the host as inet_aton does, so a metadata or
+  loopback request in those forms could hand its token to the proxy. `client/internal/netproxy` and `custodian/internal/netproxy`
+  now reads a host of one to four numeric parts as inet_aton does and an
+  address in `64:ff9b::/96` as the IPv4 address it embeds, for always-direct
+  only (artio-ingest's docs/PROXY.md), and passes the 24 new cases of the
+  shared vectors (153 in all).
 - The README says what `ci/check.sh` needs from the network, and how to run
   it air-gapped.
 
