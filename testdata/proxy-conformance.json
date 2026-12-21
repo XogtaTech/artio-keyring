@@ -1285,6 +1285,246 @@
       "expect": "proxy http://proxy.example:3128"
     },
     {
+      "name": "always direct, however written: http://2852039166/latest/meta-data/ (169.254.169.254 as one decimal number)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://2852039166/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://0xa9fea9fe/latest/meta-data/ (169.254.169.254 as one hex number)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://0xa9fea9fe/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://0XA9FEA9FE/latest/meta-data/ (169.254.169.254 as one hex number, upper case)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://0XA9FEA9FE/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://0251.0376.0251.0376/latest/meta-data/ (169.254.169.254 in octal parts)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://0251.0376.0251.0376/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://0xa9.0xfe.0xa9.0xfe/latest/meta-data/ (169.254.169.254 in hex parts)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://0xa9.0xfe.0xa9.0xfe/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://169.254.43518/latest/meta-data/ (169.254.169.254 in three parts)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://169.254.43518/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://169.16689662/latest/meta-data/ (169.254.169.254 in two parts)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://169.16689662/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://0251.254.0xa9.254/latest/meta-data/ (169.254.169.254 in mixed bases)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://0251.254.0xa9.254/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://169.254.169.254./latest/meta-data/ (169.254.169.254 with a trailing dot)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://169.254.169.254./latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://[64:ff9b::a9fe:a9fe]/latest/meta-data/ (169.254.169.254 through the NAT64 prefix)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[64:ff9b::a9fe:a9fe]/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://[64:ff9b::169.254.169.254]/latest/meta-data/ (169.254.169.254 through the NAT64 prefix, dotted)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: https://2130706433:8200/ (127.0.0.1 as one decimal number)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://2130706433:8200/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: https://0x7f.1:8200/ (127.0.0.1 in two hex and decimal parts)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://0x7f.1:8200/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: https://[64:ff9b::7f00:1]:8200/ (127.0.0.1 through the NAT64 prefix)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://[64:ff9b::7f00:1]:8200/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://[fd00:ec2:0:0:0:0:0:254]/latest/meta-data/ (fd00:ec2::254 written out in full)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[fd00:ec2:0:0:0:0:0:254]/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://[FD00:0EC2::0254]/latest/meta-data/ (fd00:ec2::254 with leading zeros and upper case)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[FD00:0EC2::0254]/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct, however written: http://[fd00:ec2:0::23]/ (fd00:ec2::23 written another way)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[fd00:ec2:0::23]/",
+      "expect": "direct"
+    },
+    {
+      "name": "not always direct: https://2852039167.example/ (a name that starts with a number)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://2852039167.example/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://1.2.3/ (1.2.0.3 in three parts, not host-local)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://1.2.3/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://4294967296/ (a number too large for an IPv4 address (a name))",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://4294967296/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://08.1.1.1/ (08 is not octal (a name))",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://08.1.1.1/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://169.254.65536/ (a three-part form whose last part overflows (a name))",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://169.254.65536/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://[64:ff9b::a00:1]/ (10.0.0.1 through the NAT64 prefix, not host-local)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://[64:ff9b::a00:1]/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://[64:ff9b:1::a9fe:a9fe]/ (the NAT64 local-use prefix is not the well-known one)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://[64:ff9b:1::a9fe:a9fe]/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
       "name": "always direct overrides nothing else: a NO_PROXY miss still proxies",
       "env": {
         "HTTPS_PROXY": "http://proxy.example:3128",
