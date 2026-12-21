@@ -2,6 +2,11 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## Unreleased
+
+- The README says what `ci/check.sh` needs from the network, and how to run
+  it air-gapped.
+
 ## v1.5.1
 
 ### Fixed
