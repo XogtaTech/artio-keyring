@@ -7,6 +7,24 @@ Earlier releases are described on the GitHub releases page.
 - The README says what `ci/check.sh` needs from the network, and how to run
   it air-gapped.
 
+### Security
+- Keyring follows the estate's outbound proxy rule (artio-ingest
+  `docs/PROXY.md`), as Custody does: the Go client's own transport and the
+  `artio-keyring` custodian command used Go's default proxy handling, with
+  no host-local exemptions, no warning and nothing recorded. Both now use
+  `internal/netproxy` (one package, carried identically by the client and
+  custodian modules and tested against `testdata/proxy-conformance.json`, a
+  copy of artio-ingest's vectors that `ci/check.sh` diff-checks against
+  artio-ingest's main): `HTTPS_PROXY`/`NO_PROXY` honoured with TLS end to
+  end and verified against the vault, never the proxy; loopback,
+  link-local and cloud metadata and the in-cluster Kubernetes API always
+  direct; a malformed proxy variable or `NO_PROXY` entry refused (by
+  `client.New`, and by the command before any connection) naming the
+  variable and not echoing the value; a proxy in use logged once as a
+  structured warning with credentials redacted; and every custodian
+  evidence file records `proxy` (redacted, or `null`). A caller-supplied
+  `Options.HTTPClient` keeps its own proxy handling.
+
 ## v1.5.1
 
 ### Fixed

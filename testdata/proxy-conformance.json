@@ -1,0 +1,1299 @@
+{
+  "description": "Artio's outbound proxy rule as test vectors, one file every implementation tests against. The rule is docs/PROXY.md. Each case sets exactly the variables in env (every other variable the rule reads is unset: HTTPS_PROXY, https_proxy, HTTP_PROXY, http_proxy, NO_PROXY, no_proxy, KUBERNETES_SERVICE_HOST), then asks what a request to url does. expect is \"direct\", \"proxy <scheme>://<host>:<port>\" (credentials left out, the default port written), or \"refused <VARIABLE>\" (startup refuses the environment, naming that variable). expect_by_runtime overrides expect for one runtime. record, when present, is the redacted proxy a run records (null for none). must_not_contain is text the refusal must not echo.",
+  "version": 1,
+  "runtimes": {
+    "go": {
+      "proxy_schemes": [
+        "http",
+        "https",
+        "socks5",
+        "socks5h"
+      ]
+    },
+    "python": {
+      "proxy_schemes": [
+        "http"
+      ]
+    },
+    "jvm": {
+      "proxy_schemes": [
+        "http"
+      ]
+    }
+  },
+  "default_ports": {
+    "http": 80,
+    "https": 443,
+    "socks5": 1080,
+    "socks5h": 1080
+  },
+  "always_direct": [
+    "localhost",
+    "*.localhost",
+    "127.0.0.0/8",
+    "::1",
+    "169.254.0.0/16",
+    "fe80::/10",
+    "fd00:ec2::254",
+    "fd00:ec2::23",
+    "metadata.google.internal",
+    "kubernetes.default",
+    "kubernetes.default.svc",
+    "kubernetes.default.svc.*",
+    "$KUBERNETES_SERVICE_HOST"
+  ],
+  "cases": [
+    {
+      "name": "no variables: direct",
+      "env": {},
+      "url": "https://vault.example.net:8200",
+      "expect": "direct",
+      "record": null
+    },
+    {
+      "name": "HTTPS_PROXY proxies an https destination",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128"
+      },
+      "url": "https://vault.example.net:8200",
+      "expect": "proxy http://proxy.example:3128",
+      "record": "http://proxy.example:3128"
+    },
+    {
+      "name": "HTTPS_PROXY proxies a wss destination",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128"
+      },
+      "url": "wss://events.example.net/s",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "HTTPS_PROXY does not apply to an http destination",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128"
+      },
+      "url": "http://vault.example.net:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "HTTP_PROXY never applies to an https destination",
+      "env": {
+        "HTTP_PROXY": "http://proxy.example:3128"
+      },
+      "url": "https://vault.example.net:8200",
+      "expect": "direct",
+      "record": "http://proxy.example:3128"
+    },
+    {
+      "name": "HTTP_PROXY proxies an http destination",
+      "env": {
+        "HTTP_PROXY": "http://proxy.example:3128"
+      },
+      "url": "http://vault.example.net:8200",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "each scheme takes its own variable",
+      "env": {
+        "HTTPS_PROXY": "http://tls-proxy.example:3128",
+        "HTTP_PROXY": "http://plain-proxy.example:8080"
+      },
+      "url": "http://vault.example.net/v1",
+      "expect": "proxy http://plain-proxy.example:8080",
+      "record": "https:http://tls-proxy.example:3128 http:http://plain-proxy.example:8080"
+    },
+    {
+      "name": "the record names one proxy when both variables agree",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:3128",
+      "record": "http://proxy.example:3128"
+    },
+    {
+      "name": "a non-http destination scheme is not proxied",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128"
+      },
+      "url": "ftp://files.example.net/x",
+      "expect": "direct"
+    },
+    {
+      "name": "ALL_PROXY is not read",
+      "env": {
+        "ALL_PROXY": "http://proxy.example:3128",
+        "all_proxy": "http://proxy.example:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "direct",
+      "record": null
+    },
+    {
+      "name": "lower-case https_proxy is read",
+      "env": {
+        "https_proxy": "http://proxy.example:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "lower-case http_proxy is read",
+      "env": {
+        "http_proxy": "http://proxy.example:3128"
+      },
+      "url": "http://vault.example.net",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "upper and lower case equal: accepted",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "https_proxy": "http://proxy.example:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "upper and lower case differ: refused naming the variable",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "https_proxy": "http://other-proxy.example:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTPS_PROXY"
+    },
+    {
+      "name": "HTTP_PROXY and http_proxy differ: refused",
+      "env": {
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "http_proxy": "http://other-proxy.example:3128"
+      },
+      "url": "http://vault.example.net",
+      "expect": "refused HTTP_PROXY"
+    },
+    {
+      "name": "NO_PROXY and no_proxy differ: refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "a.example",
+        "no_proxy": "b.example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "an empty upper-case variable falls back to lower case",
+      "env": {
+        "HTTPS_PROXY": "",
+        "https_proxy": "http://proxy.example:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "white space around a value is trimmed",
+      "env": {
+        "HTTPS_PROXY": "  http://proxy.example:3128 "
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "a white-space-only variable is unset",
+      "env": {
+        "HTTPS_PROXY": "   "
+      },
+      "url": "https://vault.example.net",
+      "expect": "direct",
+      "record": null
+    },
+    {
+      "name": "lower-case no_proxy is read",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "no_proxy": "vault.example.net"
+      },
+      "url": "https://vault.example.net",
+      "expect": "direct"
+    },
+    {
+      "name": "a bare host:port is http://host:port",
+      "env": {
+        "HTTPS_PROXY": "proxy.example:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:3128",
+      "record": "http://proxy.example:3128"
+    },
+    {
+      "name": "no port: the scheme's default (http 80)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:80",
+      "record": "http://proxy.example:80"
+    },
+    {
+      "name": "a trailing slash is allowed",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128/"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "an upper-case scheme and host are normalised",
+      "env": {
+        "HTTPS_PROXY": "HTTP://Proxy.Example:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "credentials are used but never recorded",
+      "env": {
+        "HTTPS_PROXY": "http://alice:s3cret@proxy.example:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:3128",
+      "record": "http://REDACTED@proxy.example:3128"
+    },
+    {
+      "name": "an IPv6 proxy",
+      "env": {
+        "HTTPS_PROXY": "http://[2001:db8::7]:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://[2001:db8::7]:3128",
+      "record": "http://[2001:db8::7]:3128"
+    },
+    {
+      "name": "an https proxy (TLS to the proxy): Go only",
+      "env": {
+        "HTTPS_PROXY": "https://proxy.example:3129"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy https://proxy.example:3129",
+      "expect_by_runtime": {
+        "python": "refused HTTPS_PROXY",
+        "jvm": "refused HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "an https proxy without a port defaults to 443: Go only",
+      "env": {
+        "HTTPS_PROXY": "https://proxy.example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy https://proxy.example:443",
+      "expect_by_runtime": {
+        "python": "refused HTTPS_PROXY",
+        "jvm": "refused HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "a socks5 proxy: Go only",
+      "env": {
+        "HTTPS_PROXY": "socks5://proxy.example:1080"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy socks5://proxy.example:1080",
+      "expect_by_runtime": {
+        "python": "refused HTTPS_PROXY",
+        "jvm": "refused HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "a socks5h proxy without a port defaults to 1080: Go only",
+      "env": {
+        "HTTPS_PROXY": "socks5h://proxy.example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy socks5h://proxy.example:1080",
+      "expect_by_runtime": {
+        "python": "refused HTTPS_PROXY",
+        "jvm": "refused HTTPS_PROXY"
+      }
+    },
+    {
+      "name": "an unsupported scheme is refused even when no destination would use it",
+      "env": {
+        "HTTP_PROXY": "socks5://proxy.example:1080"
+      },
+      "url": "https://vault.example.net",
+      "expect": "direct",
+      "expect_by_runtime": {
+        "python": "refused HTTP_PROXY",
+        "jvm": "refused HTTP_PROXY"
+      }
+    },
+    {
+      "name": "malformed proxy (a non-numeric port): refused, value not echoed",
+      "env": {
+        "HTTPS_PROXY": "http://user:s3cret@proxy.example:notaport"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTPS_PROXY",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "malformed proxy (an unknown scheme): refused, value not echoed",
+      "env": {
+        "HTTPS_PROXY": "ftp://user:s3cret@proxy.example:21"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTPS_PROXY",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "malformed proxy (a path): refused, value not echoed",
+      "env": {
+        "HTTPS_PROXY": "http://user:s3cret@proxy.example:3128/some/path"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTPS_PROXY",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "malformed proxy (no host): refused, value not echoed",
+      "env": {
+        "HTTPS_PROXY": "http://user:s3cret@:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTPS_PROXY",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "malformed proxy (port 99999): refused, value not echoed",
+      "env": {
+        "https_proxy": "http://user:s3cret@proxy.example:99999"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused https_proxy",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "malformed proxy (port 0): refused, value not echoed",
+      "env": {
+        "HTTPS_PROXY": "http://user:s3cret@proxy.example:0"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTPS_PROXY",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "malformed proxy (a query): refused, value not echoed",
+      "env": {
+        "HTTP_PROXY": "http://user:s3cret@proxy.example:3128?x=1"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTP_PROXY",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "malformed proxy (a fragment): refused, value not echoed",
+      "env": {
+        "HTTP_PROXY": "http://user:s3cret@proxy.example:3128#f"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTP_PROXY",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "malformed proxy (an unclosed IPv6 bracket): refused, value not echoed",
+      "env": {
+        "HTTPS_PROXY": "http://user:s3cret@[::1"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTPS_PROXY",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "malformed proxy (white space inside): refused, value not echoed",
+      "env": {
+        "HTTPS_PROXY": "http://user:s3cret@proxy example:3128"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTPS_PROXY",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "a malformed HTTP_PROXY is refused even for https destinations",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://user:s3cret@proxy.example:bad"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused HTTP_PROXY",
+      "must_not_contain": "s3cret"
+    },
+    {
+      "name": "a malformed proxy is refused for an always-direct destination too",
+      "env": {
+        "HTTPS_PROXY": "ftp://proxy.example:21"
+      },
+      "url": "https://127.0.0.1:8200",
+      "expect": "refused HTTPS_PROXY"
+    },
+    {
+      "name": "a host entry matches the host itself",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "internal.example"
+      },
+      "url": "https://internal.example/v1",
+      "expect": "direct"
+    },
+    {
+      "name": "a host entry matches its subdomains",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "internal.example"
+      },
+      "url": "https://a.b.internal.example/v1",
+      "expect": "direct"
+    },
+    {
+      "name": "a host entry does not match a longer name",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "internal.example"
+      },
+      "url": "https://notinternal.example/v1",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "a host entry does not match a parent",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "a.internal.example"
+      },
+      "url": "https://internal.example/v1",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": ".domain matches subdomains",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": ".svc"
+      },
+      "url": "https://vault.ns.svc:8200",
+      "expect": "direct"
+    },
+    {
+      "name": ".domain does not match the bare host (Go)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": ".example.com"
+      },
+      "url": "https://example.com/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "*.domain is .domain",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "*.example.com"
+      },
+      "url": "https://a.example.com/",
+      "expect": "direct"
+    },
+    {
+      "name": "*.domain does not match the bare host",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "*.example.com"
+      },
+      "url": "https://example.com/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "matching ignores case and a trailing dot",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "Internal.Example."
+      },
+      "url": "https://API.internal.example./v1",
+      "expect": "direct"
+    },
+    {
+      "name": "* alone: everything direct",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "*"
+      },
+      "url": "https://vault.example.net",
+      "expect": "direct"
+    },
+    {
+      "name": "* among other entries: everything direct",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "a.example, *"
+      },
+      "url": "https://vault.example.net",
+      "expect": "direct"
+    },
+    {
+      "name": "white space and empty entries are ignored",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": " , a.example ,, internal.example , "
+      },
+      "url": "https://internal.example",
+      "expect": "direct"
+    },
+    {
+      "name": "an IPv4 entry matches that address on any port",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "192.0.2.7"
+      },
+      "url": "https://192.0.2.7:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "an IPv4 entry does not match another address",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "192.0.2.7"
+      },
+      "url": "https://192.0.2.8:8200",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "an IPv4 CIDR entry",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "10.0.0.0/8"
+      },
+      "url": "https://10.1.2.3:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "an IPv4 CIDR entry, outside",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "10.0.0.0/8"
+      },
+      "url": "https://11.1.2.3:8200",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "an IPv6 entry",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "2001:db8::1"
+      },
+      "url": "https://[2001:db8::1]:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "a bracketed IPv6 entry",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "[2001:db8::1]"
+      },
+      "url": "https://[2001:db8::1]:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "an IPv6 CIDR entry",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "2001:db8::/32"
+      },
+      "url": "https://[2001:db8:5::9]/",
+      "expect": "direct"
+    },
+    {
+      "name": "an IPv4-mapped IPv6 destination matches an IPv4 CIDR",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "10.0.0.0/8"
+      },
+      "url": "https://[::ffff:10.1.2.3]/",
+      "expect": "direct"
+    },
+    {
+      "name": "host:port matches that port",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "api.example:8443"
+      },
+      "url": "https://api.example:8443/x",
+      "expect": "direct"
+    },
+    {
+      "name": "host:port does not match another port",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "api.example:8443"
+      },
+      "url": "https://api.example/x",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "host:port matches the scheme's default port",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "api.example:443"
+      },
+      "url": "https://api.example/x",
+      "expect": "direct"
+    },
+    {
+      "name": "host:port covers subdomains on that port",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "api.example:8443"
+      },
+      "url": "https://eu.api.example:8443/x",
+      "expect": "direct"
+    },
+    {
+      "name": "IP:port matches that port",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "192.0.2.7:8443"
+      },
+      "url": "https://192.0.2.7:8443/",
+      "expect": "direct"
+    },
+    {
+      "name": "IP:port does not match another port (the port is honoured)",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "192.0.2.7:8443"
+      },
+      "url": "https://192.0.2.7:8200/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "IP:port does not match the default port",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "192.0.2.7:8443"
+      },
+      "url": "https://192.0.2.7/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "[IPv6]:port matches that port",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "[2001:db8::1]:8443"
+      },
+      "url": "https://[2001:db8::1]:8443/",
+      "expect": "direct"
+    },
+    {
+      "name": "[IPv6]:port does not match another port",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "[2001:db8::1]:8443"
+      },
+      "url": "https://[2001:db8::1]:9443/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "a numeric name (a partial address) is refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "0.7"
+      },
+      "url": "https://192.0.2.7/",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "a name entry does not match an IP-literal destination",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "example"
+      },
+      "url": "https://[2001:db8::1]/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "a leading-zero port is the same port",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "api.example:08443"
+      },
+      "url": "https://api.example:8443/x",
+      "expect": "direct"
+    },
+    {
+      "name": "NO_PROXY applies to http destinations too",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "internal.example"
+      },
+      "url": "http://internal.example/v1",
+      "expect": "direct"
+    },
+    {
+      "name": "malformed NO_PROXY (a URL, not a host): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "http://internal.example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (a lone dot): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "."
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (a lone *.): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "*."
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (an empty port): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "api.example:"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (a non-numeric port): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "api.example:https"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (port 0): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "api.example:0"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (port 65536): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "api.example:65536"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (a CIDR with a port): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "10.0.0.0/8:443"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (a CIDR with a bad prefix): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "10.0.0.0/33"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (a wildcard inside a name): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "api.*.example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (a trailing wildcard): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "example.*"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (an empty label): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "a..example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (white space inside an entry): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "internal example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (a path): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "internal.example/v1"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (credentials): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "user@internal.example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (an unclosed IPv6 bracket): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "[2001:db8::1"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (a bracketed non-address): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "[internal.example]"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed NO_PROXY (a partial IPv4 address): refused",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "NO_PROXY": "10.0.0"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "malformed no_proxy is refused naming no_proxy",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "no_proxy": "api.example:x"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused no_proxy"
+    },
+    {
+      "name": "malformed NO_PROXY is refused when no proxy is set",
+      "env": {
+        "NO_PROXY": "a..example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "refused NO_PROXY"
+    },
+    {
+      "name": "always direct: https://127.0.0.1:8200",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://127.0.0.1:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://127.9.9.9:8200",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://127.9.9.9:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://[::1]:8200",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://[::1]:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://[::ffff:127.0.0.1]:8200",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://[::ffff:127.0.0.1]:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://localhost:8200",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://localhost:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://LOCALHOST.:8200",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://LOCALHOST.:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://vault.localhost:8200",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://vault.localhost:8200",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: http://169.254.169.254/latest/meta-data/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://169.254.169.254/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: http://169.254.170.2/v2/credentials",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://169.254.170.2/v2/credentials",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: http://[::ffff:169.254.169.254]/latest/meta-data/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[::ffff:169.254.169.254]/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: http://[fe80::1]/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[fe80::1]/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: http://[fe80::1%25eth0]/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[fe80::1%25eth0]/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: http://[febf::1]/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[febf::1]/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: http://[fd00:ec2::254]/latest/meta-data/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[fd00:ec2::254]/latest/meta-data/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: http://[fd00:ec2::23]/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://[fd00:ec2::23]/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: http://metadata.google.internal/computeMetadata/v1/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://metadata.google.internal/computeMetadata/v1/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: http://Metadata.Google.Internal./computeMetadata/v1/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "http://Metadata.Google.Internal./computeMetadata/v1/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://10.96.0.1:443/api",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://10.96.0.1:443/api",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://kubernetes.default/api",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://kubernetes.default/api",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://kubernetes.default.svc/api",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://kubernetes.default.svc/api",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://kubernetes.default.svc.cluster.local/api",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://kubernetes.default.svc.cluster.local/api",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: https://kubernetes.default.svc.prod.example/api",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://kubernetes.default.svc.prod.example/api",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: KUBERNETES_SERVICE_HOST as a name",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "API.Cluster.Example"
+      },
+      "url": "https://api.cluster.example:6443/",
+      "expect": "direct"
+    },
+    {
+      "name": "always direct: KUBERNETES_SERVICE_HOST as IPv6",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "fd12::1"
+      },
+      "url": "https://[fd12:0::1]:443/",
+      "expect": "direct"
+    },
+    {
+      "name": "not always direct: https://169.255.0.1/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://169.255.0.1/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://[fec0::1]/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://[fec0::1]/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://[fd00:ec2::253]/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://[fd00:ec2::253]/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://metadata.google.internal.example/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://metadata.google.internal.example/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://kubernetes.default.svcx/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://kubernetes.default.svcx/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://10.96.0.2/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://10.96.0.2/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://notlocalhost/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://notlocalhost/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "not always direct: https://localhost.example/",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1"
+      },
+      "url": "https://localhost.example/",
+      "expect": "proxy http://proxy.example:3128"
+    },
+    {
+      "name": "always direct overrides nothing else: a NO_PROXY miss still proxies",
+      "env": {
+        "HTTPS_PROXY": "http://proxy.example:3128",
+        "HTTP_PROXY": "http://proxy.example:3128",
+        "KUBERNETES_SERVICE_HOST": "10.96.0.1",
+        "NO_PROXY": "internal.example"
+      },
+      "url": "https://vault.example.net",
+      "expect": "proxy http://proxy.example:3128"
+    }
+  ]
+}
