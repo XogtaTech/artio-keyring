@@ -465,3 +465,32 @@ func TestKeyringSchemaCarriesTheTables(t *testing.T) {
 		t.Fatal("core/pgschema/schema.sql does not carry revealstate.Schema")
 	}
 }
+
+// A refund lands though the request that was charged has been cancelled: a
+// caller gone mid-reveal does not leave its grant charged.
+func TestRefundLandsAfterTheCallerCancels(t *testing.T) {
+	open := schema(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	p := open()
+	defer p.Close()
+	s := store(t, p)
+	c := charge(10, now)
+	c.Max = 10
+	c.Run, c.RunExpires, c.BulkAbove = "run-a", now.Add(time.Hour), 10
+	ctx, cancel := context.WithCancel(context.Background())
+	out, err := s.Charge(ctx, c)
+	if err != nil || out.Refused != "" {
+		t.Fatalf("charge: %v %v", out, err)
+	}
+	cancel() // the client goes away mid-reveal
+	if err := s.Refund(ctx, Refund{Grant: "recon", Window: time.Hour, Slot: out.Slot, Rows: 10,
+		Run: "run-a", Now: now}); err != nil {
+		t.Fatalf("refund after the caller cancelled: %v", err)
+	}
+	if used, err := s.Used(context.Background(), "recon", time.Hour, now); err != nil || used != 0 {
+		t.Fatalf("used %d, %v after the refund; the grant stayed charged", used, err)
+	}
+	if out, err := s.Charge(context.Background(), c); err != nil || out.Refused != "" {
+		t.Fatalf("the window and the run are whole again: %v %v", out, err)
+	}
+}

@@ -337,6 +337,10 @@ func (s *Store) Charge(ctx context.Context, c Charge) (Outcome, error) {
 	return Outcome{Slot: k}, nil
 }
 
+// refundTimeout bounds a refund, which runs on its own context: the request
+// that was charged may already be cancelled.
+const refundTimeout = 10 * time.Second
+
 // Refund gives back Rows of a charge made in r.Slot (the window, the clear
 // or export count and the run) and counts Failed of them toward the grant's
 // failure ceiling, in the current slot. The rate bucket is not refunded. A
@@ -345,6 +349,12 @@ func (s *Store) Refund(ctx context.Context, r Refund) error {
 	if r.Grant == "" || r.Window <= 0 || r.Rows < 0 || r.Failed < 0 || r.Failed > r.Rows || r.Now.IsZero() {
 		return errors.New("revealstate: a refund names a grant, a window, a time and its counts")
 	}
+	// A refund gives back what a charged request did not reveal, often
+	// because the request was cancelled: it runs on its own context, bounded
+	// by refundTimeout, so a caller gone mid-reveal does not cancel it and
+	// leave the grant charged.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refundTimeout)
+	defer cancel()
 	sl := slotLength(r.Window)
 	k := r.Now.UnixMicro() / sl
 	tx, err := s.pool.Begin(ctx)

@@ -2,6 +2,18 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.6.2
+
+### Fixed
+- A reveal or export whose client went away mid-request left its grant
+  charged: the refund ran on the request's context, so a cancelled caller
+  cancelled the refund too (artio-keyringd logged `reveal refund failed; the
+  grant stays charged ... context canceled`). A refund now runs on its own
+  context, detached from the request's cancellation and bounded by
+  `reveal.RefundTimeout` (10 s), in `keyvault/reveal` and
+  `keyvault/revealstate` (the same change is in Artio Custody v1.6.2). The
+  release tags `keyvault/v1.6.2`.
+
 ## v1.6.1
 
 ### Security
