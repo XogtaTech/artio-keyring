@@ -87,6 +87,25 @@ func store(t *testing.T, p *pgxpool.Pool) *Store {
 	return s
 }
 
+// testClock stands in for the database's clock in the tests that move time
+// (Store.SetClock); every other test runs on the database's own.
+type testClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *testClock) now() time.Time  { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *testClock) set(t time.Time) { c.mu.Lock(); defer c.mu.Unlock(); c.t = t }
+
+// on puts the stores on one test clock starting at t.
+func on(t time.Time, stores ...*Store) *testClock {
+	c := &testClock{t: t}
+	for _, s := range stores {
+		s.SetClock(c.now)
+	}
+	return c
+}
+
 func charge(rows int64, now time.Time) Charge {
 	return Charge{Grant: "recon", Rows: rows, Max: 1000, Window: time.Hour, Now: now,
 		ClearMax: 1_000_000, MaxFailed: 1_000_000}
@@ -99,6 +118,7 @@ func TestRestartKeepsTheCounts(t *testing.T) {
 
 	p := open()
 	s := store(t, p)
+	clk := on(now, s)
 	run := charge(200, now)
 	run.Run, run.RunExpires, run.BulkAbove = "run-a", now.Add(time.Hour), 300
 	if out, err := s.Charge(ctx, run); err != nil || out.Refused != "" {
@@ -109,6 +129,7 @@ func TestRestartKeepsTheCounts(t *testing.T) {
 	p2 := open()
 	defer p2.Close()
 	s2 := store(t, p2)
+	s2.SetClock(clk.now)
 	if used, err := s2.Used(ctx, "recon", time.Hour, now); err != nil || used != 200 {
 		t.Fatalf("after a restart used = %d, %v; want 200", used, err)
 	}
@@ -117,6 +138,7 @@ func TestRestartKeepsTheCounts(t *testing.T) {
 		t.Fatalf("after a restart the run's count was reset: %v", out)
 	}
 	// The window still ends on time: a window and a slot later.
+	clk.set(now.Add(time.Hour + 2*time.Minute))
 	if used, _ := s2.Used(ctx, "recon", time.Hour, now.Add(time.Hour+2*time.Minute)); used != 0 {
 		t.Fatalf("a spent window was carried past its end: %d", used)
 	}
@@ -176,6 +198,7 @@ func TestBulkBoundaryHoldsAcrossInstances(t *testing.T) {
 	defer pa.Close()
 	defer pb.Close()
 	a, b := store(t, pa), store(t, pb)
+	clk := on(now, a, b)
 	c := func(rows int64) Charge {
 		ch := charge(rows, now)
 		ch.Max, ch.Run, ch.RunExpires, ch.BulkAbove = 10_000, "run-a", now.Add(time.Hour), 150
@@ -225,6 +248,7 @@ func TestBulkBoundaryHoldsAcrossInstances(t *testing.T) {
 	later := c(100)
 	later.Now = now.Add(2 * time.Hour)
 	later.RunExpires = later.Now.Add(time.Hour)
+	clk.set(later.Now)
 	if out, err := b.Charge(ctx, later); err != nil || out.Refused != "" {
 		t.Fatalf("after the run's tokens expired: %v %v", out, err)
 	}
@@ -238,7 +262,9 @@ func TestRateBucketIsShared(t *testing.T) {
 	defer pa.Close()
 	defer pb.Close()
 	a, b := store(t, pa), store(t, pb)
+	clk := on(now, a, b)
 	c := func(rows int64, at time.Time) Charge {
+		clk.set(at)
 		ch := charge(rows, at)
 		ch.Max, ch.Rate, ch.Burst = 1_000_000, 10, 20
 		return ch
@@ -344,7 +370,9 @@ func TestWindowSlides(t *testing.T) {
 	p := open()
 	defer p.Close()
 	s := store(t, p)
+	clk := on(t0, s)
 	at := func(rows int64, now time.Time) Charge {
+		clk.set(now)
 		ch := charge(rows, now)
 		ch.Max, ch.Window = 4, 2*time.Minute
 		return ch
@@ -492,5 +520,67 @@ func TestRefundLandsAfterTheCallerCancels(t *testing.T) {
 	}
 	if out, err := s.Charge(context.Background(), c); err != nil || out.Refused != "" {
 		t.Fatalf("the window and the run are whole again: %v %v", out, err)
+	}
+}
+
+// R4-2: the window's clock is the vault's. A charge stamped two hours ahead
+// (a skewed replica, or a caller's Now) neither prunes what the real window
+// holds nor lands where the real window does not count it.
+func TestFutureNowCannotPruneTheWindow(t *testing.T) {
+	open := schema(t)
+	ctx := context.Background()
+	p := open()
+	defer p.Close()
+	s := store(t, p)
+	now := time.Now().UTC()
+	c := charge(100, now)
+	c.Max = 100
+	if out, err := s.Charge(ctx, c); err != nil || out.Refused != "" {
+		t.Fatalf("first charge: %v %v", out, err)
+	}
+	ahead := charge(81, now.Add(2*time.Hour))
+	ahead.Max = 100
+	if out, err := s.Charge(ctx, ahead); err != nil || out.Refused != RefusedVolume {
+		t.Fatalf("a charge stamped two hours ahead: %v %v; want refused %q", out, err, RefusedVolume)
+	}
+	behind := charge(81, now.Add(-2*time.Hour))
+	behind.Max = 100
+	if out, err := s.Charge(ctx, behind); err != nil || out.Refused != RefusedVolume {
+		t.Fatalf("a charge stamped two hours behind: %v %v; want refused %q", out, err, RefusedVolume)
+	}
+	if used, err := s.Used(ctx, "recon", time.Hour, now.Add(2*time.Hour)); err != nil || used != 100 {
+		t.Fatalf("used %d, %v read with a time two hours ahead; want 100", used, err)
+	}
+}
+
+// R4-3: a grant's window only lengthens. Replicas configured with different
+// windows, charging in turn, never reset or prune what the grant has used.
+func TestWindowChangeCannotResetTheCeiling(t *testing.T) {
+	open := schema(t)
+	ctx := context.Background()
+	pa, pb := open(), open()
+	defer pa.Close()
+	defer pb.Close()
+	a, b := store(t, pa), store(t, pb)
+	now := time.Now().UTC()
+	at := func(rows int64, window time.Duration) Charge {
+		c := charge(rows, now)
+		c.Max, c.Window = 100, window
+		return c
+	}
+	if out, err := a.Charge(ctx, at(100, time.Hour)); err != nil || out.Refused != "" {
+		t.Fatalf("first charge: %v %v", out, err)
+	}
+	for i, w := range []time.Duration{2 * time.Hour, time.Hour, 30 * time.Minute, 2 * time.Hour, time.Hour} {
+		s := b
+		if i%2 == 1 {
+			s = a
+		}
+		if out, err := s.Charge(ctx, at(1, w)); err != nil || out.Refused != RefusedVolume {
+			t.Fatalf("charge %d with a %v window: %v %v; want refused %q", i, w, out, err, RefusedVolume)
+		}
+		if used, err := s.Used(ctx, "recon", w, now); err != nil || used != 100 {
+			t.Fatalf("used %d, %v with a %v window; want 100", used, err, w)
+		}
 	}
 }

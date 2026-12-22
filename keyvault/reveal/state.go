@@ -26,6 +26,20 @@ import (
 // counted: there is no boundary at which a fresh window lets a grant take its
 // ceiling twice.
 //
+// The window is kept on the State's own clock, not on a charge's Now: the
+// Postgres stores use the database's clock and MemoryState the clock it was
+// made with. A charge stamped ahead of that clock (a skewed replica, a
+// caller's time) can neither prune slots inside the real window nor land
+// where the real window does not count it.
+//
+// A grant's window only lengthens: the first charge fixes the grant's slot
+// length, a charge naming a longer window lengthens it, and one naming a
+// shorter window is held to the longer. Every slot that overlaps the window
+// is counted, whatever its length, and only slots wholly before it are
+// dropped, so a configuration change, or replicas with mixed configuration,
+// can lengthen enforcement but never forget a charge. Shortening a grant's
+// window takes a new grant id.
+//
 // Charge is all or nothing: it checks every ceiling and charges them
 // together, or charges nothing and says which ceiling refused. Refund gives
 // back what a charged request did not reveal.
@@ -130,11 +144,6 @@ func SlotLength(window time.Duration) int64 {
 	return max(1, window.Microseconds()/WindowSlots)
 }
 
-// SlotOf is the slot now falls in for a window.
-func SlotOf(window time.Duration, now time.Time) int64 {
-	return now.UnixMicro() / SlotLength(window)
-}
-
 // RunKeyHash is the key a run is counted under in State: a hash of the
 // issuer and the run id (or jti, or subject), so the table holds no
 // identifier and the key is always a plain text value.
@@ -148,16 +157,21 @@ func RunKeyHash(id Identity) string {
 // a restart would reset it and replicas would multiply it.
 type MemoryState struct {
 	mu        sync.Mutex
+	clock     func() time.Time
 	grants    map[string]*grantSlots
 	buckets   map[string]*bucket
 	runs      map[string]*runCount
 	lastSweep time.Time
 }
 
+// grantSlots is a grant's slots, keyed by their length and index, and the
+// longest slot length it has been charged with.
 type grantSlots struct {
 	slotLen int64
-	slots   map[int64]*slotCounts
+	slots   map[slotKey]*slotCounts
 }
+
+type slotKey struct{ len, slot int64 }
 
 type slotCounts struct{ used, clear, exported, failed int64 }
 
@@ -171,27 +185,41 @@ type runCount struct {
 	expires time.Time
 }
 
-// NewMemoryState returns an empty MemoryState.
-func NewMemoryState() *MemoryState {
-	return &MemoryState{grants: map[string]*grantSlots{}, buckets: map[string]*bucket{}, runs: map[string]*runCount{}}
+// NewMemoryState returns an empty MemoryState on the process's clock.
+func NewMemoryState() *MemoryState { return NewMemoryStateOn(time.Now) }
+
+// NewMemoryStateOn returns an empty MemoryState whose window is kept on
+// clock (a Policy's, or a test's).
+func NewMemoryStateOn(clock func() time.Time) *MemoryState {
+	if clock == nil {
+		clock = time.Now
+	}
+	return &MemoryState{clock: clock, grants: map[string]*grantSlots{}, buckets: map[string]*bucket{}, runs: map[string]*runCount{}}
 }
 
-// window returns the grant's slots for this window length, dropping those
-// that have aged out, and the sum of what remains.
-func (m *MemoryState) window(grant string, win time.Duration, now time.Time) (*grantSlots, slotCounts, int64) {
-	sl, k := SlotLength(win), SlotOf(win, now)
+// window returns the grant's slots, its slot length (the longest it has
+// been charged with, or win's if longer, recorded when record is set), the
+// current slot, and the sum of every slot that overlaps the window; slots
+// wholly before the window are dropped.
+func (m *MemoryState) window(grant string, win time.Duration, now time.Time, record bool) (*grantSlots, slotCounts, int64, int64) {
+	sl := SlotLength(win)
 	g := m.grants[grant]
-	if g == nil || g.slotLen != sl {
-		g = &grantSlots{slotLen: sl, slots: map[int64]*slotCounts{}}
-		m.grants[grant] = g
-	}
-	var sum slotCounts
-	for s, c := range g.slots {
-		if s < k-WindowSlots {
-			delete(g.slots, s)
-			continue
+	if g == nil {
+		g = &grantSlots{slots: map[slotKey]*slotCounts{}}
+		if record {
+			m.grants[grant] = g
 		}
-		if s > k {
+	}
+	sl = max(sl, g.slotLen)
+	if record {
+		g.slotLen = sl
+	}
+	k := now.UnixMicro() / sl
+	start := (k - WindowSlots) * sl
+	var sum slotCounts
+	for key, c := range g.slots {
+		if (key.slot+1)*key.len <= start {
+			delete(g.slots, key)
 			continue
 		}
 		sum.used += c.used
@@ -199,31 +227,32 @@ func (m *MemoryState) window(grant string, win time.Duration, now time.Time) (*g
 		sum.exported += c.exported
 		sum.failed += c.failed
 	}
-	return g, sum, k
+	return g, sum, k, sl
 }
 
-// Used implements State.
-func (m *MemoryState) Used(_ context.Context, grant string, win time.Duration, now time.Time) (int64, error) {
+// Used implements State, on the State's clock: now is not used.
+func (m *MemoryState) Used(_ context.Context, grant string, win time.Duration, _ time.Time) (int64, error) {
 	if win <= 0 {
 		return 0, errors.New("reveal state: no window")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, sum, _ := m.window(grant, win, now)
+	_, sum, _, _ := m.window(grant, win, m.clock(), false)
 	return sum.used, nil
 }
 
 // Charge implements State. Every ceiling is checked before anything is
-// charged, so a refusal charges nothing.
+// charged, so a refusal charges nothing. c.Now is not used: the time is the
+// State's clock.
 func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 	if err := ValidCharge(c); err != nil {
 		return Outcome{}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := c.Now
+	now := m.clock()
 
-	g, sum, k := m.window(c.Grant, c.Window, now)
+	g, sum, k, sl := m.window(c.Grant, c.Window, now, true)
 	if refused := windowRefusal(c, sum.used, sum.clear, sum.exported, sum.failed); refused != "" {
 		return Outcome{Refused: refused}, nil
 	}
@@ -263,10 +292,10 @@ func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 	}
 
 	// Everything allows the request: charge it all.
-	s := g.slots[k]
+	s := g.slots[slotKey{sl, k}]
 	if s == nil {
 		s = &slotCounts{}
-		g.slots[k] = s
+		g.slots[slotKey{sl, k}] = s
 	}
 	s.used += c.Rows
 	if c.Export {
@@ -298,15 +327,17 @@ func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 	return Outcome{Slot: k}, nil
 }
 
-// Refund implements State.
+// Refund implements State, on the State's clock: r.Now is not used. A
+// charge made before the grant's window was lengthened has nothing to give
+// back.
 func (m *MemoryState) Refund(_ context.Context, r Refund) error {
 	if r.Grant == "" || r.Window <= 0 || r.Rows < 0 || r.Failed < 0 || r.Failed > r.Rows || r.Now.IsZero() {
 		return errors.New("reveal state: a refund names a grant, a window, a time and its counts")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	g, _, k := m.window(r.Grant, r.Window, r.Now)
-	if s := g.slots[r.Slot]; s != nil {
+	g, _, k, sl := m.window(r.Grant, r.Window, m.clock(), true)
+	if s := g.slots[slotKey{sl, r.Slot}]; s != nil {
 		s.used = max(0, s.used-r.Rows)
 		if r.Export {
 			s.exported = max(0, s.exported-r.Rows)
@@ -315,10 +346,10 @@ func (m *MemoryState) Refund(_ context.Context, r Refund) error {
 		}
 	}
 	if r.Failed > 0 {
-		s := g.slots[k]
+		s := g.slots[slotKey{sl, k}]
 		if s == nil {
 			s = &slotCounts{}
-			g.slots[k] = s
+			g.slots[slotKey{sl, k}] = s
 		}
 		s.failed += r.Failed
 	}

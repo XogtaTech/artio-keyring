@@ -206,7 +206,16 @@ identity token's `run_id`, else its `jti`, else its `sub`) at most
 `bulk_above` in all; past either it is 403 `bulk` and the values leave only
 through the sealed export. The window slides: it is kept as 64 slots of
 `window`/64 and a request counts the current slot and the 64 before it, so
-there is no boundary at which a grant can take `max_rows` twice. An erased
+there is no boundary at which a grant can take `max_rows` twice. The window
+is kept on the vault database's clock, never on a replica's: a replica whose
+clock runs ahead cannot prune values still inside the real window, and one
+whose clock runs behind cannot make its charges age out early. A grant's
+window only lengthens: the first charge fixes it, a policy that lengthens it
+lengthens enforcement at once (values already charged count toward the
+longer window), and one that shortens it is held to the longer window, so
+replicas with different policies charging the same grant in turn never
+reset or prune what it has used. To shorten a grant's window, give the grant
+a new `id`. An erased
 subject is 410 and a subject the vault never protected is 404, with no
 values: nothing is returned in place of what cannot be read. Those answers
 are the grant holder's: a caller holding no grant gets 403 `no-grant`
@@ -292,14 +301,16 @@ artio-keyring export-open -in export.sealed -priv recipient.key > values.ndjson 
 
 The grant counters (each grant's sliding window of values revealed, in the
 clear, exported and failed, its rate bucket, each run's count toward
-`bulk_above`) are rows in the vault's Postgres (`reveal_grant_slot`,
-`reveal_grant_rate`, `reveal_run_count`, in the schema `-migrate` applies).
+`bulk_above`) are rows in the vault's Postgres (`reveal_grant_span`,
+`reveal_grant_slot`, `reveal_grant_rate`, `reveal_run_count`, in the schema
+`-migrate` applies).
 Every replica charges the same rows and a restart resumes them; a charge
 holds a transaction-scoped lock on its grant while it checks every ceiling
 and charges them, and a request refused by one ceiling charges none. A
 ceiling of zero is refused, never read as "no ceiling". When the counters
 cannot be reached the request is 503 `state` and nothing is opened.
-Replicas need synchronised clocks, as they already do for token expiry.
+Replicas need synchronised clocks for token expiry; the grant counters are
+kept on the database's clock.
 
 The policy file has the same format as Artio Custody's gateway, so one file
 can serve both vaults, `bulk_above` included; it is decoded strictly, an

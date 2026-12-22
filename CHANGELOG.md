@@ -2,6 +2,31 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## Unreleased
+
+### Security
+- Pentest R4-2 (low): a reveal charge's time no longer decides its grant's
+  window. The window, the rate bucket and the run counts are kept on the
+  vault database's clock (`clock_timestamp()`, read once the grant's lock is
+  held), and the charge's `Now` is not used. A charge stamped two hours
+  ahead had pruned the live window (181 values against a `max_rows` of 100),
+  and a replica with a skewed clock wiped its grants' usage; now neither can
+  prune a value still inside the real window, charge a slot the real window
+  does not count, or make a charge age out early.
+  `keyvault/reveal.MemoryState` likewise keeps its window on its own clock.
+  Tests: `TestFutureNowCannotPruneTheWindow` (`keyvault/revealstate`,
+  against Postgres; `keyvault/reveal`, no database).
+- Pentest R4-3 (low): changing a grant's `window` no longer prunes or resets
+  its ceiling. A grant's window only lengthens: its first charge records the
+  slot length (new table `reveal_grant_span`), a longer window lengthens it
+  and enforcement at once, a shorter one is held to the longer, and every
+  slot that overlaps the window is counted whatever its length, so replicas
+  with mixed configuration charging in turn can no longer reset what a grant
+  has used. To shorten a grant's window, give it a new grant id. Tests:
+  `TestWindowChangeCannotResetTheCeiling` (`keyvault/revealstate`, against
+  Postgres; `keyvault/reveal`, no database).
+- The same two changes are in Artio Custody v1.6.3.
+
 ## v1.6.2
 
 ### Fixed
