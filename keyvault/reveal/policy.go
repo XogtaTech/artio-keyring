@@ -23,6 +23,10 @@ import (
 // it can reveal in a window rather than in one request.
 const DefaultDualApprovalAbove = 100_000
 
+// RefundTimeout bounds a refund, which runs after its request may have been
+// cancelled and so carries its own deadline instead of the request's.
+const RefundTimeout = 10 * time.Second
+
 // DefaultWindow is the volume window when a grant names none.
 const DefaultWindow = 24 * time.Hour
 
@@ -560,10 +564,17 @@ func (p *Policy) AuthorizeSpend(ctx context.Context, id Identity, r Request) (*S
 // toward the grant's max_failed_rows. A vault-side failure refunds without
 // counting. An error is the State failing, and leaves the grant charged:
 // over-charged, never under.
+//
+// A refund runs on its own context, bounded by RefundTimeout, not on the
+// request's: a caller that cancels mid-reveal (a client gone, a deadline
+// passed) would otherwise cancel the refund too and leave the grant charged
+// for values it was never shown.
 func (p *Policy) Refund(ctx context.Context, s *Spend, n int, failed bool) error {
 	if s == nil || n <= 0 {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), RefundTimeout)
+	defer cancel()
 	rows := min(int64(n), s.rows)
 	f := int64(0)
 	if failed {

@@ -352,3 +352,32 @@ func TestErasureWaitsForAnInFlightReveal(t *testing.T) {
 		t.Fatalf("after the erasure: %d %v", code, out)
 	}
 }
+
+// A client that goes away mid-reveal is refunded: the grant is not left
+// charged for values it was never shown, so its window is whole for the
+// next request.
+func TestCancelledRevealIsRefunded(t *testing.T) {
+	g := kycGrant()
+	g["max_rows"], g["max_rows_per_request"] = 2, 2
+	h, _ := testServiceSized(t, 0, func(o *Options) {
+		o.Reveal = dbPolicy(t, nil, nil, g)
+	})
+	body := encryptEmails(t, h, 2)
+	who := workloadToken(t, "risk/kyc-review")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	beforeRevealResolve = cancel // the client goes away once the reveal is charged
+	t.Cleanup(func() { beforeRevealResolve = nil })
+	raw, _ := json.Marshal(body)
+	r := httptest.NewRequest("POST", "/v1/reveal/decrypt", bytes.NewReader(raw)).WithContext(ctx)
+	r.Header.Set("authorization", "Bearer "+who)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	beforeRevealResolve = nil
+	if w.Code == http.StatusOK {
+		t.Fatalf("a cancelled reveal answered: %s", w.Body)
+	}
+	if code, out := revealCall(t, h, who, body); code != http.StatusOK {
+		t.Fatalf("the grant stayed charged for a cancelled reveal: %d %v", code, out)
+	}
+}

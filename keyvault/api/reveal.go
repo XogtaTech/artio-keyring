@@ -138,6 +138,9 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 	// The subjects' rows are held until the answer is written, so an
 	// erasure waits for this reveal and a reveal never answers after its
 	// subject's erased_at.
+	if beforeRevealResolve != nil {
+		beforeRevealResolve()
+	}
 	keys, release, err := s.store.ResolveHeld(r.Context(), req.Subjects)
 	defer release()
 	if err != nil {
@@ -265,6 +268,10 @@ const maxRevealBytes = 64 << 20
 // afterRevealResolve, when set (by a test), runs while a reveal holds its
 // subjects' keys, before it answers.
 var afterRevealResolve func()
+
+// beforeRevealResolve, when set (by a test), runs after a reveal is charged
+// and before it asks for its subjects' keys.
+var beforeRevealResolve func()
 
 // callerStrings checks the caller strings a reveal writes to the audit
 // stream: a column, and when given a query id and a recipient label. Each is

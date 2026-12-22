@@ -742,3 +742,46 @@ func TestStateRefusesZeroCeilings(t *testing.T) {
 		}
 	}
 }
+
+// ctxState is a MemoryState whose Refund does what a database or HTTP State
+// does with a cancelled context: refuses to run.
+type ctxState struct{ *MemoryState }
+
+func (s ctxState) Refund(ctx context.Context, r Refund) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("a refund ran without a deadline of its own")
+	}
+	return s.MemoryState.Refund(ctx, r)
+}
+
+// A caller that cancels mid-reveal does not leave its grant charged: the
+// refund runs on its own bounded context, not the request's.
+func TestRefundOutlivesACancelledCaller(t *testing.T) {
+	now := time.Now()
+	g := baseGrant()
+	g["max_rows"] = 10
+	g["max_rows_per_request"] = 10
+	p, err := loadPolicy(t, []map[string]any{g},
+		Options{RequireCDE: true, RequireRate: true, State: ctxState{NewMemoryState()}, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := Identity{Issuer: testIss, Subject: "payments/recon", RunID: "a", Expires: now.Add(time.Hour)}
+	req := Request{Purpose: "chargeback", Column: "raw.card_txn.card_number", Class: "pci", Rows: 10}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	spend, err := p.AuthorizeSpend(ctx, id, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel() // the client goes away mid-reveal
+	if err := p.Refund(ctx, spend, 10, false); err != nil {
+		t.Fatalf("refund after the caller cancelled: %v", err)
+	}
+	if _, err := p.Authorize(t.Context(), id, req); err != nil {
+		t.Fatalf("the grant stayed charged for a cancelled reveal: %v", err)
+	}
+}
