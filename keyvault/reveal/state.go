@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"time"
@@ -33,8 +34,9 @@ import (
 // where the real window does not count it.
 //
 // A grant's window only lengthens: the first charge fixes the grant's slot
-// length, a charge naming a longer window lengthens it, and one naming a
-// shorter window is held to the longer. Every slot that overlaps the window
+// length, a charge naming a longer window lengthens it (whether the charge is
+// allowed or refused, so a longer window takes effect the first time any
+// replica names it), and one naming a shorter window is held to the longer. Every slot that overlaps the window
 // is counted, whatever its length, and only slots wholly before it are
 // dropped, so a configuration change, or replicas with mixed configuration,
 // can lengthen enforcement but never forget a charge. Shortening a grant's
@@ -55,6 +57,15 @@ type State interface {
 // WindowSlots is how many slots a grant's window is kept in. A charge counts
 // these and the current one.
 const WindowSlots = 64
+
+// MaxWindow is the longest window a grant may name: a year and a day. A
+// window is kept in microseconds, and one far longer would overflow the
+// arithmetic that places its slots; a policy or a request naming a longer
+// one is refused with ErrWindowTooLong.
+const MaxWindow = 366 * 24 * time.Hour
+
+// ErrWindowTooLong is a window longer than MaxWindow.
+var ErrWindowTooLong = fmt.Errorf("reveal state: a window is at most %s", MaxWindow)
 
 // Charge is one request's charge against a grant.
 type Charge struct {
@@ -89,27 +100,34 @@ type Charge struct {
 }
 
 // Outcome is a Charge's answer: Refused is empty when everything was charged,
-// else one of the Refused* ceilings, and nothing was. Slot is the slot the
-// charge was made in, which a Refund names.
+// else one of the Refused* ceilings, and nothing was. Slot and SlotLen (in
+// microseconds) are the slot the charge was made in, which a Refund names.
 type Outcome struct {
 	Refused    string
 	RetryAfter time.Duration
 	Slot       int64
+	SlotLen    int64
 }
 
-// Refund gives back Rows of a charge made in Slot: the window, the clear or
-// export count and the run, so a request that revealed nothing spends
-// nothing. Failed of them are counted toward the grant's MaxFailed. The rate
-// bucket is not refunded: it bounds requests, failed or not.
+// Refund gives back Rows of a charge made in Slot, of SlotLen: the window,
+// the clear or export count and the run, so a request that revealed nothing
+// spends nothing. Failed of them are counted toward the grant's MaxFailed.
+// The rate bucket is not refunded: it bounds requests, failed or not.
+//
+// The refund credits the slot the charge was made in, as the charge's
+// Outcome named it, whatever the grant's window is now: a window lengthened
+// between the charge and the refund does not forfeit it. It credits nothing
+// once that slot has left the window, and never takes a count below zero.
 type Refund struct {
-	Grant  string
-	Window time.Duration
-	Slot   int64
-	Rows   int64
-	Export bool
-	Run    string
-	Failed int64
-	Now    time.Time
+	Grant   string
+	Window  time.Duration
+	Slot    int64
+	SlotLen int64
+	Rows    int64
+	Export  bool
+	Run     string
+	Failed  int64
+	Now     time.Time
 }
 
 // The ceilings a Charge can be refused by.
@@ -129,12 +147,28 @@ func ValidCharge(c Charge) error {
 	switch {
 	case c.Grant == "" || c.Rows < 0 || c.Window <= 0 || c.Max <= 0 || c.Now.IsZero():
 		return errors.New("reveal state: a charge names a grant, a window, a ceiling, a time and a row count")
+	case c.Window > MaxWindow:
+		return ErrWindowTooLong
 	case c.MaxFailed <= 0:
 		return errors.New("reveal state: a charge names its grant's failure ceiling")
 	case !c.Export && c.ClearMax <= 0:
 		return errors.New("reveal state: a reveal names its grant's bulk_above")
 	case c.Export && !c.ExportApproved && c.ExportMax <= 0:
 		return errors.New("reveal state: an unapproved export names its grant's bulk_above")
+	}
+	return nil
+}
+
+// ValidRefund is what every State refuses before touching a counter. The
+// slot is bounded so that its arithmetic cannot overflow.
+func ValidRefund(r Refund) error {
+	switch {
+	case r.Grant == "" || r.Window <= 0 || r.Rows < 0 || r.Failed < 0 || r.Failed > r.Rows || r.Now.IsZero():
+		return errors.New("reveal state: a refund names a grant, a window, a time and its counts")
+	case r.Window > MaxWindow:
+		return ErrWindowTooLong
+	case r.SlotLen <= 0 || r.SlotLen > SlotLength(MaxWindow) || r.Slot < 0 || r.Slot >= math.MaxInt64/r.SlotLen:
+		return errors.New("reveal state: a refund names the slot its charge was made in")
 	}
 	return nil
 }
@@ -235,6 +269,9 @@ func (m *MemoryState) Used(_ context.Context, grant string, win time.Duration, _
 	if win <= 0 {
 		return 0, errors.New("reveal state: no window")
 	}
+	if win > MaxWindow {
+		return 0, ErrWindowTooLong
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	_, sum, _, _ := m.window(grant, win, m.clock(), false)
@@ -242,8 +279,8 @@ func (m *MemoryState) Used(_ context.Context, grant string, win time.Duration, _
 }
 
 // Charge implements State. Every ceiling is checked before anything is
-// charged, so a refusal charges nothing. c.Now is not used: the time is the
-// State's clock.
+// charged, so a refusal charges nothing (it does record a longer window).
+// c.Now is not used: the time is the State's clock.
 func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 	if err := ValidCharge(c); err != nil {
 		return Outcome{}, err
@@ -324,20 +361,20 @@ func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 			rc.expires = c.RunExpires
 		}
 	}
-	return Outcome{Slot: k}, nil
+	return Outcome{Slot: k, SlotLen: sl}, nil
 }
 
-// Refund implements State, on the State's clock: r.Now is not used. A
-// charge made before the grant's window was lengthened has nothing to give
-// back.
+// Refund implements State, on the State's clock: r.Now is not used. It
+// credits the slot the charge was made in (r.Slot of r.SlotLen) while that
+// slot overlaps the window, at the grant's window now.
 func (m *MemoryState) Refund(_ context.Context, r Refund) error {
-	if r.Grant == "" || r.Window <= 0 || r.Rows < 0 || r.Failed < 0 || r.Failed > r.Rows || r.Now.IsZero() {
-		return errors.New("reveal state: a refund names a grant, a window, a time and its counts")
+	if err := ValidRefund(r); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	g, _, k, sl := m.window(r.Grant, r.Window, m.clock(), true)
-	if s := g.slots[slotKey{sl, r.Slot}]; s != nil {
+	if s := g.slots[slotKey{r.SlotLen, r.Slot}]; s != nil && (r.Slot+1)*r.SlotLen > (k-WindowSlots)*sl {
 		s.used = max(0, s.used-r.Rows)
 		if r.Export {
 			s.exported = max(0, s.exported-r.Rows)

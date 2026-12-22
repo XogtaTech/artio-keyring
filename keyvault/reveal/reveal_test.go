@@ -827,3 +827,64 @@ func TestWindowChangeCannotResetTheCeiling(t *testing.T) {
 		}
 	}
 }
+
+// A refund gives back what its charge took though the grant's window was
+// lengthened in between (another replica, a new configuration): it credits
+// the slot the charge was made in, not a slot of the window's new length.
+func TestRefundSurvivesALengthenedWindow(t *testing.T) {
+	now := time.Now()
+	state := NewMemoryStateOn(func() time.Time { return now })
+	load := func(window string) *Policy {
+		g := baseGrant()
+		g["window"] = window
+		p, err := loadPolicy(t, []map[string]any{g},
+			Options{RequireCDE: true, RequireRate: true, State: state, Now: func() time.Time { return now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	short, long := load("1h"), load("2h")
+	id := Identity{Issuer: testIss, Subject: "payments/recon", RunID: "a", Expires: now.Add(time.Hour)}
+	req := func(rows int) Request {
+		return Request{Purpose: "chargeback", Column: "raw.card_txn.card_number", Class: "pci", Rows: rows}
+	}
+	spend, err := short.AuthorizeSpend(t.Context(), id, req(10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := long.Authorize(t.Context(), id, req(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := short.Refund(t.Context(), spend, 10, false); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := long.Check(t.Context(), id, req(1)); info.Remaining != 249 {
+		t.Fatalf("remaining %d after the refund; want 249 (the refund was lost)", info.Remaining)
+	}
+	// A second refund of the same spend gives nothing more back.
+	if err := short.Refund(t.Context(), spend, 10, false); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := long.Check(t.Context(), id, req(1)); info.Remaining != 249 {
+		t.Fatalf("remaining %d after a second refund; want 249", info.Remaining)
+	}
+}
+
+// A grant's window is at most MaxWindow: a longer one is refused when the
+// policy loads, by name, rather than overflowing the slot arithmetic.
+func TestPolicyRefusesAnOverlongWindow(t *testing.T) {
+	g := baseGrant()
+	g["window"] = (MaxWindow + time.Hour).String()
+	if _, err := loadPolicy(t, []map[string]any{g}, Options{RequireCDE: true, RequireRate: true}); !errors.Is(err, ErrWindowTooLong) {
+		t.Fatalf("a window of %s loaded: %v; want ErrWindowTooLong", g["window"], err)
+	}
+	g["window"] = MaxWindow.String()
+	if _, err := loadPolicy(t, []map[string]any{g}, Options{RequireCDE: true, RequireRate: true}); err != nil {
+		t.Fatalf("a window of MaxWindow: %v", err)
+	}
+	c := Charge{Grant: "g", Rows: 1, Max: 1, Window: MaxWindow + time.Microsecond, ClearMax: 1, MaxFailed: 1, Now: time.Now()}
+	if _, err := NewMemoryState().Charge(t.Context(), c); !errors.Is(err, ErrWindowTooLong) {
+		t.Fatalf("MemoryState charged a window of %s: %v", c.Window, err)
+	}
+}

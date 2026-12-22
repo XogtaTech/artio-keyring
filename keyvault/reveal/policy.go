@@ -340,6 +340,9 @@ func (g *Grant) validate(o Options, dualAbove int64) error {
 		if err != nil || w <= 0 {
 			return bad("window %q is not a positive duration", g.Window)
 		}
+		if w > MaxWindow {
+			return bad("window %q: %w", g.Window, ErrWindowTooLong)
+		}
 		g.window = w
 	}
 	if g.NotAfter == "" {
@@ -497,12 +500,13 @@ func (p *Policy) precheck(id Identity, r Request) *Refusal {
 // Spend is what Authorize charged: the grant, and what Refund needs to give
 // back the values a request did not reveal.
 type Spend struct {
-	Grant  string
-	rows   int64
-	slot   int64
-	export bool
-	run    string
-	window time.Duration
+	Grant   string
+	rows    int64
+	slot    int64
+	slotLen int64
+	export  bool
+	run     string
+	window  time.Duration
 }
 
 // Authorize finds a grant for the identity and the request, and charges the
@@ -581,7 +585,7 @@ func (p *Policy) Refund(ctx context.Context, s *Spend, n int, failed bool) error
 		f = rows
 	}
 	if err := p.state.Refund(ctx, Refund{
-		Grant: s.Grant, Window: s.window, Slot: s.slot, Rows: rows, Export: s.export,
+		Grant: s.Grant, Window: s.window, Slot: s.slot, SlotLen: s.slotLen, Rows: rows, Export: s.export,
 		Run: s.run, Failed: f, Now: p.now(),
 	}); err != nil {
 		return fmt.Errorf("reveal: grant state: %w", err)
@@ -674,7 +678,7 @@ func (p *Policy) charge(ctx context.Context, g *Grant, id Identity, r Request, n
 	}
 	switch out.Refused {
 	case "":
-		return 7, nil, &Spend{Grant: g.ID, rows: c.Rows, slot: out.Slot, export: c.Export, run: c.Run, window: g.window}, nil
+		return 7, nil, &Spend{Grant: g.ID, rows: c.Rows, slot: out.Slot, slotLen: out.SlotLen, export: c.Export, run: c.Run, window: g.window}, nil
 	case RefusedFailures:
 		return 5, &Refusal{Reason: ReasonFailures, Grant: g.ID, Detail: fmt.Sprintf(
 			"%d values that failed under this grant in its %s window reach its max_failed_rows", g.MaxFailedRows, g.window)}, nil, nil

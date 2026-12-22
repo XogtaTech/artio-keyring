@@ -2,6 +2,50 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## Unreleased
+
+### Fixed
+- Iteration-18 low "refund span lock-in" (pentest round 5 residual "refund
+  span lock-in/forfeiture"): a refund was lost when its grant's window
+  lengthened between the charge and the refund, because it looked for the
+  charged slot at the window's new slot length. A charge's `Outcome` now
+  names the slot's length (`SlotLen`) as well as its index, `reveal.Spend`
+  keeps both, and a `Refund` credits exactly that slot, whatever the window
+  is now. It credits nothing once that slot has left the window, never takes
+  a count below zero, and a spend is never refunded more than it charged.
+  `revealstate.ValidRefund` and `reveal.ValidRefund` refuse a refund that
+  names no slot. Tests: `TestRefundSurvivesALengthenedWindow`
+  (`keyvault/reveal`), `TestStatesAgree/a_refund_survives_a_lengthened_window`
+  and `TestStatesAgree/a_refund_of_a_slot_gone_from_the_window_credits_nothing`
+  (`keyvault/revealstate`, against Postgres and `MemoryState`).
+- Pentest round 5 residual "window_us overflow wrap held to span": a grant's
+  `window` is at most `reveal.MaxWindow`, a year and a day (8784h). A longer
+  one is refused when the policy loads, and by every `State` (`Charge`,
+  `Refund`, `Used`), with the named error `ErrWindowTooLong`
+  (`keyvault/reveal` and `keyvault/revealstate`). Artio Keyring takes no
+  window over HTTP; Artio Custody v1.6.4 bounds vaultsvc's `window_us` the
+  same way. Tests: `TestPolicyRefusesAnOverlongWindow` (`keyvault/reveal`),
+  `TestOverlongWindowIsNamed` and `TestStatesAgree/an_overlong_window_is_refused`
+  (`keyvault/revealstate`).
+- Pentest round 5 residual "PG vs MemoryState divergence (memory stricter)":
+  `MemoryState` recorded a longer window from a charge it refused, and the
+  Postgres store rolled that back, so while a grant sat at its ceiling under
+  a longer window a replica still configured with the shorter one went on
+  charging it. The Postgres store now records the longer window on a refused
+  charge too (the stricter of the two). It also checks the ceilings in
+  `MemoryState`'s order (the window's, then the rate, then the run) instead
+  of refusing some charges before reading the window, so both answer a
+  request refused by more than one ceiling with the same reason, and the
+  rate bucket and run count are charged in a savepoint so a run refusal
+  leaves the bucket. Test: `TestStatesAgree` (`keyvault/revealstate`), one
+  table of sequences run against Postgres and `MemoryState` alike.
+- Iteration-18 low "`Store.SetClock` exported test hook": the hook that
+  stands a test clock in for the database's is gone from
+  `keyvault/revealstate`'s exported API; it is defined in `export_test.go`,
+  so no build of a vault can reach it. `keyvault/api`'s sliding-window test
+  now runs on the database's clock in real time. No behaviour change.
+- The same changes are in Artio Custody v1.6.4.
+
 ## v1.6.3
 
 ### Security
