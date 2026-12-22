@@ -411,7 +411,7 @@ func TestRefundGivesBackAndCountsFailures(t *testing.T) {
 	if err != nil || out.Refused != "" {
 		t.Fatalf("charge: %v %v", out, err)
 	}
-	if err := s.Refund(ctx, Refund{Grant: "recon", Window: time.Hour, Slot: out.Slot, Rows: 10,
+	if err := s.Refund(ctx, Refund{Grant: "recon", Window: time.Hour, Slot: out.Slot, SlotLen: out.SlotLen, Rows: 10,
 		Run: "run-a", Failed: 10, Now: now}); err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +423,7 @@ func TestRefundGivesBackAndCountsFailures(t *testing.T) {
 	if err != nil || out.Refused != "" {
 		t.Fatalf("after the refund: %v %v", out, err)
 	}
-	if err := s.Refund(ctx, Refund{Grant: "recon", Window: time.Hour, Slot: out.Slot, Rows: 10,
+	if err := s.Refund(ctx, Refund{Grant: "recon", Window: time.Hour, Slot: out.Slot, SlotLen: out.SlotLen, Rows: 10,
 		Run: "run-a", Failed: 10, Now: now}); err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +435,7 @@ func TestRefundGivesBackAndCountsFailures(t *testing.T) {
 	c2 := c
 	c2.Grant, c2.Run = "other", ""
 	out, _ = s.Charge(ctx, c2)
-	if err := s.Refund(ctx, Refund{Grant: "other", Window: time.Hour, Slot: out.Slot, Rows: 10, Now: now}); err != nil {
+	if err := s.Refund(ctx, Refund{Grant: "other", Window: time.Hour, Slot: out.Slot, SlotLen: out.SlotLen, Rows: 10, Now: now}); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
@@ -443,7 +443,7 @@ func TestRefundGivesBackAndCountsFailures(t *testing.T) {
 		if out.Refused != "" {
 			t.Fatalf("uncounted refund %d: %v", i, out)
 		}
-		_ = s.Refund(ctx, Refund{Grant: "other", Window: time.Hour, Slot: out.Slot, Rows: 10, Now: now})
+		_ = s.Refund(ctx, Refund{Grant: "other", Window: time.Hour, Slot: out.Slot, SlotLen: out.SlotLen, Rows: 10, Now: now})
 	}
 }
 
@@ -511,7 +511,7 @@ func TestRefundLandsAfterTheCallerCancels(t *testing.T) {
 		t.Fatalf("charge: %v %v", out, err)
 	}
 	cancel() // the client goes away mid-reveal
-	if err := s.Refund(ctx, Refund{Grant: "recon", Window: time.Hour, Slot: out.Slot, Rows: 10,
+	if err := s.Refund(ctx, Refund{Grant: "recon", Window: time.Hour, Slot: out.Slot, SlotLen: out.SlotLen, Rows: 10,
 		Run: "run-a", Now: now}); err != nil {
 		t.Fatalf("refund after the caller cancelled: %v", err)
 	}

@@ -212,16 +212,19 @@ clock runs ahead cannot prune values still inside the real window, and one
 whose clock runs behind cannot make its charges age out early. A grant's
 window only lengthens: the first charge fixes it, a policy that lengthens it
 lengthens enforcement at once (values already charged count toward the
-longer window), and one that shortens it is held to the longer window, so
-replicas with different policies charging the same grant in turn never
-reset or prune what it has used. To shorten a grant's window, give the grant
-a new `id`. An erased
+longer window, and a charge the longer window refuses still lengthens it),
+and one that shortens it is held to the longer window, so replicas with
+different policies charging the same grant in turn never reset or prune
+what it has used. To shorten a grant's window, give the grant a new `id`. A
+`window` is at most a year and a day (8784h); a longer one is refused when
+the policy loads (`reveal.ErrWindowTooLong`). An erased
 subject is 410 and a subject the vault never protected is 404, with no
 values: nothing is returned in place of what cannot be read. Those answers
 are the grant holder's: a caller holding no grant gets 403 `no-grant`
 whatever the subjects. A request that reveals nothing is refunded (its
-values go back to the window, the clear count and the run; the rate bucket
-is not refunded), and values that failed because of the request (erased or
+values go back to the window slot it was charged in, even if the window has
+lengthened since, while that slot is in the window, and to the clear count
+and the run; the rate bucket is not refunded), and values that failed because of the request (erased or
 unknown subjects, values that do not open) count toward the grant's
 `max_failed_rows` per window (default its `max_rows_per_request`), past which
 the grant is 403 `failures` until they age out. A reveal holds its subjects'

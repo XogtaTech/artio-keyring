@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -27,29 +26,14 @@ import (
 // reveals refunded but bounded. These run against Postgres, where the
 // counters live.
 
-// clock is a settable time for a policy.
-type clock struct {
-	mu sync.Mutex
-	t  time.Time
-}
-
-func (c *clock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
-func (c *clock) set(t time.Time) {
-	c.mu.Lock()
-	c.t = t
-	c.mu.Unlock()
-}
-
-// dbPolicy is policyWith over this test's database, with a clock.
-func dbPolicy(t *testing.T, extra map[string]any, now func() time.Time, grants ...map[string]any) *reveal.Policy {
+// dbPolicy is policyWith over this test's database. The store keeps the
+// window on the database's clock, which a test cannot move.
+func dbPolicy(t *testing.T, extra map[string]any, grants ...map[string]any) *reveal.Policy {
 	t.Helper()
 	rs, err := revealstate.New(statePool(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The store keeps the window on the database's clock; this test moves
-	// time, so it stands its clock in.
-	rs.SetClock(now)
 	if err := rs.Ping(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +53,7 @@ func dbPolicy(t *testing.T, extra map[string]any, now func() time.Time, grants .
 	pol, _ := json.Marshal(doc)
 	path := filepath.Join(dir, "policy.json")
 	_ = os.WriteFile(path, pol, 0o600)
-	p, err := reveal.Load(path, reveal.Options{Audience: "artio-keyring", State: dbState{rs}, Now: now})
+	p, err := reveal.Load(path, reveal.Options{Audience: "artio-keyring", State: dbState{rs}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +65,7 @@ func dbPolicy(t *testing.T, extra map[string]any, now func() time.Time, grants .
 // values out unsealed.
 func TestRevealBulkAboveIsPerGrantAcrossRuns(t *testing.T) {
 	h, _ := testServiceSized(t, 0, func(o *Options) {
-		o.Reveal = dbPolicy(t, map[string]any{"bulk_above": 3}, nil, kycGrant())
+		o.Reveal = dbPolicy(t, map[string]any{"bulk_above": 3}, kycGrant())
 	})
 	body := encryptEmails(t, h, 3)
 	if code, out := revealCall(t, h, workloadTokenForRun(t, "risk/kyc-review", "run-a"), body); code != 200 {
@@ -100,7 +84,7 @@ func TestRevealExportApprovalIsPerGrant(t *testing.T) {
 	solo := kycGrant()
 	solo["recipients"] = []string{reveal.RecipientFingerprint(pub)}
 	h, _ := testServiceSized(t, 0, func(o *Options) {
-		o.Reveal = dbPolicy(t, map[string]any{"bulk_above": 3}, nil, solo)
+		o.Reveal = dbPolicy(t, map[string]any{"bulk_above": 3}, solo)
 	})
 	body := encryptEmails(t, h, 3)
 	body["recipient_key"] = hex.EncodeToString(pub)
@@ -126,7 +110,7 @@ func TestRevealFailuresAreRefundedAndBounded(t *testing.T) {
 	g["max_failed_rows"] = 6
 	var pol *reveal.Policy
 	h, _ := testServiceSized(t, 0, func(o *Options) {
-		pol = dbPolicy(t, map[string]any{"bulk_above": 100}, nil, g)
+		pol = dbPolicy(t, map[string]any{"bulk_above": 100}, g)
 		o.Reveal = pol
 	})
 	body := encryptEmails(t, h, 4)
@@ -164,15 +148,19 @@ func TestRevealFailuresAreRefundedAndBounded(t *testing.T) {
 // The volume window slides: what was revealed just before a boundary still
 // counts just after it, so a grant cannot take twice its max_rows across a
 // boundary.
+//
+// The window is kept on the database's clock, so this runs in real time over
+// a three-second window (slots of about 47 ms).
 func TestRevealVolumeWindowSlides(t *testing.T) {
+	const window = 3 * time.Second
+	const margin = 400 * time.Millisecond
 	g := kycGrant()
 	g["max_rows"] = 4
 	g["max_rows_per_request"] = 4
-	g["window"] = "2m"
-	t0 := time.Now()
-	clk := &clock{t: t0}
+	g["window"] = window.String()
+	slot := window / reveal.WindowSlots
 	h, _ := testServiceSized(t, 0, func(o *Options) {
-		o.Reveal = dbPolicy(t, map[string]any{"bulk_above": 100}, clk.now, g)
+		o.Reveal = dbPolicy(t, map[string]any{"bulk_above": 100}, g)
 	})
 	body := encryptEmails(t, h, 4)
 	run := 0
@@ -181,20 +169,22 @@ func TestRevealVolumeWindowSlides(t *testing.T) {
 		return revealCall(t, h, workloadTokenForRun(t, "risk/kyc-review", "run-"+itoa(run)), slice(body, n))
 	}
 	// One value opens the window; three more just before it would end.
+	t0 := time.Now()
 	if code, out := reveal(1); code != 200 {
 		t.Fatalf("first: %d %v", code, out)
 	}
-	clk.set(t0.Add(2*time.Minute - time.Second))
+	time.Sleep(time.Until(t0.Add(window - margin)))
 	if code, out := reveal(3); code != 200 {
 		t.Fatalf("before the boundary: %d %v", code, out)
 	}
-	// Two seconds later the three are still inside any two-minute window.
-	clk.set(t0.Add(2*time.Minute + time.Second))
+	t3 := time.Now()
+	// Just past the boundary the three are still inside any window.
+	time.Sleep(time.Until(t0.Add(window + margin)))
 	if code, out := reveal(4); code != 403 || out["reason"] != "volume" {
 		t.Fatalf("just past the boundary: %d %v", code, out)
 	}
 	// A full window (and a slot) after them they have aged out.
-	clk.set(t0.Add(4*time.Minute + 5*time.Second))
+	time.Sleep(time.Until(t3.Add(window + 2*slot + margin)))
 	if code, out := reveal(4); code != 200 {
 		t.Fatalf("a window later: %d %v", code, out)
 	}
@@ -209,7 +199,7 @@ func TestRevealExportNamesTheRecipientByItsKey(t *testing.T) {
 	g["recipients"] = []string{hex.EncodeToString(pub)}
 	var audit syncBuffer
 	h, _ := testServiceSized(t, 0, func(o *Options) {
-		o.Reveal = dbPolicy(t, nil, nil, g)
+		o.Reveal = dbPolicy(t, nil, g)
 		o.Logger = slog.New(slog.NewJSONHandler(&audit, nil))
 	})
 	body := encryptEmails(t, h, 2)
@@ -244,7 +234,7 @@ func TestRevealExportNamesTheRecipientByItsKey(t *testing.T) {
 func TestRevealRefusesOversizedCallerStrings(t *testing.T) {
 	var audit syncBuffer
 	h, _ := testServiceSized(t, 0, func(o *Options) {
-		o.Reveal = dbPolicy(t, nil, nil, kycGrant())
+		o.Reveal = dbPolicy(t, nil, kycGrant())
 		o.Logger = slog.New(slog.NewJSONHandler(&audit, nil))
 	})
 	body := encryptEmails(t, h, 1)
@@ -293,7 +283,7 @@ func TestRoutesBoundTheirBodies(t *testing.T) {
 // max_failed_rows.
 func TestRevealNonHolderGetsOneAnswer(t *testing.T) {
 	h, st := testServiceSized(t, 0, func(o *Options) {
-		o.Reveal = dbPolicy(t, nil, nil, kycGrant())
+		o.Reveal = dbPolicy(t, nil, kycGrant())
 	})
 	body := encryptEmails(t, h, 2)
 	if _, err := st.Shred(context.Background(), "customer:2", "test"); err != nil {
@@ -318,7 +308,7 @@ func TestRevealNonHolderGetsOneAnswer(t *testing.T) {
 // subject's erased_at.
 func TestErasureWaitsForAnInFlightReveal(t *testing.T) {
 	h, st := testServiceSized(t, 0, func(o *Options) {
-		o.Reveal = dbPolicy(t, nil, nil, kycGrant())
+		o.Reveal = dbPolicy(t, nil, kycGrant())
 	})
 	body := encryptEmails(t, h, 1)
 	who := workloadToken(t, "risk/kyc-review")
@@ -363,7 +353,7 @@ func TestCancelledRevealIsRefunded(t *testing.T) {
 	g := kycGrant()
 	g["max_rows"], g["max_rows_per_request"] = 2, 2
 	h, _ := testServiceSized(t, 0, func(o *Options) {
-		o.Reveal = dbPolicy(t, nil, nil, g)
+		o.Reveal = dbPolicy(t, nil, g)
 	})
 	body := encryptEmails(t, h, 2)
 	who := workloadToken(t, "risk/kyc-review")
