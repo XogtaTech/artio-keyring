@@ -2,7 +2,7 @@
 
 Earlier releases are described on the GitHub releases page.
 
-## Unreleased
+## v1.6.3
 
 ### Security
 - Pentest R4-2 (low): a reveal charge's time no longer decides its grant's
@@ -26,6 +26,8 @@ Earlier releases are described on the GitHub releases page.
   `TestWindowChangeCannotResetTheCeiling` (`keyvault/revealstate`, against
   Postgres; `keyvault/reveal`, no database).
 - The same two changes are in Artio Custody v1.6.3.
+- `keyvault` requires core v1.6.3, whose schema carries `reveal_grant_span`.
+  The release tags `core/v1.6.3` and `keyvault/v1.6.3`.
 
 ## v1.6.2
 
