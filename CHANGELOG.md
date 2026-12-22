@@ -2,7 +2,7 @@
 
 Earlier releases are described on the GitHub releases page.
 
-## Unreleased
+## v1.6.4
 
 ### Fixed
 - Iteration-18 low "refund span lock-in" (pentest round 5 residual "refund
@@ -45,6 +45,9 @@ Earlier releases are described on the GitHub releases page.
   so no build of a vault can reach it. `keyvault/api`'s sliding-window test
   now runs on the database's clock in real time. No behaviour change.
 - The same changes are in Artio Custody v1.6.4.
+- No schema change. `keyvault` still requires core v1.6.3; core is unchanged
+  and is tagged with the release. The release tags `core/v1.6.4` and
+  `keyvault/v1.6.4`.
 
 ## v1.6.3
 
