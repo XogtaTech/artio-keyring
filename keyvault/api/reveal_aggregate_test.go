@@ -47,6 +47,9 @@ func dbPolicy(t *testing.T, extra map[string]any, now func() time.Time, grants .
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The store keeps the window on the database's clock; this test moves
+	// time, so it stands its clock in.
+	rs.SetClock(now)
 	if err := rs.Ping(context.Background()); err != nil {
 		t.Fatal(err)
 	}

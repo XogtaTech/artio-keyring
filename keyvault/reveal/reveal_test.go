@@ -785,3 +785,45 @@ func TestRefundOutlivesACancelledCaller(t *testing.T) {
 		t.Fatalf("the grant stayed charged for a cancelled reveal: %v", err)
 	}
 }
+
+// R4-2: the window's clock is the state's own. A charge stamped two hours
+// ahead neither prunes what the real window holds nor lands where the real
+// window does not count it. (The Postgres store's test of the same name runs
+// against a database.)
+func TestFutureNowCannotPruneTheWindow(t *testing.T) {
+	m := NewMemoryState()
+	now := time.Now()
+	c := Charge{Grant: "g", Rows: 100, Max: 100, Window: time.Hour, ClearMax: 1000, MaxFailed: 1000, Now: now}
+	if out, err := m.Charge(t.Context(), c); err != nil || out.Refused != "" {
+		t.Fatalf("first charge: %v %v", out, err)
+	}
+	for _, skew := range []time.Duration{2 * time.Hour, -2 * time.Hour} {
+		c.Rows, c.Now = 81, now.Add(skew)
+		if out, err := m.Charge(t.Context(), c); err != nil || out.Refused != RefusedVolume {
+			t.Fatalf("a charge stamped %v off: %v %v; want refused %q", skew, out, err, RefusedVolume)
+		}
+	}
+	if used, err := m.Used(t.Context(), "g", time.Hour, now.Add(2*time.Hour)); err != nil || used != 100 {
+		t.Fatalf("used %d, %v read with a time two hours ahead; want 100", used, err)
+	}
+}
+
+// R4-3: a grant's window only lengthens. Charges naming different windows
+// (replicas with mixed configuration) never reset or prune what it has used.
+func TestWindowChangeCannotResetTheCeiling(t *testing.T) {
+	m := NewMemoryState()
+	now := time.Now()
+	c := Charge{Grant: "g", Rows: 100, Max: 100, Window: time.Hour, ClearMax: 1000, MaxFailed: 1000, Now: now}
+	if out, err := m.Charge(t.Context(), c); err != nil || out.Refused != "" {
+		t.Fatalf("first charge: %v %v", out, err)
+	}
+	for i, w := range []time.Duration{2 * time.Hour, time.Hour, 30 * time.Minute, 2 * time.Hour, time.Hour} {
+		c.Rows, c.Window = 1, w
+		if out, err := m.Charge(t.Context(), c); err != nil || out.Refused != RefusedVolume {
+			t.Fatalf("charge %d with a %v window: %v %v; want refused %q", i, w, out, err, RefusedVolume)
+		}
+		if used, err := m.Used(t.Context(), "g", w, now); err != nil || used != 100 {
+			t.Fatalf("used %d, %v with a %v window; want 100", used, err, w)
+		}
+	}
+}

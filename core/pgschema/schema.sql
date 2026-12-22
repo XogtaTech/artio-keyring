@@ -380,6 +380,11 @@ CREATE OR REPLACE TRIGGER vault_state_ratchet_trg
 -- run_key is a SHA-256 of the identity's issuer and run. A grant's window is
 -- kept in slots of slot_len microseconds and slides.
 DROP TABLE IF EXISTS reveal_grant_window;
+-- A grant's slot length: set by its first charge, only ever lengthened.
+CREATE TABLE IF NOT EXISTS reveal_grant_span (
+    grant_id text   PRIMARY KEY,
+    slot_len bigint NOT NULL CHECK (slot_len > 0)
+);
 CREATE TABLE IF NOT EXISTS reveal_grant_slot (
     grant_id text   NOT NULL,
     slot_len bigint NOT NULL CHECK (slot_len > 0),

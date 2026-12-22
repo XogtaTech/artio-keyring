@@ -225,7 +225,7 @@ func New(f *File, o Options) (*Policy, error) {
 	}
 	state := o.State
 	if state == nil {
-		state = NewMemoryState()
+		state = NewMemoryStateOn(now)
 	}
 	p := &Policy{
 		Verifier: ver, grants: map[string][]*Grant{}, now: now, state: state,

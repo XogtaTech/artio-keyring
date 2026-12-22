@@ -16,6 +16,23 @@
 // none. A refund takes the same lock and gives back what a charged request
 // did not reveal.
 //
+// The window's clock is the database's: a charge, a refund and a read take
+// the time from Postgres (clock_timestamp(), read once the grant's lock is
+// held), never from the caller's Now. A caller or replica whose clock runs
+// ahead can neither prune slots that are inside the real window nor charge a
+// slot the real window does not count; one whose clock runs behind cannot
+// make its charges age out early. The rate bucket and the run counts use
+// the same clock.
+//
+// A grant's window only lengthens. The first charge records the grant's slot
+// length (reveal_grant_span); a charge naming a longer window lengthens it,
+// one naming a shorter window is held to the recorded one. Every slot kept,
+// of any length, that overlaps the window is counted, and only slots wholly
+// before it are pruned, so a configuration change, or replicas with mixed
+// configuration charging in turn, can lengthen enforcement but never forget
+// a charge. Shortening a grant's window takes a new grant id (or an operator
+// deleting the grant's reveal_grant_span row).
+//
 // The same file is carried by Artio Keyring (keyvault/revealstate) and Artio
 // Custody (vaultsvc/revealstate); keep the two copies identical. The tables
 // are in each vault's schema.
@@ -42,6 +59,11 @@ const Schema = `
 -- run_key is a SHA-256 of the identity's issuer and run. A grant's window is
 -- kept in slots of slot_len microseconds and slides.
 DROP TABLE IF EXISTS reveal_grant_window;
+-- A grant's slot length: set by its first charge, only ever lengthened.
+CREATE TABLE IF NOT EXISTS reveal_grant_span (
+    grant_id text   PRIMARY KEY,
+    slot_len bigint NOT NULL CHECK (slot_len > 0)
+);
 CREATE TABLE IF NOT EXISTS reveal_grant_slot (
     grant_id text   NOT NULL,
     slot_len bigint NOT NULL CHECK (slot_len > 0),
@@ -123,6 +145,9 @@ type Store struct {
 
 	mu        sync.Mutex
 	lastSweep time.Time
+
+	// now, when set (SetClock), stands in for the database's clock.
+	now func() time.Time
 }
 
 // New returns a Store over pool.
@@ -136,7 +161,7 @@ func New(pool *pgxpool.Pool) (*Store, error) {
 // Ping confirms the tables exist, so a vault whose schema predates them
 // refuses to start rather than refusing every reveal.
 func (s *Store) Ping(ctx context.Context) error {
-	for _, t := range []string{"reveal_grant_slot", "reveal_grant_rate", "reveal_run_count"} {
+	for _, t := range []string{"reveal_grant_span", "reveal_grant_slot", "reveal_grant_rate", "reveal_run_count"} {
 		var ok bool
 		if err := s.pool.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", t).Scan(&ok); err != nil {
 			return fmt.Errorf("revealstate: %w", err)
@@ -150,24 +175,64 @@ func (s *Store) Ping(ctx context.Context) error {
 
 func slotLength(window time.Duration) int64 { return max(1, window.Microseconds()/WindowSlots) }
 
+// windowStart is where the window whose current slot is k starts, in
+// microseconds, for slot length sl.
+func windowStart(k, sl int64) int64 { return (k - WindowSlots) * sl }
+
+// clock is the time the window is kept on: the database's, or the test
+// clock SetClock installed.
+func (s *Store) clock(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) (time.Time, error) {
+	if s.now != nil {
+		return s.now(), nil
+	}
+	var now time.Time
+	if err := q.QueryRow(ctx, clockSQL).Scan(&now); err != nil {
+		return time.Time{}, fmt.Errorf("revealstate: clock: %w", err)
+	}
+	return now, nil
+}
+
+// SetClock replaces the database's clock with now. It is for tests, which
+// move time; a vault never calls it, and nothing a caller sends reaches it.
+func (s *Store) SetClock(now func() time.Time) { s.now = now }
+
 // lockKey namespaces the grant advisory locks (two-key form: this, then
 // hashtext of the grant id).
 const lockKey = 0x52564c47 // "RVLG"
 
 const lockSQL = `SELECT pg_advisory_xact_lock($1::int4, hashtext($2::text))`
 
-// The window: the current slot and the WindowSlots before it. $2 slot_len,
-// $3 the current slot.
+// The database's clock, which the window, the rate bucket and the run counts
+// are kept on.
+const clockSQL = `SELECT clock_timestamp()`
+
+// The grant's slot length: the longest it has been charged with. $2 the
+// charge's slot length.
+const spanSQL = `
+INSERT INTO reveal_grant_span AS p (grant_id, slot_len) VALUES ($1, $2)
+ON CONFLICT (grant_id) DO UPDATE SET slot_len = GREATEST(p.slot_len, EXCLUDED.slot_len)
+RETURNING slot_len`
+
+// The same, read without recording it, with the database's clock.
+const spanReadSQL = `
+SELECT GREATEST($2::bigint, COALESCE((SELECT slot_len FROM reveal_grant_span WHERE grant_id = $1), 0)),
+       clock_timestamp()`
+
+// The window: every slot, of any length, that ends after the window starts
+// ($2, in microseconds: the current slot less WindowSlots, at the grant's
+// slot length). A slot after the current one is counted too.
 const windowSumSQL = `
 SELECT COALESCE(sum(used), 0)::bigint, COALESCE(sum(clear), 0)::bigint,
        COALESCE(sum(exported), 0)::bigint, COALESCE(sum(failed), 0)::bigint
 FROM reveal_grant_slot
-WHERE grant_id = $1 AND slot_len = $2 AND slot BETWEEN $3::bigint - 64 AND $3::bigint`
+WHERE grant_id = $1 AND (slot + 1) * slot_len > $2::bigint`
 
-// Slots that have aged out, and any kept for another window length.
+// Slots that end before the window starts, whatever their length.
 const pruneSQL = `
 DELETE FROM reveal_grant_slot
-WHERE grant_id = $1 AND (slot_len <> $2 OR slot < $3::bigint - 64)`
+WHERE grant_id = $1 AND (slot + 1) * slot_len <= $2::bigint`
 
 const slotAddSQL = `
 INSERT INTO reveal_grant_slot AS s (grant_id, slot_len, slot, used, clear, exported, failed)
@@ -185,14 +250,23 @@ WHERE grant_id = $1 AND slot_len = $2 AND slot = $3`
 
 const runRefundSQL = `UPDATE reveal_run_count SET n = GREATEST(0, n - $2::bigint) WHERE run_key = $1`
 
-// Used is what the grant's current window has charged.
-func (s *Store) Used(ctx context.Context, grant string, window time.Duration, now time.Time) (int64, error) {
+// Used is what the grant's current window has charged, on the database's
+// clock and at the grant's recorded window if that is longer; the caller's
+// time is not used.
+func (s *Store) Used(ctx context.Context, grant string, window time.Duration, _ time.Time) (int64, error) {
 	if window <= 0 {
 		return 0, errors.New("revealstate: no window")
 	}
-	sl := slotLength(window)
+	var sl int64
+	var now time.Time
+	if err := s.pool.QueryRow(ctx, spanReadSQL, grant, slotLength(window)).Scan(&sl, &now); err != nil {
+		return 0, fmt.Errorf("revealstate: %w", err)
+	}
+	if s.now != nil {
+		now = s.now()
+	}
 	var used, clear, exported, failed int64
-	err := s.pool.QueryRow(ctx, windowSumSQL, grant, sl, now.UnixMicro()/sl).Scan(&used, &clear, &exported, &failed)
+	err := s.pool.QueryRow(ctx, windowSumSQL, grant, windowStart(now.UnixMicro()/sl, sl)).Scan(&used, &clear, &exported, &failed)
 	if err != nil {
 		return 0, fmt.Errorf("revealstate: %w", err)
 	}
@@ -258,7 +332,8 @@ func windowRefusal(c Charge, used, clear, exported, failed int64) string {
 }
 
 // Charge checks the grant's window, its rate bucket and the run, and charges
-// them in one transaction, or charges nothing.
+// them in one transaction, or charges nothing. c.Now is not used: the time is
+// the database's.
 func (s *Store) Charge(ctx context.Context, c Charge) (Outcome, error) {
 	if err := valid(c); err != nil {
 		return Outcome{}, err
@@ -273,10 +348,8 @@ func (s *Store) Charge(ctx context.Context, c Charge) (Outcome, error) {
 	if c.Run != "" && c.Rows > c.BulkAbove {
 		return Outcome{Refused: RefusedBulk}, nil
 	}
-	s.sweep(ctx, c.Now)
+	s.sweep(ctx)
 
-	sl := slotLength(c.Window)
-	k := c.Now.UnixMicro() / sl
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Outcome{}, fmt.Errorf("revealstate: %w", err)
@@ -286,11 +359,21 @@ func (s *Store) Charge(ctx context.Context, c Charge) (Outcome, error) {
 	if _, err := tx.Exec(ctx, lockSQL, lockKey, c.Grant); err != nil {
 		return Outcome{}, fmt.Errorf("revealstate: lock: %w", err)
 	}
-	if _, err := tx.Exec(ctx, pruneSQL, c.Grant, sl, k); err != nil {
+	now, err := s.clock(ctx, tx)
+	if err != nil {
+		return Outcome{}, err
+	}
+	var sl int64
+	if err := tx.QueryRow(ctx, spanSQL, c.Grant, slotLength(c.Window)).Scan(&sl); err != nil {
+		return Outcome{}, fmt.Errorf("revealstate: window: %w", err)
+	}
+	k := now.UnixMicro() / sl
+	start := windowStart(k, sl)
+	if _, err := tx.Exec(ctx, pruneSQL, c.Grant, start); err != nil {
 		return Outcome{}, fmt.Errorf("revealstate: window: %w", err)
 	}
 	var used, clear, exported, failed int64
-	if err := tx.QueryRow(ctx, windowSumSQL, c.Grant, sl, k).Scan(&used, &clear, &exported, &failed); err != nil {
+	if err := tx.QueryRow(ctx, windowSumSQL, c.Grant, start).Scan(&used, &clear, &exported, &failed); err != nil {
 		return Outcome{}, fmt.Errorf("revealstate: window: %w", err)
 	}
 	if refused := windowRefusal(c, used, clear, exported, failed); refused != "" {
@@ -299,10 +382,10 @@ func (s *Store) Charge(ctx context.Context, c Charge) (Outcome, error) {
 
 	if c.Rate > 0 {
 		var tokens float64
-		err = tx.QueryRow(ctx, rateSQL, c.Grant, c.Now, c.Burst, float64(c.Rows), c.Rate).Scan(&tokens)
+		err = tx.QueryRow(ctx, rateSQL, c.Grant, now, c.Burst, float64(c.Rows), c.Rate).Scan(&tokens)
 		if errors.Is(err, pgx.ErrNoRows) {
 			var have float64
-			if err := tx.QueryRow(ctx, rateNowSQL, c.Grant, c.Now, c.Burst, c.Rate).Scan(&have); err != nil {
+			if err := tx.QueryRow(ctx, rateNowSQL, c.Grant, now, c.Burst, c.Rate).Scan(&have); err != nil {
 				return Outcome{}, fmt.Errorf("revealstate: rate: %w", err)
 			}
 			wait := time.Duration(math.Max(0, (float64(c.Rows)-have)/c.Rate) * float64(time.Second))
@@ -315,7 +398,7 @@ func (s *Store) Charge(ctx context.Context, c Charge) (Outcome, error) {
 
 	if c.Run != "" {
 		var n int64
-		err = tx.QueryRow(ctx, runSQL, c.Run, c.Now, c.Rows, c.RunExpires, c.BulkAbove).Scan(&n)
+		err = tx.QueryRow(ctx, runSQL, c.Run, now, c.Rows, c.RunExpires, c.BulkAbove).Scan(&n)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Outcome{Refused: RefusedBulk}, nil
 		}
@@ -344,7 +427,9 @@ const refundTimeout = 10 * time.Second
 // Refund gives back Rows of a charge made in r.Slot (the window, the clear
 // or export count and the run) and counts Failed of them toward the grant's
 // failure ceiling, in the current slot. The rate bucket is not refunded. A
-// charge whose slot has aged out of the window has nothing left to give back.
+// charge whose slot has aged out of the window has nothing left to give back,
+// and neither has one made before the grant's window was lengthened. r.Now is
+// not used: the time is the database's.
 func (s *Store) Refund(ctx context.Context, r Refund) error {
 	if r.Grant == "" || r.Window <= 0 || r.Rows < 0 || r.Failed < 0 || r.Failed > r.Rows || r.Now.IsZero() {
 		return errors.New("revealstate: a refund names a grant, a window, a time and its counts")
@@ -355,8 +440,6 @@ func (s *Store) Refund(ctx context.Context, r Refund) error {
 	// leave the grant charged.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refundTimeout)
 	defer cancel()
-	sl := slotLength(r.Window)
-	k := r.Now.UnixMicro() / sl
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("revealstate: %w", err)
@@ -366,6 +449,15 @@ func (s *Store) Refund(ctx context.Context, r Refund) error {
 	if _, err := tx.Exec(ctx, lockSQL, lockKey, r.Grant); err != nil {
 		return fmt.Errorf("revealstate: lock: %w", err)
 	}
+	now, err := s.clock(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var sl int64
+	if err := tx.QueryRow(ctx, spanSQL, r.Grant, slotLength(r.Window)).Scan(&sl); err != nil {
+		return fmt.Errorf("revealstate: refund: %w", err)
+	}
+	k := now.UnixMicro() / sl
 	if _, err := tx.Exec(ctx, slotRefundSQL, r.Grant, sl, r.Slot, r.Rows, r.Export); err != nil {
 		return fmt.Errorf("revealstate: refund: %w", err)
 	}
@@ -385,17 +477,24 @@ func (s *Store) Refund(ctx context.Context, r Refund) error {
 	return nil
 }
 
-// sweep deletes run counts whose tokens have expired, at most once a minute
-// per process. A failure is left for the next sweep: an expired row is
-// already ignored by runSQL. Aged-out slots are pruned per grant by Charge.
-func (s *Store) sweep(ctx context.Context, now time.Time) {
+// sweep deletes run counts whose tokens have expired by the database's
+// clock, at most once a minute per process. A failure is left for the next
+// sweep: an expired row is already ignored by runSQL. Aged-out slots are
+// pruned per grant by Charge.
+func (s *Store) sweep(ctx context.Context) {
+	local := time.Now()
 	s.mu.Lock()
-	due := now.Sub(s.lastSweep) >= time.Minute
+	due := local.Sub(s.lastSweep) >= time.Minute
 	if due {
-		s.lastSweep = now
+		s.lastSweep = local
 	}
 	s.mu.Unlock()
-	if due {
-		_, _ = s.pool.Exec(ctx, "DELETE FROM reveal_run_count WHERE expires < $1", now)
+	if !due {
+		return
 	}
+	if s.now != nil {
+		_, _ = s.pool.Exec(ctx, "DELETE FROM reveal_run_count WHERE expires < $1", s.now())
+		return
+	}
+	_, _ = s.pool.Exec(ctx, "DELETE FROM reveal_run_count WHERE expires < clock_timestamp()")
 }
