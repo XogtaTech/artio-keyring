@@ -2,7 +2,7 @@
 
 Earlier releases are described on the GitHub releases page.
 
-## Unreleased
+## v1.6.0
 
 - Proxies (security): an always-direct destination written in a form the
   URL parser does not read as an address was proxied. `2852039166`,
@@ -69,6 +69,14 @@ Earlier releases are described on the GitHub releases page.
   64 MiB, as the reveal routes are, and `/v1/link`, `/v1/erase`,
   `/v1/rotate`, `/v1/investigate` and `/v1/purge` at 1 MiB; past it the
   answer is 413.
+
+### Changed
+- Every module at its release: `custodian` and `keyvault` require
+  `artio-keyring/core` v1.6.0 (tagged with `client/v1.6.0` at the proxy and
+  reveal-ceiling changes), and `keyvault` requires artio-obs v1.3.0 and
+  artio-secrets v1.6.0 (the estate's proxy rule in the exporters, strict
+  endpoints). The release tags `core/`, `client/`, `keyvault/` and
+  `custodian/` at v1.6.0.
 
 ## v1.5.1
 
