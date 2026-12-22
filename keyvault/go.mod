@@ -6,7 +6,7 @@ toolchain go1.26.12
 
 require (
 	github.com/jackc/pgx/v5 v5.12.0
-	github.com/xogtatech/artio-ingest/artio-obs v1.3.0
+	github.com/xogtatech/artio-ingest/artio-obs v1.3.1
 	github.com/xogtatech/artio-keyring/core v1.6.0
 )
 

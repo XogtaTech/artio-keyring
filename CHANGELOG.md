@@ -2,6 +2,14 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.6.1
+
+### Security
+- `keyvault` requires artio-obs v1.3.1: a customer telemetry endpoint (the
+  Pushgateway, the OTLP collector) is named in an error or log line by its
+  origin only, never its user info, path or query, any of which can carry a
+  credential. The release tags `keyvault/v1.6.1`.
+
 ## v1.6.0
 
 - Proxies (security): an always-direct destination written in a form the
