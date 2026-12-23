@@ -255,6 +255,10 @@ type Purged struct {
 // overrides the expiry check and is recorded as such — there are legitimate
 // reasons (a court order vacating a hold) and the audit trail has to be able
 // to tell them from a mistake.
+//
+// When there is something to destroy, it is refused with
+// ErrReplicationNotEnforced unless the commit will wait for a synchronous
+// standby, for the reason an erasure is.
 func (s *Store) Purge(ctx context.Context, subject, reason string, early bool) ([]Purged, error) {
 	if err := s.refuseWrite("purging a retained copy"); err != nil {
 		return nil, err
@@ -320,6 +324,9 @@ func (s *Store) Purge(ctx context.Context, subject, reason string, early bool) (
 		return nil, nil
 	}
 
+	if _, err := s.destructionGate(ctx, tx); err != nil {
+		return nil, err
+	}
 	for _, p := range out {
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM retained_copy WHERE subject_id = $1`, p.Subject); err != nil {

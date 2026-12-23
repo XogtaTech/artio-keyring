@@ -418,13 +418,23 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if s.writeReplicationPaused(w, err, "erasure",
+			"nothing was destroyed and no attestation was issued; retry once a standby is in sync", nil) {
+			s.log.WarnContext(r.Context(), "erase refused", "subject", req.Subject, "error", err)
+			return
+		}
 		s.log.ErrorContext(r.Context(), "erase failed", "error", err)
 		writeErr(w, http.StatusInternalServerError, "erase failed")
 		return
 	}
 	s.log.InfoContext(r.Context(), "erased",
 		"subject", att.Subject, "identities", len(att.Identities), "keys", len(att.KeysDestroyed),
-		"datasets", att.Datasets, "reason", att.Reason)
+		"datasets", att.Datasets, "reason", att.Reason,
+		"confirmed_on_standby", att.ConfirmedOnStandby)
+	if !att.ConfirmedOnStandby {
+		s.log.WarnContext(r.Context(), "erased without a synchronous standby under an authorised "+
+			"skip of the replication gate; a failover may bring the key back", "subject", att.Subject)
+	}
 	s.m.erasures.With().Inc()
 	s.m.destroyed.With().Add(float64(len(att.KeysDestroyed)))
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -442,9 +452,23 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request) {
 				"second, guaranteed within the stated window whether or not any " +
 				"notification is delivered.",
 		},
-		"retained":   retainedJSON(att.Retained),
-		"compliance": complianceJSON(att.Compliance),
+		"replication": replicationJSON(att.ConfirmedOnStandby),
+		"retained":    retainedJSON(att.Retained),
+		"compliance":  complianceJSON(att.Compliance),
 	})
+}
+
+// replicationJSON says whether the erasure reached a synchronous standby. An
+// attestation made under a skipped gate that did not say so would claim more
+// than is true.
+func replicationJSON(confirmed bool) map[string]any {
+	out := map[string]any{"confirmed_on_standby": confirmed}
+	if !confirmed {
+		out["note"] = "The replication gate was skipped, so the erasure is durable on the " +
+			"primary only. After a failover to a standby that missed it, the key exists " +
+			"again: erase the subject again there."
+	}
+	return out
 }
 
 func orEmpty(s []string) []string {
@@ -574,6 +598,9 @@ func (s *server) purge(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "no retained copy for this subject")
 		case strings.Contains(err.Error(), "reason is required"):
 			writeErr(w, http.StatusBadRequest, err.Error())
+		case s.writeReplicationPaused(w, err, "purging",
+			"nothing was purged; retry once a standby is in sync", nil):
+			s.log.WarnContext(r.Context(), "purge refused", "subject", req.Subject, "error", err)
 		default:
 			s.log.ErrorContext(r.Context(), "purge failed", "error", err)
 			writeErr(w, http.StatusInternalServerError, "purge failed")

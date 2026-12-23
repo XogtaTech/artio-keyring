@@ -228,15 +228,33 @@ func (s *server) writeKeyError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if errors.Is(err, pgstore.ErrReplicationNotEnforced) {
-		w.Header().Set("retry-after", "30")
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"error":  "minting is paused: synchronous replication is not being enforced",
-			"detail": err.Error(),
-			"note":   "keys that already exist are still being served; only new subjects are refused",
-		})
+	if s.writeReplicationPaused(w, err, "minting",
+		"keys that already exist are still being served; only new subjects are refused", nil) {
 		return
 	}
 	s.log.Error("key request failed", "error", err)
 	writeErr(w, http.StatusInternalServerError, "key request failed")
+}
+
+// writeReplicationPaused answers 503 with retry-after when err is the
+// replication gate's refusal: no synchronous standby, or a time-boxed skip
+// that has lapsed. It reports whether it answered. 503 because the request
+// was permitted and will succeed once a standby is in sync; never 410, which
+// says a subject has been erased.
+func (s *server) writeReplicationPaused(w http.ResponseWriter, err error, what, note string, extra map[string]any) bool {
+	if !errors.Is(err, pgstore.ErrReplicationNotEnforced) && !errors.Is(err, pgstore.ErrSkipExpired) {
+		return false
+	}
+	s.m.refused.With("replication").Inc()
+	body := map[string]any{
+		"error":  what + " is paused: synchronous replication is not being enforced",
+		"detail": err.Error(),
+		"note":   note,
+	}
+	for k, v := range extra {
+		body[k] = v
+	}
+	w.Header().Set("retry-after", "30")
+	writeJSON(w, http.StatusServiceUnavailable, body)
+	return true
 }

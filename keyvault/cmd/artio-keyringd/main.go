@@ -165,10 +165,10 @@ func main() {
 		"retention classes as name:days, comma separated; the obligations are the "+
 			"estate's, and an attestation is only as truthful as the schedule it was given")
 	skipRepGate := flag.String("skip-replication-gate", "",
-		"reason for minting without a synchronous standby; additionally requires "+
+		"reason for minting, erasing, purging and rotating without a synchronous standby; additionally requires "+
 			AckEnvName+" and is time-boxed by -skip-replication-gate-for")
 	skipFor := flag.Duration("skip-replication-gate-for", time.Hour,
-		"how long the skip lasts before minting pauses again (max 12h)")
+		"how long the skip lasts before those writes pause again (max 12h)")
 	certFile := flag.String("tls-cert", "",
 		"server certificate. Required unless -dev-allow-plaintext: this service "+
 			"answers with wrapped data encryption keys, and a caller that cannot "+
@@ -337,7 +337,7 @@ func main() {
 		warnf("minting without a synchronous standby until %s, because: %s",
 			until.Format(time.RFC3339), *skipRepGate)
 		warnf("keys minted in this window are recorded as unreplicated " +
-			"and may not survive a failover")
+			"and may not survive a failover; an erasure in it says so in its attestation")
 		infof("replication: %s", status.Explain())
 
 		// Loud, and repeatedly. A warning printed once at startup is a warning
@@ -354,7 +354,7 @@ func main() {
 						warnf("still minting unreplicated; %s left of the window",
 							remaining.Round(time.Minute))
 					} else {
-						infof("the unreplicated window has closed; minting is paused " +
+						infof("the unreplicated window has closed; minting, erasure, purges and rotation are paused " +
 							"until a standby returns")
 						return
 					}
@@ -362,7 +362,7 @@ func main() {
 			}
 		}()
 	} else {
-		infof("minting is PAUSED until a standby returns: %s", status.Explain())
+		infof("minting, erasure, purges and rotation are PAUSED until a standby returns: %s", status.Explain())
 	}
 
 	if gs, err := store.GateState(ctx); err == nil && gs.HasEverEnforced {

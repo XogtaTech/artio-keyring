@@ -144,6 +144,29 @@ itself, such as `PGPASSWORD` read by the Postgres driver, never passes through
 the check; and nothing here protects the files themselves from root or the
 service user on the host, which the host's controls own.
 
+## Erasure and failover
+
+An erasure commits only when a synchronous standby has it. The check runs in
+the erasing transaction, after its row locks and before anything is
+destroyed, and reads `synchronous_commit` as that session has it, so a value
+lowered by the DSN or the role is refused. Purges and rotation batches are
+checked the same way. What remains:
+
+- Under `-skip-replication-gate` an erasure is durable on the primary only. Its
+  attestation says so (`replication.confirmed_on_standby: false`).
+- The check precedes the commit. If the last synchronous standby goes in
+  between, the commit waits for it to return. A caller that gives up during
+  that wait gets an error and no attestation, but the primary has committed.
+  Erase again: the call is refused until a standby is in sync, and then its
+  attestation is confirmed (`keys_destroyed` is empty the second time; the
+  first call's `erasure_event` row lists them). Do not end the wait with
+  `pg_cancel_backend`: PostgreSQL then reports success for a commit no standby
+  has.
+- An asynchronous standby can lag the erasure. Promoting one while a
+  synchronous standby exists can bring a destroyed key back.
+- Links, retention holds and investigation records are not gated. They destroy
+  nothing, but one committed without a standby can be lost to a failover.
+
 ## Overload
 
 Each request holds exactly one database connection from `BEGIN` to `COMMIT`,

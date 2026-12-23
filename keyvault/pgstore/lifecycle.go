@@ -147,6 +147,12 @@ type Attestation struct {
 	// rather than uncertainty.
 	PropagatedBy time.Time
 
+	// ConfirmedOnStandby is whether the erasure's commit waited for a
+	// synchronous standby. False only while an authorised skip of the
+	// replication gate is in force: the key is destroyed on the primary, and a
+	// failover to a standby that missed the commit would bring it back.
+	ConfirmedOnStandby bool
+
 	// Retained describes a copy kept past this erasure under a retention
 	// obligation, if there is one. An attestation that did not mention it
 	// would be a false statement: operational access is gone, but the data is
@@ -192,6 +198,10 @@ type Compliance struct {
 // — the canonical usually does not — because the mint path resolves before it
 // checks. Tombstoning only the identifiers that held keys is the defect this
 // product shipped with once, and the schema now refuses to let it recur.
+//
+// Like a mint, an erasure is refused with ErrReplicationNotEnforced unless its
+// commit will wait for a synchronous standby. A refusal changes nothing and
+// can be retried.
 func (s *Store) Shred(ctx context.Context, subject, reason string) (*Attestation, error) {
 	return s.ShredRequest(ctx, subject, Request{Reason: reason})
 }
@@ -230,6 +240,11 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	if _, err := tx.Exec(ctx,
 		`SELECT 1 FROM subject WHERE canonical_id = $1 ORDER BY subject_id FOR UPDATE`, canonical); err != nil {
 		return nil, fmt.Errorf("pgstore: locking group: %w", err)
+	}
+
+	confirmed, err := s.destructionGate(ctx, tx)
+	if err != nil {
+		return nil, err
 	}
 
 	// Whether anything is retained decides what this erasure means, so it is
@@ -289,8 +304,9 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	}
 	att := &Attestation{
 		Subject: subject, Canonical: canonical, Reason: reason, ErasedAt: now,
-		PropagatedBy: now.Add(s.propagationSLA),
-		Retained:     retained,
+		PropagatedBy:       now.Add(s.propagationSLA),
+		ConfirmedOnStandby: confirmed,
+		Retained:           retained,
 	}
 	if !req.RequestedAt.IsZero() {
 		elapsed := now.Sub(req.RequestedAt)

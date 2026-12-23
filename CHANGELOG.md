@@ -2,6 +2,39 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.6.5 (unreleased)
+
+### Fixed
+- An erasure was not gated on synchronous replication, as a mint is. Losing the
+  primary just after an erasure committed without a standby could promote a
+  database that still held the key, after the attestation was issued. An
+  erasure now runs the gate inside its own transaction, before anything is
+  destroyed, and is refused unless its commit will wait for a synchronous
+  standby. The gate reads the session's own `synchronous_commit`.
+- The same gap in `POST /v1/purge` (a retained copy could return) and in KEK
+  rotation (a lost re-wrap leaves rows only the old KEK opens, after coverage
+  said it could be retired). Each rotation batch is gated.
+- A mint refused because a time-boxed skip had lapsed answered 500. It is the
+  replication refusal, a 503 with `retry-after`.
+
+### Changed
+- `/v1/erase`, `/v1/purge` and `/v1/rotate` answer **503** with `retry-after`
+  when no synchronous standby is in sync. Nothing was destroyed and no
+  attestation issued; the same request succeeds once one is. The CLI prints the
+  reason, says it is temporary, and writes no evidence file.
+- **Upgrade impact:** a vault with no synchronous standby can no longer erase,
+  purge or rotate, except inside a `-skip-replication-gate` window, whose terms
+  are unchanged. Attach a synchronous standby before upgrading.
+- The erase response has a `replication` object: `confirmed_on_standby` is
+  false, with a note, only for an erasure made under a skip.
+- `artio_keyring_refusals_total` has the reason `replication`.
+
+### Tests
+- `TestDestruction*` and `TestErasureFollowsTheSameSkip` on a single node, and
+  `TestDR*` (`make dr-up test-dr`, now a CI job) against a real standby: in
+  sync, asynchronous, stopped and back, with a lowered `synchronous_commit`,
+  and with many callers on a small pool.
+
 ## v1.6.4
 
 ### Fixed

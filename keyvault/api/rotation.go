@@ -93,6 +93,13 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 		max = maxRowsPerCall
 	}
 	progress, err := s.store.Rotate(r.Context(), req.From, req.Authorization, req.Batch, max, nil) // nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable -- Rotate returns the partial progress with its error by design (each batch commits), and the error branch reports only how many were rewrapped
+	if s.writeReplicationPaused(w, err, "rotation",
+		"batches already committed stand; retry once a standby is in sync to move the rest",
+		map[string]any{"rewrapped": progress.Rewrapped}) {
+		s.log.WarnContext(r.Context(), "rotation paused", "from", req.From,
+			"rewrapped", progress.Rewrapped, "error", err)
+		return
+	}
 	if err != nil {
 		// A refusal here is nearly always an approval that does not carry, and
 		// the message says which rule failed. Reported as 403 rather than 400:

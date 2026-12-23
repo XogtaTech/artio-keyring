@@ -151,7 +151,7 @@ func (s *Store) skipActive() (bool, error) {
 		return false, nil
 	}
 	if !s.skipUntil.IsZero() && time.Now().After(s.skipUntil) {
-		return false, fmt.Errorf("%w: it lapsed at %s; minting is paused until a "+
+		return false, fmt.Errorf("%w: it lapsed at %s; minting and destruction are paused until a "+
 			"standby returns, or until the skip is deliberately renewed",
 			ErrSkipExpired, s.skipUntil.Format(time.RFC3339))
 	}

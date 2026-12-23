@@ -285,6 +285,7 @@ func cmdErase(c *client, args []string) int {
 	}
 	if code != http.StatusOK {
 		fmt.Fprintf(os.Stderr, "erase refused (%d): %v\n", code, body["error"])
+		explainPaused(code, body)
 		return 1
 	}
 
@@ -468,6 +469,21 @@ func (c *client) do(method, path string, payload any, restricted bool) (map[stri
 	return out, resp.StatusCode, nil
 }
 
+// explainPaused prints what the vault said about a 503. The vault sends one
+// when it is overloaded or has no synchronous standby; both are worth retrying,
+// and the detail and note say which it was and that nothing was changed.
+func explainPaused(code int, body map[string]any) {
+	if code != http.StatusServiceUnavailable {
+		return
+	}
+	for _, k := range []string{"detail", "note"} {
+		if s, ok := body[k].(string); ok && s != "" {
+			fmt.Fprintf(os.Stderr, "  %s\n", s)
+		}
+	}
+	fmt.Fprintln(os.Stderr, "  temporary: run the same command again later")
+}
+
 func strs(v any) []string {
 	xs, ok := v.([]any)
 	if !ok {
@@ -600,6 +616,7 @@ func cmdSweep(c *client, args []string) int {
 	}
 	if code != http.StatusOK {
 		fmt.Fprintf(os.Stderr, "purge refused (%d): %v\n", code, body["error"])
+		explainPaused(code, body)
 		return 1
 	}
 	purged, _ := body["purged"].([]any)

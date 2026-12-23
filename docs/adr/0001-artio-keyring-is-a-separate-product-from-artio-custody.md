@@ -173,6 +173,11 @@ Minting is gated on synchronous replication. Resolving is not: keys that already
 exist release nothing new, so a batch of known subjects proceeds during a
 standby outage while new subjects are refused with a retryable 503.
 
+Destruction is gated too (amended 2026-12-23; this ADR first gated minting
+only). An erasure, a purge and a rotation batch are refused with the same 503
+unless their commit will wait for a synchronous standby: an erasure lost to a
+failover is a destroyed key that comes back after its attestation was issued.
+
 Artio Custody's `Enforcing()` accepts `remote_write`. Artio Keyring does not. `remote_write`
 guarantees only that the standby's operating system has the WAL in its buffers;
 a standby OS crash loses it. The 50M measurement report reached the same
