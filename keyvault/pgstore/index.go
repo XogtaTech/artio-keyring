@@ -410,7 +410,9 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	if mapped != nil && mapped.HasKeys() {
 		rows, err = s.pool.Query(ctx, `
 			SELECT subject_id FROM subject
-			 WHERE canonical_id IN (SELECT master_id FROM identity_link WHERE linked_at > $1)`,
+			 WHERE canonical_id IN (SELECT m.canonical_id FROM identity_link l
+			                          JOIN subject m ON m.subject_id = l.master_id
+			                         WHERE l.linked_at > $1)`,
 			watermark)
 		if err != nil {
 			return fmt.Errorf("pgstore: reading links since the build: %w", err)

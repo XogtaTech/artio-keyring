@@ -161,6 +161,10 @@ Operational flags worth knowing:
   `-skip-replication-gate` covers these too, on the same terms; an attestation or
   investigation made under it carries `replication.confirmed_on_standby: false`.
   A vault running with no standby at all can do these only inside such a window.
+- **Vaults that ran v1.6.4 or earlier and have links** may hold a person whose
+  erasure would miss an identifier. After upgrading every vault process, run
+  `deploy/identity/check.sql`; it changes nothing, and no rows means all is
+  well. `deploy/identity/repair.sql` repairs what it finds.
 - **Pool sizing.** Each request holds one connection from `BEGIN` to `COMMIT`,
   so `pool_max_conns` should exceed the estate's concurrent callers.
   `-max-inflight` (by default the pool less two) bounds the requests served at

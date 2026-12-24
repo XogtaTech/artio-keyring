@@ -544,22 +544,17 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 		}
 	}
 
-	// Identifiers that resolve to another identity and hold no key of their
-	// own still need a row, so a shred can name them and a sighting can attach.
-	var aliases, aliasTargets []string
-	for i, sub := range subjects {
-		if sub != targets[i] {
-			aliases = append(aliases, sub)
-			aliasTargets = append(aliasTargets, targets[i])
-		}
-	}
-	if len(aliases) > 0 && s.role != RoleReadOnly {
-		if err := s.aliasBatch(ctx, tx, aliases, aliasTargets); err != nil {
-			return nil, err
-		}
-		for i, a := range aliases {
-			if _, _, ok, gone := s.index.Lookup(aliasTargets[i]); ok && !gone {
-				s.index.Note(a, aliasTargets[i])
+	// An identifier that resolves elsewhere is only read here. Its row is the
+	// one that says so, written by Link, and a load must not write canonical_id
+	// back: a link may have moved the identity since this load read it, and
+	// undoing that takes the identifier out of the group an erasure destroys.
+	if s.role != RoleReadOnly {
+		for i, sub := range subjects {
+			if sub == targets[i] {
+				continue
+			}
+			if _, _, ok, gone := s.index.Lookup(targets[i]); ok && !gone {
+				s.index.Note(sub, targets[i])
 			}
 		}
 	}
@@ -788,6 +783,10 @@ func (s *Store) loadSubjects(ctx context.Context, tx pgx.Tx, subjects []string) 
 // batch and one per person. The conflict clause is an update that COALESCEs,
 // so a concurrent batch that minted first keeps its key and this one adopts it
 // — the RETURNING value is authoritative, not the key this call generated.
+//
+// In subject order, the order lockIdentities, an erasure and a reveal lock
+// rows in, so none of them can deadlock with a mint, or two mints with each
+// other.
 func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 	unreplicated bool, wrapped map[string][]byte, keyIDs map[string]string,
 	versions map[string]int, fresh map[string]bool) error {
@@ -810,6 +809,7 @@ func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 			(subject_id, canonical_id, key_id, dek_ct, dek_version, minted_unreplicated)
 		SELECT u.sid, u.sid, u.kid, u.ct, $4, $5
 		  FROM unnest($1::text[], $2::text[], $3::bytea[]) AS u(sid, kid, ct)
+		 ORDER BY u.sid
 		ON CONFLICT (subject_id) DO UPDATE
 		   SET key_id      = COALESCE(subject.key_id, EXCLUDED.key_id),
 		       dek_ct      = COALESCE(subject.dek_ct, EXCLUDED.dek_ct),
@@ -853,22 +853,6 @@ func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 	// One call for the batch, each shard locked once, rather than a lock per
 	// minted subject while the rows are still streaming.
 	s.index.NoteBatch(noted, noted)
-	return nil
-}
-
-// aliasBatch records identifiers that resolve elsewhere and hold no key.
-//
-// It asserts nothing new: a target other than the identifier itself came from
-// that identifier's own row, which Link wrote and the gate covered.
-func (s *Store) aliasBatch(ctx context.Context, tx pgx.Tx, aliases, targets []string) error {
-	_, err := tx.Exec(ctx, `
-		INSERT INTO subject (subject_id, canonical_id)
-		SELECT u.sid, u.cid FROM unnest($1::text[], $2::text[]) AS u(sid, cid)
-		ON CONFLICT (subject_id) DO UPDATE SET canonical_id = EXCLUDED.canonical_id
-		WHERE subject.shredded_at IS NULL`, aliases, targets)
-	if err != nil {
-		return fmt.Errorf("pgstore: recording %d aliases: %w", len(aliases), err)
-	}
 	return nil
 }
 

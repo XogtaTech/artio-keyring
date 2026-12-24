@@ -188,6 +188,15 @@ What remains:
 - Reveal counts are not gated. A failover can lose recent ones, and a grant can
   then reveal that many values again within its window.
 
+## Erasing a whole person
+
+An erasure is of every identifier linked to a person, so an identifier that
+fell out of its group would keep its key while the attestation named the rest.
+Links and erasures lock the whole group before they read it, and a load never
+writes who an identifier belongs to. Releases up to v1.6.4 could break a group:
+`deploy/identity/check.sql` finds any that are, and `deploy/identity/repair.sql`
+repairs them.
+
 ## Overload
 
 Each request holds exactly one database connection from `BEGIN` to `COMMIT`,
