@@ -8,6 +8,7 @@
 #   kms_live_tests              runs the provider's conformance suite
 #   kms_pause, kms_resume       an outage
 #   kms_rollover                a new version of the operational KMS key
+#   kms_audited                 checks the KMS's own log against the daemon's
 #   kms_stop                    removes it
 VAULT=${VAULT:-artio-keyring-kms-vault}
 VAULT_PORT=${VAULT_PORT:-18594}
@@ -51,6 +52,7 @@ kms_start() {
     -e "VAULT_DEV_ROOT_TOKEN_ID=$(cat "$W/root-token")" "$VAULT_IMAGE" \
     server -dev -dev-tls -dev-tls-cert-dir=/tmp -dev-tls-san=127.0.0.1 -dev-listen-address=0.0.0.0:8200 >/dev/null
   vault_ready
+  v audit enable file file_path=/tmp/audit.log >/dev/null
   v auth enable approle >/dev/null
   v secrets enable transit >/dev/null
   v write -f "transit/keys/${KMS_OP#transit/}" >/dev/null
@@ -71,4 +73,12 @@ kms_live_tests() {
 kms_pause() { docker pause "$VAULT" >/dev/null; }
 kms_resume() { docker unpause "$VAULT" >/dev/null; vault_ready; }
 kms_rollover() { v write -f "transit/keys/${KMS_OP#transit/}/rotate" >/dev/null; }
+kms_audited() { # every request id the primary logged is in Vault's audit
+  local id n=0
+  docker exec "$VAULT" cat /tmp/audit.log > "$W/vault-audit"
+  while read -r id; do
+    grep -q "$id" "$W/vault-audit" || die "Vault's audit has no request $id"; n=$((n + 1))
+  done < <(sed -n 's/.*"msg":"key custody".*"kms_request_id":"\([^"]\{1,\}\)".*/\1/p' "$W/primary.log")
+  [ "$n" -gt 0 ] || die "the primary logged no request id"
+}
 kms_stop() { docker rm -f "$VAULT" "$LOCALKMS" >/dev/null 2>&1 || true; }

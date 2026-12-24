@@ -2,6 +2,7 @@
 # KEKs kept in a KMS, against a real one.
 #
 #   make dr-up test-kms                 # Vault Transit (and an AWS KMS emulator)
+#   make dr-up test-ranger              # Ranger KMS, with Kerberos and Ranger's policies
 #
 # On Linux the daemon locks its memory, so run it with `ulimit -l unlimited`.
 #
@@ -115,7 +116,8 @@ after=$(sql "SELECT md5(string_agg(dek_ct::text, ',' ORDER BY subject_id)) FROM 
 [ "$before" = "$after" ] || die "a wrapped subject key changed"
 grep '"msg":"key custody"' "$W/primary.log" | grep -c '"outcome":"ok"' | grep -qx 2 || die "not two audited unwraps"
 [ "$(grep -c '"msg":"kek check: opens rows' "$W/primary.log")" = 2 ] || die "not both KEKs checked against rows"
-echo "   both open what was written before; no wrapped subject key changed; each unwrap is on the log"
+kms_audited
+echo "   both open what was written before; no wrapped subject key changed; each unwrap is on the daemon's log and the KMS's"
 
 say "the KMS down: the running daemons serve, a restart refuses"
 kms_pause

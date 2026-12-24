@@ -23,6 +23,8 @@ Earlier releases are described on the GitHub releases page.
   (`exportable`, `allow_plaintext_backup`) or be deleted. An existing vault moves
   by wrapping the KEKs it has; no row is re-encrypted. `-rewrap-kek` wraps one
   again after the KMS key has rolled over.
+- `-kek-custody ranger-kms`: the KEKs in Ranger KMS, the key server of a Cloudera
+  estate, with Kerberos.
 - Module `artio-keyring/kms`: what fetches a data key from a KMS, one provider
   for each, apart from what uses it, and a conformance suite for providers.
 
