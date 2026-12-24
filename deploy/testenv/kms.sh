@@ -142,6 +142,7 @@ opens "$API" customer:2 "$B" "after the move"
 after=$(sql "SELECT md5(string_agg(dek_ct::text, ',' ORDER BY subject_id)) FROM (SELECT subject_id, dek_ct FROM subject UNION ALL SELECT 'r'||subject_id, dek_ct FROM retained_copy) x WHERE subject_id LIKE '%customer:1'")
 [ "$before" = "$after" ] || die "a wrapped subject key changed"
 grep '"msg":"kek custody"' "$W/primary.log" | grep -c '"outcome":"ok"' | grep -qx 2 || die "not two audited unwraps"
+[ "$(grep -c '"msg":"kek check: opens rows' "$W/primary.log")" = 2 ] || die "not both KEKs checked against rows"
 echo "   both open what was written before; no wrapped subject key changed; each unwrap is on the log"
 
 say "Vault down: the running daemons serve, a restart refuses"

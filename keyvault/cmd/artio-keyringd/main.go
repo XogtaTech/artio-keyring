@@ -358,7 +358,9 @@ func main() {
 	}
 
 	if custody.backend != nil {
-		if err := store.CheckKEKs(ctx); err != nil {
+		checks, err := store.CheckKEKs(ctx)
+		reportKEKChecks(checks)
+		if err != nil {
 			fatalf("%v", err)
 		}
 	}

@@ -105,6 +105,22 @@ func TestLiveVaultTransit(t *testing.T) {
 		t.Error("wrapped under a key that cannot authenticate the binding")
 	}
 
+	// Keys that could leave Vault, or be deleted, are pointed out to whoever may
+	// read their settings; to anyone else it is silence and not a failure.
+	for name, settings := range map[string]map[string]any{
+		"exportable": {"exportable": true}, "allow_plaintext_backup": {"allow_plaintext_backup": true},
+		"deletion_allowed": {"deletion_allowed": true},
+	} {
+		admin(t, root, http.MethodPost, mount+"/keys/"+name, nil)
+		admin(t, root, http.MethodPost, mount+"/keys/"+name+"/config", settings)
+		if got := KeyWarnings(ctx, root, mount+"/"+name); len(got) != 1 || !strings.Contains(got[0], name) {
+			t.Errorf("%s: warnings %q", name, got)
+		}
+	}
+	if got := append(KeyWarnings(ctx, root, op), KeyWarnings(ctx, custodian, op)...); len(got) != 0 {
+		t.Errorf("warnings about a key with Vault's defaults: %q", got)
+	}
+
 	// The KMS key rotates on its own: what is already wrapped still opens.
 	admin(t, root, http.MethodPost, mount+"/keys/operational/rotate", nil)
 	if got, _, err := Unwrap(ctx, standby, op, op1, w); err != nil || !bytes.Equal(got, kek) {

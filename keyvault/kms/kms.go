@@ -163,6 +163,16 @@ func Unwrap(ctx context.Context, k Backend, key string, b Binding, wrapped strin
 	return bytes.Clone(raw), ref, nil
 }
 
+// KeyWarnings reports settings of the KMS key that let it leave the KMS or be
+// destroyed, as far as this identity may read them. It says nothing when it
+// may not, and nothing for AWS, whose keys are never exported.
+func KeyWarnings(ctx context.Context, k Backend, key string) []string {
+	if v, ok := k.(*vault); ok {
+		return v.keyWarnings(ctx, key)
+	}
+	return nil
+}
+
 // httpClient is the client for a KMS: https verified against the system's
 // roots or caFile, TLS 1.3 unless ARTIO_TLS_MIN=1.2 (the KEK crosses this
 // link, and 1.3 is where Go negotiates a hybrid post-quantum exchange), the

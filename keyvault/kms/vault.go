@@ -103,6 +103,40 @@ func (v *vault) decrypt(ctx context.Context, key string, b Binding, ciphertext s
 	return out.Plaintext, ref, err
 }
 
+// keyWarnings reads the key's settings. Any failure is silence: the wrap that
+// came before it worked, and reading the key is not a permission it needs.
+func (v *vault) keyWarnings(ctx context.Context, key string) []string {
+	mount, name := splitKey(key)
+	var resp struct {
+		Data struct {
+			Exportable      bool `json:"exportable"`
+			PlaintextBackup bool `json:"allow_plaintext_backup"`
+			DeletionAllowed bool `json:"deletion_allowed"`
+		} `json:"data"`
+	}
+	if err := v.do(ctx, http.MethodGet, mount+"/keys/"+name, nil, &resp); err != nil {
+		return nil
+	}
+	var out []string
+	if resp.Data.Exportable {
+		out = append(out, "it is exportable, so it can be read out of Vault, and with it every KEK it wrapped. "+
+			"Vault cannot turn that off again: wrap the KEKs under a new key")
+	}
+	if resp.Data.PlaintextBackup {
+		out = append(out, "it has allow_plaintext_backup, so it can be read out of Vault, and with it every KEK it wrapped. "+
+			"Vault cannot turn that off again: wrap the KEKs under a new key")
+	}
+	if resp.Data.DeletionAllowed {
+		out = append(out, "it has deletion_allowed, and without it no KEK it wrapped opens again: set deletion_allowed=false")
+	}
+	return out
+}
+
+func splitKey(key string) (mount, name string) {
+	i := strings.LastIndex(key, "/")
+	return key[:i], key[i+1:]
+}
+
 // transit makes one Transit call, logging in first when there is no token.
 func (v *vault) transit(ctx context.Context, op, key string, in map[string]any, out any) (ref string, err error) {
 	if v.token == "" {
@@ -111,7 +145,7 @@ func (v *vault) transit(ctx context.Context, op, key string, in map[string]any, 
 				ClientToken string `json:"client_token"`
 			} `json:"auth"`
 		}
-		if err := v.post(ctx, v.loginPath, v.login, &auth); err != nil {
+		if err := v.do(ctx, http.MethodPost, v.loginPath, v.login, &auth); err != nil {
 			return "", fmt.Errorf("logging in to Vault: %w", err)
 		}
 		if auth.Auth.ClientToken == "" {
@@ -119,24 +153,28 @@ func (v *vault) transit(ctx context.Context, op, key string, in map[string]any, 
 		}
 		v.token = auth.Auth.ClientToken
 	}
-	mount, name := key[:strings.LastIndex(key, "/")], key[strings.LastIndex(key, "/")+1:]
+	mount, name := splitKey(key)
 	resp := struct {
 		RequestID string `json:"request_id"`
 		Data      any    `json:"data"`
 	}{Data: out}
-	if err := v.post(ctx, mount+"/"+op+"/"+name, in, &resp); err != nil {
+	if err := v.do(ctx, http.MethodPost, mount+"/"+op+"/"+name, in, &resp); err != nil {
 		return "", fmt.Errorf("Vault Transit %s with %s: %w", op, key, err)
 	}
 	return resp.RequestID, nil
 }
 
-func (v *vault) post(ctx context.Context, path string, in, out any) error {
-	body, err := json.Marshal(in)
-	if err != nil {
-		return err
+// do makes one request; in is nil for a GET.
+func (v *vault) do(ctx context.Context, method, path string, in, out any) error {
+	var body []byte
+	if in != nil {
+		var err error
+		if body, err = json.Marshal(in); err != nil {
+			return err
+		}
+		defer clear(body)
 	}
-	defer clear(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.addr+"/v1/"+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, v.addr+"/v1/"+path, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

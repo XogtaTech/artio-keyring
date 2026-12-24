@@ -12,6 +12,7 @@ import (
 	"github.com/xogtatech/artio-keyring/core/secretenv"
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
 	"github.com/xogtatech/artio-keyring/keyvault/kms"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 
 // custodyFile is the default custody: a KEK file holds the KEK, in hex.
@@ -112,8 +113,31 @@ func (c *custody) wrap(ctx context.Context, b kms.Binding, in io.Reader, out io.
 	if err != nil {
 		return err
 	}
+	// Afterwards, and never a reason to fail: an identity that may only encrypt
+	// cannot read the key's settings, and need not.
+	for _, w := range kms.KeyWarnings(ctx, c.backend, key) {
+		warnf("KMS key %s: %s", key, w)
+	}
 	_, err = fmt.Fprintln(out, wrapped)
 	return err
+}
+
+// reportKEKChecks says what is known of each KEK, by kind and version. A hex
+// KEK file may be destroyed on the strength of these lines, so one that could
+// not be checked is a warning.
+func reportKEKChecks(checks []pgstore.KEKCheck) {
+	for _, c := range checks {
+		args := []any{"kind", c.Kind, "version", c.Version, "rows_tried", c.Rows, "rows_opened", c.Opened}
+		switch {
+		case !c.Sampled:
+			logger.Warn("kek check: NOT CHECKED, the rows recorded under this version could not be sampled in time; "+
+				"keep any other copy of this KEK until a start has checked it", args...)
+		case c.Rows == 0:
+			logger.Info("kek check: no row is recorded under this version", args...)
+		default:
+			logger.Info("kek check: opens rows recorded under this version", args...)
+		}
+	}
 }
 
 // audit is one line for each use of a KMS key, allowed or refused. The

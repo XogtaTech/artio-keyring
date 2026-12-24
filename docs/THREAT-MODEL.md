@@ -177,6 +177,13 @@ What remains:
   the daemon.
 - **A hex KEK file that existed still decrypts** what it decrypted, wherever a
   copy of it is. After moving to a KMS, destroy every copy or rotate the KEK.
+- **A Transit key that can leave Vault protects nothing.** With `exportable` or
+  `allow_plaintext_backup`, whoever may read or back up the key can open the
+  wrapped KEKs offline. `-wrap-kek` warns when it can see either; the daemon does
+  not look.
+- **A KEK the daemon could not check is logged, not refused.** Its sample of rows
+  is bounded in time, and a version it could not sample is a `kek check: NOT
+  CHECKED` warning.
 - **Two KMS keys keep the two KEKs apart.** With one key for both the daemon
   warns, because a read-only vault's identity could then open the restricted
   KEK if it obtained the wrapped form. The daemon there never reads it.

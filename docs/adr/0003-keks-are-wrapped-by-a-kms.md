@@ -66,6 +66,33 @@ refuses to start if it opens none. This is what makes it safe to destroy the
 hex file after a move. It runs under `-kek-custody` only, so a file-custody
 vault starts exactly as it did.
 
+What it costs a start does not depend on the size of the vault. Operational
+rows are read in the order of the index a rotation already uses
+(`subject_rotation_idx`), so no index is added. Each version has two seconds. A
+version not sampled by then is logged as `NOT CHECKED`, by kind and version, and
+the daemon starts: it is a check of what the operator did, and not worth an
+outage. Two cases can run out of time on a large vault: a version just drained
+by a rotation, until the table is vacuumed, and a version with few or no
+retained copies, which have no index by version. An index for the second would
+cost every retention hold a write for the sake of a start.
+
+The resolve index also holds a version for each key, but it is loaded after the
+KEKs and has the same rows to go through.
+
+Milliseconds on 5 million subjects and 5 million retained copies, PostgreSQL 17
+in a container on a laptop, planner statistics from before the rotation, cold
+cache then warm. "Equality" is the plain `dek_version = $1 LIMIT 5`:
+
+| | Equality | As built |
+|---|---|---|
+| Operational, 3 rows left at the end of the table | 1,064 / 437 (whole table) | 0.32 / 0.06 (4 blocks) |
+| Operational, common | 0.24 / 0.05 | 0.23 / 0.03 |
+| Operational, absent | 0.19 / 0.06 | 0.42 / 0.03 |
+| Operational, absent, generic plan | 1,327 / 404 (whole table) | 0.14 / 0.03 |
+| Operational, 3 rows left, not yet vacuumed | 1,529 / 803 | 1,900 / 123 |
+| Restricted, common | | 1.6 / 0.1 |
+| Restricted, absent | | 754 / 115 (whole table) |
+
 ### Failure
 
 | When | What happens |
@@ -129,13 +156,19 @@ table; the daemon cannot see its own policy.
 
 ## Moving an existing vault
 
-1. Create the two KMS keys and the identities.
+1. Create the two KMS keys and the identities. A Transit key keeps Vault's
+   defaults: `exportable` or `allow_plaintext_backup` would let it leave Vault,
+   which undoes this decision and cannot be reversed for that key, and
+   `deletion_allowed` would let one call lose the vault. `-wrap-kek` warns about
+   them when its identity may read the key. AWS KMS has no such export.
 2. Wrap every KEK in use, prior ones included, at the version it has now.
 3. Point the KEK files at the wrapped forms, add the flags and restart. A
-   prior list is `version:<wrapped>`. A daemon that starts has opened rows with
-   each KEK that has any.
+   prior list is `version:<wrapped>`. The log has a `kek check` line for each
+   kind and version.
 4. Do the same for each read-only vault, with its own identity.
-5. Destroy the hex files and every copy of them.
+5. When no `kek check` line says `NOT CHECKED`, destroy the hex files and every
+   copy of them. If one does, vacuum the tables and restart, or keep that
+   KEK's hex file until a start has checked it.
 
 No row is rewritten. Before step 5, going back is the old files and no flags.
 If a copy of the hex may be out of reach, rotate the KEK afterwards.

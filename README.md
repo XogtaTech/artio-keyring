@@ -139,6 +139,21 @@ in `PGPASSWORD`.
 
 ### KEKs in a KMS
 
+In Vault, create a key for each KEK with Transit's defaults:
+
+```sh
+vault write -f transit/keys/keyring-operational
+vault write -f transit/keys/keyring-restricted
+```
+
+**Never set `exportable` or `allow_plaintext_backup` on them, and leave
+`deletion_allowed` false.** Either of the first two lets the wrapping key be
+read out of Vault, after which the wrapped KEKs open offline again, and Vault
+cannot turn either off once it is on. `-wrap-kek` warns about all three when its
+identity may read the key (`read` on `transit/keys/<name>`); it does not need
+to. Keep `update` on `transit/keys/<name>/config` from the custodians and the
+daemons.
+
 ```sh
 export VAULT_ADDR=https://vault.example:8200 VAULT_CACERT=/etc/ssl/vault-ca.pem
 export VAULT_ROLE_ID=… VAULT_SECRET_ID_FILE=/run/keyring/vault-secret-id
@@ -156,10 +171,11 @@ artio-keyringd $KMS -addr :18090 -tls-cert … -tls-key …
 **An existing vault** wraps the KEKs it already has (`< /run/keyring/kek`
 instead of `openssl rand`, at the version they have now), and its prior ones
 at theirs, points `ARTIO_KEYRING_KEK_FILE` and the others at the results, and
-restarts with the flags. No row changes. The daemon tries each KEK on a sample
-of the rows recorded under its version before it serves, so once it has started
-the hex files can be destroyed, with every backup of them: until then they
-still decrypt the table.
+restarts with the flags. No row changes. Before it serves, the daemon tries each
+KEK on a sample of the rows recorded under its version, refuses to start if it
+opens none, and logs a `kek check` line for each kind and version. Once no line
+says `NOT CHECKED`, the hex files can be destroyed, with every backup of them:
+until then they still decrypt the table.
 
 For AWS KMS, `-kek-custody aws-kms` and key ARNs. Credentials are the task's or
 instance's role, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY_FILE`;
