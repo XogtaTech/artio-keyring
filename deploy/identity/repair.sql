@@ -33,8 +33,11 @@ WITH RECURSIVE edge AS (
     SELECT s.subject_id
       FROM subject s LEFT JOIN subject c ON c.subject_id = s.canonical_id
      WHERE s.canonical_id <> s.subject_id
-       AND (c.canonical_id IS DISTINCT FROM s.canonical_id
-            OR (s.dek_ct IS NOT NULL AND c.shredded_at IS NOT NULL))
+       AND c.canonical_id IS DISTINCT FROM s.canonical_id
+    UNION
+    SELECT s.subject_id
+      FROM subject e JOIN subject s ON s.canonical_id IN (e.canonical_id, e.subject_id)
+     WHERE e.shredded_at IS NOT NULL AND s.dek_ct IS NOT NULL
 ), reach(seed, id) AS (
     SELECT subject_id, subject_id FROM broken
     UNION

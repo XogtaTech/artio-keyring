@@ -63,7 +63,7 @@ func TestRotationRewrapsWithoutChangingTheKeys(t *testing.T) {
 	if _, err := s.Keys(ctx, "d", subjects); err != nil {
 		t.Fatal(err)
 	}
-	before, err := s.Resolve(ctx, subjects)
+	before, err := s.Resolve(ctx, subjects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestRotationRewrapsWithoutChangingTheKeys(t *testing.T) {
 		t.Errorf("coverage = %v, want everything on version 2", coverage.ByVersion)
 	}
 
-	after, err := s.Resolve(ctx, subjects)
+	after, err := s.Resolve(ctx, subjects, nil)
 	if err != nil {
 		t.Fatalf("subjects stopped resolving after the rotation: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestRotationLeavesErasedSubjectsAlone(t *testing.T) {
 	if progress.Rewrapped != 1 {
 		t.Errorf("re-wrapped %d rows, want only the live one", progress.Rewrapped)
 	}
-	if _, err := s.Resolve(ctx, []string{"gone:1"}); err == nil {
+	if _, err := s.Resolve(ctx, []string{"gone:1"}, nil); err == nil {
 		t.Error("an erased subject resolved after a rotation")
 	}
 }

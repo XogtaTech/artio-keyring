@@ -1,6 +1,7 @@
 package pgstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -282,6 +283,10 @@ func TestBrokenIdentitiesAreFoundErasedAndRepaired(t *testing.T) {
 				"a:1: not linked to its master, erased in part",
 				"a:1: points past its canonical, erased in part"},
 			[]string{"a:1"}, []string{"MC:1", "MC:2", "a:1"}},
+		{"an erased identifier was linked to a live one", `
+			UPDATE subject SET dek_ct = NULL, shredded_at = now() WHERE subject_id = 'a:1'`,
+			[]string{"MC:1: key left by an erasure, erased in part", "MC:2: key left by an erasure, erased in part"},
+			[]string{"MC:1", "MC:2"}, []string{"MC:1", "MC:2", "a:1"}},
 		{"two opposite links", `
 			UPDATE subject SET canonical_id = 'MC:1' WHERE subject_id = 'a:1';
 			UPDATE subject SET canonical_id = 'a:1' WHERE subject_id = 'MC:1';
@@ -452,5 +457,52 @@ func TestIdentityWritesDoNotDeadlock(t *testing.T) {
 	}
 	if b := broken(t, s); len(b) > 0 {
 		t.Errorf("the vault is left inconsistent: %q", b)
+	}
+}
+
+// A read that finds its subject linked looks at the whole person next. A link
+// or an erasure landing in between is seen whole or not at all: the value
+// opens, or the person is erased, and never "unknown" or "does not open".
+func TestAReadSeesAWholePerson(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		do   func(*testing.T, *Store)
+		gone bool
+	}{
+		"a link moves the person": {func(t *testing.T, s *Store) { mustLink(t, s, "MC:1", "MC:2") }, false},
+		"the person is erased": {func(t *testing.T, s *Store) {
+			if _, err := s.Shred(ctx, "MC:1", "DSR-1"); err != nil {
+				t.Error(err)
+			}
+		}, true},
+	} {
+		// After the subject's own row is read, and again half way through
+		// reading the rest, where only the snapshot protects it.
+		for _, at := range []struct{ when, match string }{
+			{"before the person is read", "SELECT subject_id, canonical_id, key_id"},
+			{"while the person is read", "UNION ALL"},
+		} {
+			t.Run(name+" "+at.when, func(t *testing.T) {
+				s, _ := testStore(t)
+				mustKeys(t, s, "d", "a:1")
+				mustLink(t, s, "a:1", "MC:1")
+				keys, err := s.Keys(ctx, "d", []string{"a:1"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				read := interleaved(t, s, at.match, func() { tc.do(t, s) })
+				got, err := read.Resolve(ctx, []string{"a:1"}, []string{keys[0].KeyID})
+				var gone *ErrShredded
+				switch {
+				case err == nil && bytes.Equal(got[0].DEK, keys[0].DEK):
+					if tc.gone && at.when == "before the person is read" {
+						t.Error("the key came back after the erasure")
+					}
+				case tc.gone && errors.As(err, &gone):
+				default:
+					t.Errorf("err = %v, want the key%s", err, map[bool]string{true: " or an erasure"}[tc.gone])
+				}
+			})
+		}
 	}
 }

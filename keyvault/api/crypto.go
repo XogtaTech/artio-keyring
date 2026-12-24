@@ -134,7 +134,18 @@ func (s *server) encrypt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// decrypt opens each value under its subject's key.
+// keyIDs is the key id each value names, empty for one that is not enciphered,
+// which then does not open.
+func keyIDs(values []string) []string {
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i], _ = envelope.KeyID(v)
+	}
+	return out
+}
+
+// decrypt opens each value under the key it names, which must be one of its
+// subject's: their own, or one they share with a person they were linked to.
 //
 // It resolves and never mints: reading back a subject this vault never
 // protected is a caller error, and minting on a read path would manufacture
@@ -157,7 +168,7 @@ func (s *server) decrypt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	keys, err := s.store.Resolve(r.Context(), req.Subjects)
+	keys, err := s.store.Resolve(r.Context(), req.Subjects, keyIDs(req.Values))
 	if err != nil {
 		if errors.Is(err, pgstore.ErrUnknownSubject) {
 			writeErr(w, http.StatusNotFound, err.Error())

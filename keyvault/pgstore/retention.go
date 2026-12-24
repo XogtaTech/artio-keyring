@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,45 +75,56 @@ func (s *Store) applyHold(ctx context.Context, tx pgx.Tx, subject, canonical, cl
 	}
 	expires := time.Now().UTC().AddDate(0, 0, days)
 
-	var wrapped []byte
-	var version *int
-	err := tx.QueryRow(ctx,
-		`SELECT dek_ct, dek_version FROM subject WHERE subject_id = $1`,
-		canonical).Scan(&wrapped, &version)
-	if errors.Is(err, pgx.ErrNoRows) || wrapped == nil {
-		return nil // nothing live to retain
-	}
+	// Every identifier in the group gets a copy, because any of them may be the
+	// one an investigation names: of its own key where it holds one, since that
+	// is the only key that opens what was written before it was linked, and of
+	// the canonical's otherwise.
+	rows, err := tx.Query(ctx, `
+		SELECT subject_id, dek_ct, COALESCE(dek_version, 0) FROM subject
+		 WHERE canonical_id = $1 ORDER BY subject_id`, canonical)
 	if err != nil {
-		return fmt.Errorf("pgstore: reading key for hold: %w", err)
+		return fmt.Errorf("pgstore: reading keys for hold: %w", err)
 	}
-	held := 0
-	if version != nil {
-		held = *version
+	var group []string
+	held := map[string]subjectRow{}
+	for rows.Next() {
+		var r subjectRow
+		if err := rows.Scan(&r.subject, &r.wrapped, &r.version); err != nil {
+			rows.Close()
+			return fmt.Errorf("pgstore: reading keys for hold: %w", err)
+		}
+		group = append(group, r.subject)
+		if r.wrapped != nil {
+			held[r.subject] = r
+		}
 	}
-	dek, err := s.op.Unwrap(canonical, held, wrapped)
-	if err != nil {
-		return fmt.Errorf("pgstore: unwrapping for hold: %w", err)
-	}
-	// The retained copy takes the restricted set's current version, which need
-	// not be the operational one: the two rotate on their own schedules, and a
-	// copy that recorded the wrong set's version could not be opened by the
-	// investigation it exists for.
-	restricted, restrictedVersion, err := s.restricted.Wrap(canonical, dek)
-	if err != nil {
-		return err
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("pgstore: reading keys for hold: %w", err)
 	}
 
-	// Every identifier in the group gets the copy, because any of them may be
-	// the one an investigation names.
-	group, err := groupOf(ctx, tx, canonical)
-	if err != nil {
-		return err
-	}
-	if len(group) == 0 {
-		group = []string{canonical}
-	}
 	for _, sub := range group {
-		_, err := tx.Exec(ctx, `
+		key, ok := held[sub]
+		if !ok {
+			if key, ok = held[canonical]; !ok {
+				continue // nothing live to retain
+			}
+		}
+		dek, err := s.op.Unwrap(key.subject, key.version, key.wrapped)
+		if err != nil {
+			return fmt.Errorf("pgstore: unwrapping for hold: %w", err)
+		}
+		// Sealed for the subject whose key it is, which is how an investigation
+		// tells whose copy it opened. It takes the restricted set's current
+		// version, which need not be the operational one: the two rotate on
+		// their own schedules, and a copy that recorded the wrong set's version
+		// could not be opened by the investigation it exists for.
+		restricted, restrictedVersion, err := s.restricted.Wrap(key.subject, dek)
+		clear(dek)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO retained_copy (subject_id, dek_ct, dek_version, class, expires_at)
 			VALUES ($1, $2, $3, $4, $5)
 			ON CONFLICT (subject_id) DO UPDATE
@@ -120,8 +133,7 @@ func (s *Store) applyHold(ctx context.Context, tx pgx.Tx, subject, canonical, cl
 			       class       = CASE WHEN EXCLUDED.expires_at > retained_copy.expires_at
 			                          THEN EXCLUDED.class ELSE retained_copy.class END,
 			       expires_at  = GREATEST(retained_copy.expires_at, EXCLUDED.expires_at)`,
-			sub, restricted, restrictedVersion, class, expires)
-		if err != nil {
+			sub, restricted, restrictedVersion, class, expires); err != nil {
 			return fmt.Errorf("pgstore: retaining copy for %s: %w", sub, err)
 		}
 	}
@@ -199,24 +211,21 @@ func (s *Store) Investigate(ctx context.Context, subject, authority, reference s
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var canonical string
-	err = tx.QueryRow(ctx,
-		`SELECT canonical_id FROM subject WHERE subject_id = $1`, subject).Scan(&canonical)
-	if errors.Is(err, pgx.ErrNoRows) {
+	ids, err := reachable(ctx, tx, []string{subject})
+	if err != nil {
+		return nil, err
+	}
+	if !ids.known(subject) {
 		return nil, ErrNoRetainedCopy
 	}
-	if err != nil {
-		return nil, fmt.Errorf("pgstore: resolving %s: %w", subject, err)
-	}
+	canonical := ids.root(subject)
 
 	inv := &Investigation{Subject: subject, Canonical: canonical}
 	var wrapped []byte
 	var retainedVersion int
 	err = tx.QueryRow(ctx, `
-		SELECT r.dek_ct, r.dek_version, r.class, r.expires_at, s.key_id
-		  FROM retained_copy r JOIN subject s ON s.subject_id = r.subject_id
-		 WHERE r.subject_id = $1`, subject).
-		Scan(&wrapped, &retainedVersion, &inv.Class, &inv.ExpiresAt, &inv.KeyID)
+		SELECT dek_ct, dek_version, class, expires_at FROM retained_copy WHERE subject_id = $1`, subject).
+		Scan(&wrapped, &retainedVersion, &inv.Class, &inv.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNoRetainedCopy
 	}
@@ -228,11 +237,18 @@ func (s *Store) Investigate(ctx context.Context, subject, authority, reference s
 		return nil, err
 	}
 
-	// Wrapped under the canonical, because that is the identity the key
-	// belongs to however the caller reached it.
-	dek, err := s.restricted.Unwrap(canonical, retainedVersion, wrapped)
+	dek, owner, err := s.openRetained(ids, subject, retainedVersion, wrapped)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: opening retained copy for %s: %w", subject, err)
+	}
+	// The name values carry for this key, which is its owner's: the copy kept
+	// for one identifier can be of the key they share with another.
+	var keyID *string
+	if err := tx.QueryRow(ctx, `SELECT key_id FROM subject WHERE subject_id = $1`, owner).Scan(&keyID); err != nil {
+		return nil, fmt.Errorf("pgstore: naming the retained key for %s: %w", subject, err)
+	}
+	if keyID != nil {
+		inv.KeyID = *keyID
 	}
 	inv.DEK = dek
 	inv.ReadAt = time.Now().UTC()
@@ -249,6 +265,27 @@ func (s *Store) Investigate(ctx context.Context, subject, authority, reference s
 		return nil, fmt.Errorf("pgstore: commit: %w", err)
 	}
 	return inv, nil
+}
+
+// openRetained opens a retained copy and says whose key it is.
+//
+// The copy is sealed for the subject whose key it was, and the row does not say
+// which: its own or, for one that shared a key, its canonical's at the time,
+// which a later link may have changed. Only the right name opens it, so the
+// person's names are tried, the likely ones first.
+func (s *Store) openRetained(ids identities, subject string, version int, wrapped []byte) (dek []byte, owner string, err error) {
+	names := []string{subject, ids.root(subject)}
+	for _, id := range slices.Sorted(maps.Keys(ids.canonical)) {
+		if !slices.Contains(names[:2], id) {
+			names = append(names, id)
+		}
+	}
+	for _, name := range names {
+		if dek, err = s.restricted.Unwrap(name, version, wrapped); err == nil {
+			return dek, name, nil
+		}
+	}
+	return nil, "", err
 }
 
 // Purged is one retained copy destroyed.
