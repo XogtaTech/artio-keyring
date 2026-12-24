@@ -8,7 +8,7 @@ require (
 	github.com/jackc/pgx/v5 v5.12.0
 	github.com/xogtatech/artio-ingest/artio-obs v1.3.1
 	github.com/xogtatech/artio-keyring/core v1.6.3
-	github.com/xogtatech/artio-keyring/kms v0.0.0-20261224212249-3bf446135729
+	github.com/xogtatech/artio-keyring/kms v0.0.0-20261224213441-48c79c7f6669
 )
 
 require (

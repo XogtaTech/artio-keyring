@@ -47,8 +47,8 @@ github.com/xogtatech/artio-ingest/artio-secrets v1.6.0 h1:kXRQA34P/NJtgOY2bpLH2n
 github.com/xogtatech/artio-ingest/artio-secrets v1.6.0/go.mod h1:O5O6lhaezmWXG6hx8faY9UmkyqaTz8HnyIxk68TI/xI=
 github.com/xogtatech/artio-keyring/core v1.6.3 h1:4lomXEcimSYVIuhD/Lo2TfbehP/5wBkhx6iisvqt2eE=
 github.com/xogtatech/artio-keyring/core v1.6.3/go.mod h1:2cy+ysdCCqJP1iMjmbMWAsIGx+7tbruQCGyCHj7BZVg=
-github.com/xogtatech/artio-keyring/kms v0.0.0-20261224212249-3bf446135729 h1:8TWV178BJlo9kY/fRQl1ieTY52L9u+62epmb4FRv0TA=
-github.com/xogtatech/artio-keyring/kms v0.0.0-20261224212249-3bf446135729/go.mod h1:gKTfnThAKSu9WVUrkvebBscEAbpZkVwItlI6rrRyy+g=
+github.com/xogtatech/artio-keyring/kms v0.0.0-20261224213441-48c79c7f6669 h1:N8mKxP75OUP0Eob0RqBVnaAwVkUi4c2w5wnFvyiLps8=
+github.com/xogtatech/artio-keyring/kms v0.0.0-20261224213441-48c79c7f6669/go.mod h1:gKTfnThAKSu9WVUrkvebBscEAbpZkVwItlI6rrRyy+g=
 github.com/yuin/goldmark v1.4.13/go.mod h1:6yULJ656Px+3vBD8DxQVa3kxgyrAnzto9xy5taEt/CY=
 golang.org/x/crypto v0.0.0-20190308221718-c2843e01d9a2/go.mod h1:djNgcEr1/C05ACkg1iLfiJU5Ep61QUkGW8qpdssI0+w=
 golang.org/x/crypto v0.0.0-20210921155107-089bfa567519/go.mod h1:GvvjBRRGRdwPK5ydBHafDWAxML/pGHZbMvKqRZ5+Abc=
