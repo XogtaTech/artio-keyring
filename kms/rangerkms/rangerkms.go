@@ -21,6 +21,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
@@ -48,6 +49,7 @@ type Provider struct {
 	keytab      *keytab.Keytab
 	krb5        *config.Config
 	login       *client.Client // nil until used, and after Close
+	leaving     sync.WaitGroup // logins that were not waited for
 }
 
 // New reads the environment. There is no credential to read through secret: a
@@ -294,6 +296,12 @@ func (p *Provider) negotiate(ctx context.Context, req *http.Request) error {
 	select {
 	case <-ctx.Done():
 		p.login = nil
+		p.leaving.Add(1)
+		go func() { // it cannot be stopped, so it is destroyed when it returns
+			defer p.leaving.Done()
+			<-done
+			login.Destroy()
+		}()
 		return kms.Unavailable(fmt.Errorf("Kerberos, as %s@%s: %w", p.user, p.realm, ctx.Err()))
 	case err := <-done:
 		if err == nil {
@@ -301,6 +309,7 @@ func (p *Provider) negotiate(ctx context.Context, req *http.Request) error {
 			return nil
 		}
 		p.login = nil
+		login.Destroy()
 		err = fmt.Errorf("Kerberos, as %s@%s: %w", p.user, p.realm, err)
 		var k krberror.Krberror
 		if errors.As(err, &k) && k.RootCause == krberror.NetworkingError || strings.Contains(err.Error(), "KDC via TCP") ||

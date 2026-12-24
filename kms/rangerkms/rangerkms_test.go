@@ -5,13 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jcmturner/gokrb5/v8/client"
+	"github.com/jcmturner/gokrb5/v8/config"
+	"github.com/jcmturner/gokrb5/v8/keytab"
 
 	"github.com/xogtatech/artio-keyring/kms"
 	"github.com/xogtatech/artio-keyring/kms/kmstest"
@@ -174,3 +180,36 @@ func simple(t *testing.T, url string) *Provider {
 }
 
 func isUnavailable(err error) bool { return errors.Is(err, kms.ErrUnavailable) }
+
+// A login that failed, or was not waited for, holds the keytab's secret and may
+// hold a ticket, so it is destroyed like one that was used.
+func TestALoginIsDestroyedHoweverItEnds(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0") // a KDC that takes a connection and says nothing
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	for what, kdc := range map[string]string{"no KDC": "127.0.0.1:1", "not waited for": silent.Addr().String()} {
+		conf, err := config.NewFromString("[libdefaults]\n default_realm = TEST\n udp_preference_limit = 1\n[realms]\n TEST = {\n  kdc = " + kdc + "\n }\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, _ := url.Parse("https://127.0.0.1:1/kms")
+		p := &Provider{client: http.DefaultClient, base: base, user: "u", realm: "TEST", krb5: conf, keytab: keytab.New()}
+		login := client.NewWithKeytab(p.user, p.realm, p.keytab, p.krb5)
+		p.login = login
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		_, _, err = p.Open(ctx, "k", "k@0:aXY:a2V5", "")
+		cancel()
+		if err == nil {
+			t.Fatalf("%s: opened", what)
+		}
+		if what == "not waited for" {
+			_ = silent.Close() // which ends the login that was left behind
+		}
+		p.leaving.Wait()
+		if p.login != nil || login.Credentials.UserName() != "" {
+			t.Errorf("%s: the Kerberos client of %q is still there", what, login.Credentials.UserName())
+		}
+	}
+}

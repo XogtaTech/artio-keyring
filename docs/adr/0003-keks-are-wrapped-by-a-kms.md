@@ -215,6 +215,11 @@ is the encrypted key, its IV and the name of the key version that made it.
   owner-only keytab. The KMS's `simple` mode believes whatever name it is told,
   so it is refused except for a loopback address, for tests. No delegation token
   is asked for: a start makes one or two calls.
+- **TLS alone proves the server.** Kerberos shows the KMS who is asking. Its
+  mutual half, which would show the caller that the KMS is the `HTTP/<host>` of
+  the realm, is not checked. So the certificate and the CA in
+  `RANGER_KMS_CACERT` are the whole proof: give it the CA of the KMS and not a
+  wider bundle.
 - **TLS.** Ranger KMS offers TLS 1.2 alone unless
   `ranger.service.https.attrib.ssl.enabled.protocols` says otherwise. Enable
   1.3 there, or accept 1.2 with `ARTIO_TLS_MIN=1.2`.
