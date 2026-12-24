@@ -1,0 +1,570 @@
+{
+ "tables": {
+  "dataset_sighting": [
+   {
+    "subject_id": "alone:1",
+    "dataset": "raw.customer",
+    "first_seen": "2026-12-24T00:47:24.26533+00:00"
+   },
+   {
+    "subject_id": "own-key:1",
+    "dataset": "raw.customer",
+    "first_seen": "2026-12-24T00:47:24.272019+00:00"
+   },
+   {
+    "subject_id": "no-key:2",
+    "dataset": "raw.customer",
+    "first_seen": "2026-12-24T00:47:24.286701+00:00"
+   },
+   {
+    "subject_id": "steps:3a",
+    "dataset": "raw.customer",
+    "first_seen": "2026-12-24T00:47:24.289482+00:00"
+   },
+   {
+    "subject_id": "steps:3b",
+    "dataset": "raw.customer",
+    "first_seen": "2026-12-24T00:47:24.291784+00:00"
+   },
+   {
+    "subject_id": "pieces:4",
+    "dataset": "raw.customer",
+    "first_seen": "2026-12-24T00:47:24.308584+00:00"
+   },
+   {
+    "subject_id": "MC:40",
+    "dataset": "raw.customer",
+    "first_seen": "2026-12-24T00:47:24.318461+00:00"
+   },
+   {
+    "subject_id": "held:5",
+    "dataset": "raw.customer",
+    "first_seen": "2026-12-24T00:47:24.320627+00:00"
+   },
+   {
+    "subject_id": "gone:6",
+    "dataset": "raw.customer",
+    "first_seen": "2026-12-24T00:47:24.52189+00:00"
+   },
+   {
+    "subject_id": "gone-held:7",
+    "dataset": "raw.customer",
+    "first_seen": "2026-12-24T00:47:24.531827+00:00"
+   }
+  ],
+  "erasure_event": [
+   {
+    "id": 1,
+    "subject_id": "MC:6",
+    "canonical_id": "MC:6",
+    "reason": "DSR-1",
+    "identities": [
+     "gone:6",
+     "MC:6"
+    ],
+    "datasets": [
+     "raw.customer"
+    ],
+    "keys_destroyed": [
+     "dek-m7dsY3uzp5wI",
+     "dek-7JuYTmcWRztU"
+    ],
+    "retained_until": null,
+    "erased_at": "2026-12-24T00:47:24.453662+00:00"
+   },
+   {
+    "id": 2,
+    "subject_id": "MC:7",
+    "canonical_id": "MC:7",
+    "reason": "DSR-1",
+    "identities": [
+     "gone-held:7",
+     "MC:7"
+    ],
+    "datasets": [
+     "raw.customer"
+    ],
+    "keys_destroyed": [
+     "dek-5v8pr-5czdiD",
+     "dek-tzeb1lBRZq4O"
+    ],
+    "retained_until": "2126-11-30T00:47:24.450436+00:00",
+    "erased_at": "2026-12-24T00:47:24.457603+00:00"
+   }
+  ],
+  "identity_link": [
+   {
+    "subject_id": "own-key:1",
+    "master_id": "MC:1",
+    "authority": "MDM",
+    "reference": "M-1",
+    "linked_at": "2026-12-24T00:47:24.274899+00:00"
+   },
+   {
+    "subject_id": "no-key:2",
+    "master_id": "MC:2",
+    "authority": "MDM",
+    "reference": "M-1",
+    "linked_at": "2026-12-24T00:47:24.28409+00:00"
+   },
+   {
+    "subject_id": "steps:3a",
+    "master_id": "MC:3",
+    "authority": "MDM",
+    "reference": "M-1",
+    "linked_at": "2026-12-24T00:47:24.294052+00:00"
+   },
+   {
+    "subject_id": "MC:3",
+    "master_id": "MC:30",
+    "authority": "MDM",
+    "reference": "M-1",
+    "linked_at": "2026-12-24T00:47:24.299244+00:00"
+   },
+   {
+    "subject_id": "steps:3b",
+    "master_id": "MC:30",
+    "authority": "MDM",
+    "reference": "M-1",
+    "linked_at": "2026-12-24T00:47:24.304463+00:00"
+   },
+   {
+    "subject_id": "MC:4",
+    "master_id": "MC:40",
+    "authority": "MDM",
+    "reference": "M-1",
+    "linked_at": "2026-12-24T00:47:24.310838+00:00"
+   },
+   {
+    "subject_id": "pieces:4",
+    "master_id": "MC:4",
+    "authority": "MDM",
+    "reference": "M-1",
+    "linked_at": "2026-12-24T00:47:24.313378+00:00"
+   },
+   {
+    "subject_id": "held:5",
+    "master_id": "MC:5",
+    "authority": "MDM",
+    "reference": "M-1",
+    "linked_at": "2026-12-24T00:47:24.324336+00:00"
+   },
+   {
+    "subject_id": "gone:6",
+    "master_id": "MC:6",
+    "authority": "MDM",
+    "reference": "M-1",
+    "linked_at": "2026-12-24T00:47:24.525245+00:00"
+   },
+   {
+    "subject_id": "gone-held:7",
+    "master_id": "MC:7",
+    "authority": "MDM",
+    "reference": "M-1",
+    "linked_at": "2026-12-24T00:47:24.534661+00:00"
+   }
+  ],
+  "retained_copy": [
+   {
+    "subject_id": "held:5",
+    "dek_ct": "\\x55b2de192f85f0e70bee1edcfdb090340701c9dadd65e154155e19ab9c57398222f27ff345cd134d0106a1bf37357ff13f0938b87bcd02a86b8cd6b9",
+    "dek_version": 1,
+    "class": "aml",
+    "expires_at": "2126-11-30T00:47:24.233548+00:00",
+    "created_at": "2026-12-24T00:47:24.320627+00:00"
+   },
+   {
+    "subject_id": "MC:7",
+    "dek_ct": "\\xff77849ea9a706c5f46997392559a8692c9d80182a9344ccb9aedf31108d56bdb3e566230f1b03da3a3511ae4d7b1ecb462da06398d0d33d1efbce71",
+    "dek_version": 1,
+    "class": "aml",
+    "expires_at": "2126-11-30T00:47:24.450436+00:00",
+    "created_at": "2026-12-24T00:47:24.537078+00:00"
+   },
+   {
+    "subject_id": "gone-held:7",
+    "dek_ct": "\\xff77849ea9a706c5f46997392559a8692c9d80182a9344ccb9aedf31108d56bdb3e566230f1b03da3a3511ae4d7b1ecb462da06398d0d33d1efbce71",
+    "dek_version": 1,
+    "class": "aml",
+    "expires_at": "2126-11-30T00:47:24.450436+00:00",
+    "created_at": "2026-12-24T00:47:24.531827+00:00"
+   }
+  ],
+  "subject": [
+   {
+    "subject_id": "alone:1",
+    "canonical_id": "alone:1",
+    "key_id": "dek-Hu57wld2Sxrs",
+    "dek_ct": "\\x23cbb935348c0b3d582f60d155ee7809aae410921d1bdbc4e89be57750b258a085baa83a5579bf692bb0961aa2bc0c9363c6f9f8e34a78810ff22488",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.26533+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "MC:1",
+    "canonical_id": "MC:1",
+    "key_id": "dek--_l2Hjukzs0R",
+    "dek_ct": "\\x9c742ec02cd58b39f53a9b5bcfbb07920d0f07acc6978d6c81650264f29189d90845c35b7937ba38f334eecbce58dc2731e0232fbdb8d140f70ceee0",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.274899+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "own-key:1",
+    "canonical_id": "MC:1",
+    "key_id": "dek-5o1GkONpFow2",
+    "dek_ct": "\\xf48e8253b6aaeadeb83fdd52d00ccc5e25073652ed323e0e0ea538a122f150da599878bc42429d8b86560574c6bd800bfc0d2211663128eda9f8c241",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.272019+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "MC:2",
+    "canonical_id": "MC:2",
+    "key_id": "dek-QzG4BQ1wjHua",
+    "dek_ct": "\\x624fb17e9a1daa82153391f5804754fd4e2bf4240c93790ef67ffffa3c07d45a1f857f45a5293760d9049540c95764c33ff31392565bbc6da17eaffc",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.28409+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "no-key:2",
+    "canonical_id": "MC:2",
+    "key_id": null,
+    "dek_ct": null,
+    "dek_version": null,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.28409+00:00",
+    "minted_unreplicated": false
+   },
+   {
+    "subject_id": "MC:3",
+    "canonical_id": "MC:30",
+    "key_id": "dek-QTI3EEqplX_V",
+    "dek_ct": "\\x180c84bfae9f89d4c4081114385046c8c420938b8ebe3ca8e038343f145107aa5ff7bcf9fd0d3e2fd5e92c7cffb4b3200caf0147c25cab18e8dab0e6",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.294052+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "MC:30",
+    "canonical_id": "MC:30",
+    "key_id": "dek-8FDoDSXeDfmx",
+    "dek_ct": "\\x826cf491a431b16ffdf8ca94a14d423892d94d226b4d14918b8f0f6312265315e33c5c16c4d509546bc099553a7d58d86edcd03350228e81635e1454",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.299244+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "steps:3a",
+    "canonical_id": "MC:30",
+    "key_id": "dek-YmIgAPpJquQc",
+    "dek_ct": "\\xb4cf61608d2c2daba1168122ed90b8417e8246d065558216fffe3937d74efb32ef8264fcadeca5b07b19cfa1288c8ef07b15d7f7e02072a8caca94ed",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.289482+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "steps:3b",
+    "canonical_id": "MC:30",
+    "key_id": "dek-UY9qpIMKRDm3",
+    "dek_ct": "\\xaae42dcd895d0caba21951f875c23ea8ef578418694de61d81432d5cde6a472bfcf4f3a45a5774d40c734fe5d3a48a33476cd852ce77751bd496cf06",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.291784+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "MC:4",
+    "canonical_id": "MC:40",
+    "key_id": "dek-pCBNqkMR2D83",
+    "dek_ct": "\\x9afb95e87f6170a62c17b26240a327c70c1cb3dfba5d7ecd94febe53d88dd6e21d667dc124a276e2d313f020a23ca421f2462b111e2bdc7af7e701a9",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.310838+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "pieces:4",
+    "canonical_id": "MC:4",
+    "key_id": "dek-67xJLsrPX8M-",
+    "dek_ct": "\\x4b7a612a2aadb1dea829d0b95e082e15853d0b3f329733b0ca6f71709d2f7f6f9234f010ab1c81110fe040181af31955b77e76d7366492aa28ab012b",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.308584+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "MC:40",
+    "canonical_id": "MC:40",
+    "key_id": "dek-kbKBtj9fX1QB",
+    "dek_ct": "\\x46009f981e5c07c48b976f04cca97eadc78b86ac7bf456a2badb7c93c3adf654adab210e28e46a30e28aa835a00cb3d491a2fccf8a39cad9ed00be1c",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.310838+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "MC:5",
+    "canonical_id": "MC:5",
+    "key_id": "dek-xqC0Br6lISkP",
+    "dek_ct": "\\x1fcffef4fdc1d948036d8c3cafe03ef8d149fe4d21b7a6d9ab194eb2b72bd6ea1a810e10c2b5da6bd1509e72e8d891e303efb292e0047daa91c908e5",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.324336+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "held:5",
+    "canonical_id": "MC:5",
+    "key_id": "dek-NTC3A8KXy7Hc",
+    "dek_ct": "\\x504ed04a481437bbe01d357f5d8ccc614bd663aba9f5cc4a51e409f3ddc8348a461f558bd9610e55d7531773810db8bc9440e8db6082c0c60e074b51",
+    "dek_version": 1,
+    "shredded_at": null,
+    "created_at": "2026-12-24T00:47:24.320627+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "gone:6",
+    "canonical_id": "MC:6",
+    "key_id": null,
+    "dek_ct": null,
+    "dek_version": null,
+    "shredded_at": "2026-12-24T00:47:24.453662+00:00",
+    "created_at": "2026-12-24T00:47:24.52189+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "MC:6",
+    "canonical_id": "MC:6",
+    "key_id": null,
+    "dek_ct": null,
+    "dek_version": null,
+    "shredded_at": "2026-12-24T00:47:24.453662+00:00",
+    "created_at": "2026-12-24T00:47:24.525245+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "gone-held:7",
+    "canonical_id": "MC:7",
+    "key_id": "dek-5v8pr-5czdiD",
+    "dek_ct": null,
+    "dek_version": null,
+    "shredded_at": "2026-12-24T00:47:24.457603+00:00",
+    "created_at": "2026-12-24T00:47:24.531827+00:00",
+    "minted_unreplicated": true
+   },
+   {
+    "subject_id": "MC:7",
+    "canonical_id": "MC:7",
+    "key_id": "dek-tzeb1lBRZq4O",
+    "dek_ct": null,
+    "dek_version": null,
+    "shredded_at": "2026-12-24T00:47:24.457603+00:00",
+    "created_at": "2026-12-24T00:47:24.534661+00:00",
+    "minted_unreplicated": true
+   }
+  ]
+ },
+ "values": [
+  {
+   "names": [
+    "alone:1"
+   ],
+   "when": "never linked",
+   "value": "enc:dek-Hu57wld2Sxrs:Ni17wcIiMdcvRMOUnMc-4bfHFiZRMkYIuU2-DEfWRtE2qhp63qI1rNMj0L2-wcA7",
+   "plain": "alone:1 never linked",
+   "erased": false
+  },
+  {
+   "names": [
+    "own-key:1",
+    "MC:1"
+   ],
+   "when": "before the link",
+   "value": "enc:dek-5o1GkONpFow2:8VY4pI5wb3bcqWYIA54HBW8d2dD9ShXemRsaWPhqfL7VpxXuu0Z8CJQf_pWQDhoDkZmclOE",
+   "plain": "own-key:1 before the link",
+   "erased": false
+  },
+  {
+   "names": [
+    "own-key:1",
+    "MC:1"
+   ],
+   "when": "after the link",
+   "value": "enc:dek--_l2Hjukzs0R:goTjSbKODRBcV7rGhJ_V_Bxv5iUu5I4enpiElH-suoNCd4QlW2Qz9DMzHOUHZgMrglYntQ",
+   "plain": "own-key:1 after the link",
+   "erased": false
+  },
+  {
+   "names": [
+    "no-key:2",
+    "MC:2"
+   ],
+   "when": "linked before it had a key",
+   "value": "enc:dek-QzG4BQ1wjHua:5h9qcjY_FaU3ZOlOtbEcM12zODOkupfDqhj2_qhbdg0LnNCWK__xsVAPlgoBMdMsA61JkvXG2VpEVoQBFgA7",
+   "plain": "no-key:2 linked before it had a key",
+   "erased": false
+  },
+  {
+   "names": [
+    "steps:3a",
+    "steps:3b",
+    "MC:3",
+    "MC:30"
+   ],
+   "when": "before the first link",
+   "value": "enc:dek-YmIgAPpJquQc:rrzC8tihvEpXy3bK2vLgf78paEaxy2btNsNOeql9G2wxdgK7bqlIi0o14IWK00_X2vHcIp3NE-XnzQ",
+   "plain": "steps:3a before the first link",
+   "erased": false
+  },
+  {
+   "names": [
+    "steps:3a",
+    "steps:3b",
+    "MC:3",
+    "MC:30"
+   ],
+   "when": "before the first link",
+   "value": "enc:dek-UY9qpIMKRDm3:wbGg31_w-9Af93l3qj-gLuJULTvVNrd-UoKgXiczhOgE4x2-X1UvlLQhwkNo5vNx5CfdwTp9uRzMdA",
+   "plain": "steps:3b before the first link",
+   "erased": false
+  },
+  {
+   "names": [
+    "steps:3a",
+    "steps:3b",
+    "MC:3",
+    "MC:30"
+   ],
+   "when": "after the first link",
+   "value": "enc:dek-QTI3EEqplX_V:kQmRkErkMjhT52gT6MfKKdpCBFR7iI3k8Uc575r3Qm-1IHZvjRXGNnxh3K4gUNABdMLgbCVb3vCg",
+   "plain": "steps:3a after the first link",
+   "erased": false
+  },
+  {
+   "names": [
+    "steps:3a",
+    "steps:3b",
+    "MC:3",
+    "MC:30"
+   ],
+   "when": "after the second link",
+   "value": "enc:dek-8FDoDSXeDfmx:qlgVOeZsMGObclJPzOfFadb72nI7oU9746qDT08wX6xv7N2LRXrCo5l-IqFOtKMIo1LC_ZuhFnValg",
+   "plain": "steps:3a after the second link",
+   "erased": false
+  },
+  {
+   "names": [
+    "steps:3a",
+    "steps:3b",
+    "MC:3",
+    "MC:30"
+   ],
+   "when": "after its link",
+   "value": "enc:dek-8FDoDSXeDfmx:i7nZABrADJCqQrg2SkkP_kht_pqOPiAxCUQNbBSGGZOzJ7-hYNXtGny-G1TgJ-JifZUc",
+   "plain": "steps:3b after its link",
+   "erased": false
+  },
+  {
+   "names": [
+    "pieces:4",
+    "MC:4",
+    "MC:40"
+   ],
+   "when": "before the link",
+   "value": "enc:dek-67xJLsrPX8M-:vIFbPbA14qWFSQIJQXlRbS61Ew0DkpVtAY_8FOArSuBUPyFNun99a-GqeoB-3SMfI5VmSQ",
+   "plain": "pieces:4 before the link",
+   "erased": false
+  },
+  {
+   "names": [
+    "pieces:4",
+    "MC:4",
+    "MC:40"
+   ],
+   "when": "after the link",
+   "value": "enc:dek-pCBNqkMR2D83:Al7OyhV7aOPXd5B6Po1ZMrk9X2_w9E-fj2cHb6H6LyzAIymqoLOl0YkOtCAIvL9q5Jg-",
+   "plain": "pieces:4 after the link",
+   "erased": false
+  },
+  {
+   "names": [
+    "pieces:4",
+    "MC:4",
+    "MC:40"
+   ],
+   "when": "under the last master",
+   "value": "enc:dek-kbKBtj9fX1QB:NMSKNysAGLGXeBf6klKYuLB_V2wInli9Pe9X4yeETlsBM0T1DeBAJsVOzHoT4U4-a8OxeKsBvA",
+   "plain": "MC:40 under the last master",
+   "erased": false
+  },
+  {
+   "names": [
+    "held:5",
+    "MC:5"
+   ],
+   "when": "held, before the link",
+   "value": "enc:dek-NTC3A8KXy7Hc:AXh_DZmvqjHdAkCWdlbD12W4gXX4Yy8ixVXvc9k6PJnkc9bXeOKpR_sb48gFVp2bhzXkyxrQIec",
+   "plain": "held:5 held, before the link",
+   "erased": false
+  },
+  {
+   "names": [
+    "held:5",
+    "MC:5"
+   ],
+   "when": "after the link",
+   "value": "enc:dek-xqC0Br6lISkP:sgMzzk8aQ2iDpSA8DqpPz8kFYDu0Vl36ZUp5O7kU4I5nT705mU6Oii4T_XecB5mUUw",
+   "plain": "held:5 after the link",
+   "erased": false
+  },
+  {
+   "names": [
+    "gone:6",
+    "MC:6"
+   ],
+   "when": "before the link",
+   "value": "enc:dek-m7dsY3uzp5wI:4A7B1shNWZPDmtOeKyEfKOhyv-kR8mml_FNz4Q3fZXyim132PTUfPjJr-Ohz8HiubnQ",
+   "plain": "gone:6 before the link",
+   "erased": true
+  },
+  {
+   "names": [
+    "gone:6",
+    "MC:6"
+   ],
+   "when": "after the link",
+   "value": "enc:dek-7JuYTmcWRztU:-tehWCqiftMoohkiDp5SFFDD--LMibYzNWl3MLzrrLBvpqzCReOTkQLQfpJtPswxyw",
+   "plain": "gone:6 after the link",
+   "erased": true
+  },
+  {
+   "names": [
+    "gone-held:7",
+    "MC:7"
+   ],
+   "when": "held, before the link",
+   "value": "enc:dek-5v8pr-5czdiD:3dTqM8c2hXU374SOtXhk6vgihrDpSLbLqeR_zsv--5UtvMOkcEGQI6ZVh2UX2QjO_BUsZG1Stqa5pO23UQ",
+   "plain": "gone-held:7 held, before the link",
+   "erased": true
+  },
+  {
+   "names": [
+    "gone-held:7",
+    "MC:7"
+   ],
+   "when": "held, after the link",
+   "value": "enc:dek-tzeb1lBRZq4O:2XbTljNdO1GCe_dyzKapjYoDWzcupuD4BBQv1wheIMvQmWk9rg35iXtgyAQbvpoigQ0JK29fR9T-T-HP",
+   "plain": "gone-held:7 held, after the link",
+   "erased": true
+  }
+ ]
+}

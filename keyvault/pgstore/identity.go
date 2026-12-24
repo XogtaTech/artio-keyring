@@ -72,11 +72,11 @@ func lockIdentities(ctx context.Context, tx pgx.Tx, subjects ...string) (identit
 // A query per step rather than one recursive one: the planner cannot see how
 // few rows the recursion finds, and chose to scan the whole table. An
 // unlinked subject takes one step and a linked one three.
-func reachable(ctx context.Context, tx pgx.Tx, subjects []string) (identities, error) {
+func reachable(ctx context.Context, q querier, subjects []string) (identities, error) {
 	out := identities{canonical: map[string]string{}, erased: map[string]time.Time{}}
 	seen := map[string]bool{}
 	step := func(ids []string) (next []string, err error) {
-		rows, err := tx.Query(ctx, `
+		rows, err := q.Query(ctx, `
 			SELECT subject_id, canonical_id, shredded_at FROM subject WHERE subject_id = ANY($1)
 			UNION ALL
 			SELECT subject_id, canonical_id, shredded_at FROM subject WHERE canonical_id = ANY($1)`, ids)

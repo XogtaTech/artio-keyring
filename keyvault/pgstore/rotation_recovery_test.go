@@ -106,7 +106,7 @@ func TestACancelledBatchLeavesNoHalfRotatedRow(t *testing.T) {
 		t.Fatalf("after a failed batch %d rows are on v1, want all %d",
 			coverage.ByVersion[1], len(subjects))
 	}
-	if _, err := s.Resolve(ctx, subjects); err != nil {
+	if _, err := s.Resolve(ctx, subjects, nil); err != nil {
 		t.Fatalf("a subject stopped resolving after a failed batch: %v", err)
 	}
 

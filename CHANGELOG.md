@@ -5,6 +5,19 @@ Earlier releases are described on the GitHub releases page.
 ## v1.6.5 (unreleased)
 
 ### Fixed
+- A linked person could not be read back. `/v1/decrypt`, `/v1/reveal/decrypt`
+  and `/v1/reveal/export` answered 500 for an identifier that had a key before
+  its link, for values written before and after it, 404 for one linked before it
+  had a key, and 400 when the master was named for a value written before the
+  link. No key was lost. Every value now opens by every name of the person,
+  under the key whose id it carries. An erased person is 410 by every name; a
+  subject nobody knows is 404; another person's value is 400, as before.
+- `/v1/investigate` answered 500 for a copy retained before a link, and could
+  name the wrong key in `key_id`. It opens the copy, and names the key it is of.
+- A retention hold on a linked person replaced the retained copy of an
+  identifier's own key with the master's, so after an erasure what was written
+  before the link was beyond the reach the hold exists to keep. Each identifier
+  now keeps a copy of its own key where it has one.
 - An erasure could miss one of a person's identifiers and still issue its
   attestation, because the identifier had fallen out of the person's group. A
   load wrote back the canonical identity it had read, undoing a link made in
@@ -26,6 +39,10 @@ Earlier releases are described on the GitHub releases page.
   sound. `deploy/identity/repair.sql` puts the groups back together and prints
   the people whose erasure was incomplete, to be erased again. Upgrade every
   vault process first: an older one can still undo a link.
+- **Retention holds on linked people.** Rerun a load that names the class for a
+  live person to retain the copies this release keeps. For someone v1.6.4 or
+  earlier erased under a hold, after a link, the copy of their pre-link key may
+  already have been replaced; it cannot be recovered.
 
 ### Fixed: replication gate
 - An erasure was not gated on synchronous replication, as a mint is. Losing the

@@ -18,7 +18,7 @@ func TestAKeyMintedUnderTheOldKEKStillResolves(t *testing.T) {
 	if _, err := s.Keys(ctx, "d", []string{"customer:1"}); err != nil {
 		t.Fatal(err)
 	}
-	before, err := s.Resolve(ctx, []string{"customer:1"})
+	before, err := s.Resolve(ctx, []string{"customer:1"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestAKeyMintedUnderTheOldKEKStillResolves(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	after, err := s.Resolve(ctx, []string{"customer:1"})
+	after, err := s.Resolve(ctx, []string{"customer:1"}, nil)
 	if err != nil {
 		t.Fatalf("a subject minted under v1 stopped resolving once v2 became current: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestAVaultMissingAVersionSaysSo(t *testing.T) {
 	}
 	s.op = only
 
-	_, err = s.Resolve(ctx, []string{"customer:1"})
+	_, err = s.Resolve(ctx, []string{"customer:1"}, nil)
 	if err == nil {
 		t.Fatal("a row was opened by a vault that does not hold its key")
 	}

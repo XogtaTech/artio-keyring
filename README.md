@@ -165,6 +165,11 @@ Operational flags worth knowing:
   erasure would miss an identifier. After upgrading every vault process, run
   `deploy/identity/check.sql`; it changes nothing, and no rows means all is
   well. `deploy/identity/repair.sql` repairs what it finds.
+- **Reading a linked person back.** A link leaves what was already written under
+  the identifier's own key and puts new values under the master's. Either name,
+  or any other linked to them, reads both: the value carries the id of its key.
+  An investigation returns one key, the one retained for the name it is given,
+  so ask for each name of the group (`artio-keyring status` lists them).
 - **Pool sizing.** Each request holds one connection from `BEGIN` to `COMMIT`,
   so `pool_max_conns` should exceed the estate's concurrent callers.
   `-max-inflight` (by default the pool less two) bounds the requests served at

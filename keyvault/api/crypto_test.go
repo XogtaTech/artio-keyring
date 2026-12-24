@@ -84,7 +84,7 @@ func TestNoResponseCarriesKeyMaterial(t *testing.T) {
 	_, encBody := callRaw(t, h, "POST", "/v1/encrypt",
 		`{"dataset":"d","subjects":["cust:9"],"values":["SMITH"]}`, "")
 
-	keys, err := store.Resolve(context.Background(), []string{"cust:9"})
+	keys, err := store.Resolve(context.Background(), []string{"cust:9"}, nil)
 	if err != nil {
 		t.Fatalf("resolving the subject's key to test against: %v", err)
 	}

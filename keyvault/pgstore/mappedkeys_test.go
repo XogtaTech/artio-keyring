@@ -234,7 +234,7 @@ func TestRotationUpdatesTheFileRecordsInPlace(t *testing.T) {
 	ctx := context.Background()
 	subs := subjectsN(8)
 	r, path := builtStore(t, s, subs, "orders")
-	want, err := r.Resolve(ctx, subs)
+	want, err := r.Resolve(ctx, subs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestRotationOnAReadOnlyFileSendsRecordsToTheDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := reload(t, s, path)
-	want, _ := r.Resolve(ctx, subs)
+	want, _ := r.Resolve(ctx, subs, nil)
 
 	grow(t, r, 2)
 	if _, err := r.Rotate(ctx, 1, approved(1, 2), 10, 0, nil); err != nil {

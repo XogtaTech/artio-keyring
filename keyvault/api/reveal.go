@@ -141,7 +141,7 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 	if beforeRevealResolve != nil {
 		beforeRevealResolve()
 	}
-	keys, release, err := s.store.ResolveHeld(r.Context(), req.Subjects)
+	keys, release, err := s.store.ResolveHeld(r.Context(), req.Subjects, keyIDs(req.Values))
 	defer release()
 	if err != nil {
 		s.refund(r, spend, len(req.Values), revealFailedByCaller(err))

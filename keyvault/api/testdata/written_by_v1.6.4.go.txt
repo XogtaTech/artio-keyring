@@ -1,0 +1,197 @@
+// How written_by_v1.6.4.json was made. Not built: it needs v1.6.4's code.
+//
+//	git worktree add ../v164 v1.6.4
+//	cp keyvault/api/testdata/written_by_v1.6.4.go.txt ../v164/keyvault/api/written_test.go
+//	cd ../v164/keyvault && WRITTEN=/path/to/written_by_v1.6.4.json go test ./api -run TestWritten -v
+//
+// Every row and every value in the file came out of v1.6.4's own HTTP API. The
+// KEKs are the hashes of two public strings and protect nothing. The test also
+// prints what v1.6.4 answers when each value is read back.
+package api
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/xogtatech/artio-keyring/core/envelope"
+	"github.com/xogtatech/artio-keyring/core/pgschema"
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/keyvault/reveal"
+)
+
+type writtenValue struct {
+	Names  []string `json:"names"`
+	When   string   `json:"when"`
+	Value  string   `json:"value"`
+	Plain  string   `json:"plain"`
+	Erased bool     `json:"erased"`
+}
+
+func TestWritten(t *testing.T) {
+	ctx := context.Background()
+	cfg, err := pgxpool.ParseConfig(os.Getenv("ARTIO_KEYRING_TEST_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = "written"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	for _, q := range []string{"DROP SCHEMA IF EXISTS written CASCADE", "CREATE SCHEMA written", pgschema.SQL} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk := func(label string) *subjectkey.Set {
+		raw := sha256.Sum256([]byte("artio-keyring fixture " + label))
+		k, err := subjectkey.NewKEK(raw[:], 1, label)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set, err := subjectkey.NewSet(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return set
+	}
+	store, err := pgstore.New(pgstore.Options{Pool: pool, Operational: mk("operational"), Restricted: mk("restricted"),
+		Classes: pgstore.Classes{"aml": 36500}, SkipRepGate: true, SkipRepReason: "single-node test database"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pub := recipient(t)
+	grant := kycGrant()
+	grant["recipients"] = []string{reveal.RecipientFingerprint(pub)}
+	h := Routes(Options{Store: store, RestrictedCapability: "test-cap", APIToken: testToken,
+		Reveal: policyWith(t, nil, nil, grant), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	var values []writtenValue
+	encrypt := func(when, class, subject string, names ...string) {
+		plain := subject + " " + when
+		raw, _ := json.Marshal(map[string]any{"dataset": "raw.customer", "subjects": []string{subject},
+			"values": []string{plain}, "retention_class": class})
+		code, out := call(t, h, "POST", "/v1/encrypt", string(raw), "")
+		if code != 200 {
+			t.Fatalf("encrypt %s: %d %v", plain, code, out)
+		}
+		values = append(values, writtenValue{Names: names, When: when, Plain: plain, Value: strs(t, out, "values")[0]})
+	}
+	link := func(subject, master string) {
+		if code, out := call(t, h, "POST", "/v1/link", fmt.Sprintf(
+			`{"subject":%q,"master":%q,"authority":"MDM","reference":"M-1"}`, subject, master), "test-cap"); code != 200 {
+			t.Fatalf("link %s: %d %v", subject, code, out)
+		}
+	}
+
+	encrypt("never linked", "", "alone:1", "alone:1")
+
+	one := []string{"own-key:1", "MC:1"}
+	encrypt("before the link", "", "own-key:1", one...)
+	link("own-key:1", "MC:1")
+	encrypt("after the link", "", "own-key:1", one...)
+
+	two := []string{"no-key:2", "MC:2"}
+	link("no-key:2", "MC:2")
+	encrypt("linked before it had a key", "", "no-key:2", two...)
+
+	three := []string{"steps:3a", "steps:3b", "MC:3", "MC:30"}
+	encrypt("before the first link", "", "steps:3a", three...)
+	encrypt("before the first link", "", "steps:3b", three...)
+	link("steps:3a", "MC:3")
+	encrypt("after the first link", "", "steps:3a", three...)
+	link("MC:3", "MC:30")
+	encrypt("after the second link", "", "steps:3a", three...)
+	link("steps:3b", "MC:30")
+	encrypt("after its link", "", "steps:3b", three...)
+
+	// v1.6.4 leaves this one in pieces: the master was linked onwards first.
+	four := []string{"pieces:4", "MC:4", "MC:40"}
+	encrypt("before the link", "", "pieces:4", four...)
+	link("MC:4", "MC:40")
+	link("pieces:4", "MC:4")
+	encrypt("after the link", "", "pieces:4", four...)
+	encrypt("under the last master", "", "MC:40", four...)
+
+	five := []string{"held:5", "MC:5"}
+	encrypt("held, before the link", "aml", "held:5", five...)
+	link("held:5", "MC:5")
+	encrypt("after the link", "", "held:5", five...)
+
+	read := func() {
+		for _, v := range values {
+			kid, _ := envelope.KeyID(v.Value)
+			for _, name := range v.Names {
+				one := map[string]any{"subjects": []string{name}, "values": []string{v.Value}}
+				raw, _ := json.Marshal(one)
+				decrypt, _ := call(t, h, "POST", "/v1/decrypt", string(raw), "test-cap")
+				one["purpose"], one["column"], one["class"] = "kyc-review", "raw.customer.email", "pii"
+				rev, _ := revealCall(t, h, workloadToken(t, "risk/kyc-review"), one)
+				one["recipient_key"] = hex.EncodeToString(pub)
+				export := exportCall(t, h, workloadToken(t, "risk/kyc-review"), one)
+				inv, out := call(t, h, "POST", "/v1/investigate",
+					fmt.Sprintf(`{"subject":%q,"authority":"FIU","reference":"SAR-1"}`, name), "test-cap")
+				opens := ""
+				if key, ok := out["key"].(string); inv == 200 && ok {
+					dek, _ := base64.StdEncoding.DecodeString(key)
+					_, err := envelope.Decrypt(dek, v.Value)
+					opens = fmt.Sprintf(" (its key opens this value: %v, named %v, value names %s)", err == nil, out["key_id"], kid)
+				}
+				t.Logf("%-40s read as %-10s decrypt %d  reveal %d  export %d  investigate %d%s",
+					v.Plain, name, decrypt, rev, export.Code, inv, opens)
+			}
+		}
+	}
+	read()
+
+	// Erased by v1.6.4, after a link; then again under a retention hold.
+	six := []string{"gone:6", "MC:6"}
+	encrypt("before the link", "", "gone:6", six...)
+	link("gone:6", "MC:6")
+	encrypt("after the link", "", "gone:6", six...)
+	seven := []string{"gone-held:7", "MC:7"}
+	encrypt("held, before the link", "aml", "gone-held:7", seven...)
+	link("gone-held:7", "MC:7")
+	encrypt("held, after the link", "aml", "gone-held:7", seven...)
+	for _, name := range []string{"MC:6", "MC:7"} {
+		if code, out := call(t, h, "POST", "/v1/erase", fmt.Sprintf(`{"subject":%q,"reason":"DSR-1"}`, name), "test-cap"); code != http.StatusOK {
+			t.Fatalf("erase: %d %v", code, out)
+		}
+	}
+	for i := range values {
+		values[i].Erased = values[i].Names[0] == "gone:6" || values[i].Names[0] == "gone-held:7"
+	}
+	t.Log("after two erasures")
+	values, all := values[len(values)-4:], values
+	read()
+	values = all
+
+	tables := map[string]json.RawMessage{}
+	for _, table := range []string{"subject", "identity_link", "dataset_sighting", "retained_copy", "erasure_event"} {
+		var rows string
+		if err := pool.QueryRow(ctx, `SELECT coalesce(json_agg(x), '[]')::text FROM `+table+` x`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		tables[table] = json.RawMessage(rows)
+	}
+	b, err := json.MarshalIndent(map[string]any{"tables": tables, "values": values}, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(os.Getenv("WRITTEN"), append(b, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

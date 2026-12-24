@@ -137,7 +137,7 @@ func (s *server) revealExport(w http.ResponseWriter, r *http.Request) {
 	ev.Grant = grant
 
 	// Held until the artifact is written, as for a reveal: an erasure waits.
-	keys, release, err := s.store.ResolveHeld(r.Context(), req.Subjects)
+	keys, release, err := s.store.ResolveHeld(r.Context(), req.Subjects, keyIDs(req.Values))
 	defer release()
 	if err != nil {
 		s.refund(r, spend, len(req.Values), revealFailedByCaller(err))

@@ -10,8 +10,8 @@
 --                              different groups
 --   points past its canonical  canonical_id names an identifier that itself
 --                              resolves elsewhere, or that has no row
---   key left by an erasure     the identifier holds a key and its canonical
---                              was erased
+--   key left by an erasure     the identifier holds a key and someone else in
+--                              its group was erased
 --
 -- erased_in_part is true where some of the person was erased already: that
 -- attestation did not cover this identifier. repair.sql puts the group back
@@ -29,9 +29,8 @@ WITH RECURSIVE broken AS (
        AND c.canonical_id IS DISTINCT FROM s.canonical_id
     UNION
     SELECT s.subject_id, 'key left by an erasure'
-      FROM subject s JOIN subject c ON c.subject_id = s.canonical_id
-     WHERE s.canonical_id <> s.subject_id
-       AND s.dek_ct IS NOT NULL AND c.shredded_at IS NOT NULL
+      FROM subject e JOIN subject s ON s.canonical_id IN (e.canonical_id, e.subject_id)
+     WHERE e.shredded_at IS NOT NULL AND s.dek_ct IS NOT NULL
 ), edge AS (
     SELECT subject_id AS a, canonical_id AS b FROM subject WHERE canonical_id <> subject_id
     UNION SELECT canonical_id, subject_id FROM subject WHERE canonical_id <> subject_id

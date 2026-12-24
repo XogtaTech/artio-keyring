@@ -4,7 +4,7 @@ PG      ?= artio-keyring-test-pg
 PGPORT  ?= 5455
 TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=disable
 
-.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr clean
+.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked clean
 
 all: fmt vet test
 
@@ -56,5 +56,10 @@ test-dr:
 	ARTIO_KEYRING_DR_STANDBY_DSN="postgres://postgres:dev@127.0.0.1:5457/artio_keyring?sslmode=disable" \
 	ARTIO_KEYRING_DR_STANDBY_CONTAINER=artio-keyring-pg-standby \
 		go test ./pgstore -run TestDR -v -count=1 -timeout 10m
+
+# A linked person written, read by every name and erased, through the daemon
+# (primary and read-only standby) and the CLI, against that pair.
+test-linked:
+	@deploy/testenv/linked.sh
 
 clean: test-db-down dr-down
