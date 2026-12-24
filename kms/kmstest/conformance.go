@@ -248,7 +248,9 @@ func Run(t *testing.T, f Fixture) {
 		"oversized": func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.Copy(w, strings.NewReader(`{"pad":"`+strings.Repeat("x", 2<<20)+`"}`))
 		},
-		"not JSON":   func(w http.ResponseWriter, _ *http.Request) { _, _ = io.Copy(w, strings.NewReader("<html>sign in</html>")) },
+		"not JSON": func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.Copy(w, strings.NewReader("<html>sign in</html>"))
+		},
 		"empty":      func(http.ResponseWriter, *http.Request) {},
 		"no fields":  func(w http.ResponseWriter, _ *http.Request) { _, _ = io.Copy(w, strings.NewReader(`{}`)) },
 		"wrong type": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.Copy(w, strings.NewReader(`[{"data":7}]`)) },
