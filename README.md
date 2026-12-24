@@ -182,8 +182,9 @@ instance's role, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY_FILE`;
 `AWS_ENDPOINT_URL_KMS` names a private or FIPS endpoint. Vault takes
 `VAULT_TOKEN_FILE`, AppRole or `VAULT_K8S_ROLE`.
 
-- **A restart needs the KMS.** A daemon that cannot reach it, or is refused,
-  does not start. One already running keeps serving through an outage.
+- **A restart needs the KMS.** A daemon that cannot reach it gives up after 45
+  seconds of trying, one that is refused at once, and neither starts. One
+  already running keeps serving through an outage.
 - **Losing the KMS key loses the vault.** Nothing else opens the KEKs, so
   protect the key from deletion and back up Vault as you would the database.
 - **A read-only vault** gets an identity that may decrypt with the operational

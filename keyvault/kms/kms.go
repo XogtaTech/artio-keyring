@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"regexp"
@@ -55,8 +56,18 @@ var ErrBinding = errors.New("wrapped for something else")
 // maxResponse bounds what is read from a KMS.
 const maxResponse = 1 << 20
 
-// Timeout bounds each request to a KMS.
+// Timeout bounds each try of a request to a KMS.
 const Timeout = 15 * time.Second
+
+// StartTimeout bounds everything a start asks of the KMS, tries and waits
+// together. The caller applies it, as the deadline of the context it passes.
+const StartTimeout = 45 * time.Second
+
+// retryWaits are the waits before the second and later tries of a request that
+// found no KMS to answer it: long enough for a Vault to elect a new leader, or
+// a throttle to pass, and short enough to be one start and not a crash loop. A
+// variable for the tests.
+var retryWaits = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
 
 // Binding is what a wrapped KEK is for.
 type Binding struct {
@@ -173,6 +184,17 @@ func KeyWarnings(ctx context.Context, k Backend, key string) []string {
 	return nil
 }
 
+// Release gives back what the backend obtained for itself to open KEKs: the
+// token of a Vault login, which nothing needs afterwards. A credential the
+// operator supplied is left alone. The backend may be used again and then logs
+// in again.
+func Release(ctx context.Context, k Backend) error {
+	if v, ok := k.(*vault); ok {
+		return v.release(ctx)
+	}
+	return nil
+}
+
 // httpClient is the client for a KMS: https verified against the system's
 // roots or caFile, TLS 1.3 unless ARTIO_TLS_MIN=1.2 (the KEK crosses this
 // link, and 1.3 is where Go negotiates a hybrid post-quantum exchange), the
@@ -197,11 +219,60 @@ func httpClient(caFile string) (*http.Client, error) {
 		}
 		tr.TLSClientConfig.RootCAs = pool
 	}
-	return &http.Client{Timeout: Timeout, Transport: tr, CheckRedirect: secrets.SameOrigin}, nil
+	return &http.Client{Timeout: Timeout, Transport: tr, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if err := secrets.SameOrigin(req, via); err != nil {
+			return refusal{err}
+		}
+		return nil
+	}}, nil
 }
 
-// send returns the whole answer, whatever its status.
+// refusal is a transport error of our own making, the same on every try.
+type refusal struct{ error }
+
+// send returns the whole answer, whatever its status. It tries again when no
+// KMS answered (retryable) and never when one refused.
 func send(c *http.Client, req *http.Request) (body []byte, resp *http.Response, err error) {
+	for _, wait := range retryWaits {
+		body, resp, err = sendOnce(c, req)
+		if !retryable(body, resp, err) {
+			return body, resp, err
+		}
+		why := ""
+		if err != nil {
+			why = err.Error()
+		} else {
+			why = resp.Status
+		}
+		slog.Warn("the KMS did not answer; trying again", "host", req.URL.Host, "why", why, "wait", wait.String())
+		select {
+		case <-req.Context().Done():
+			return body, resp, err
+		case <-time.After(wait):
+		}
+		if req.GetBody != nil {
+			if req.Body, err = req.GetBody(); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return sendOnce(c, req)
+}
+
+// retryable is a transport error, a throttle or a 5xx. A certificate that does
+// not verify and a redirect elsewhere are refusals of ours. AWS throttles with
+// a 400.
+func retryable(body []byte, resp *http.Response, err error) bool {
+	if err != nil {
+		var cert *tls.CertificateVerificationError
+		var ours refusal
+		return !errors.As(err, &cert) && !errors.As(err, &ours)
+	}
+	return resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 ||
+		resp.StatusCode == http.StatusBadRequest && bytes.Contains(body, []byte("ThrottlingException"))
+}
+
+func sendOnce(c *http.Client, req *http.Request) (body []byte, resp *http.Response, err error) {
 	resp, err = c.Do(req) // #nosec G704 -- the URL is the operator's configured KMS or the platform's credential endpoint; no request data reaches it
 	if err != nil {
 		return nil, nil, err

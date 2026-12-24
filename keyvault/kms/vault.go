@@ -137,6 +137,20 @@ func splitKey(key string) (mount, name string) {
 	return key[:i], key[i+1:]
 }
 
+// release revokes the token of a login. One the operator supplied has no login
+// path, and is theirs.
+func (v *vault) release(ctx context.Context) error {
+	if v.loginPath == "" || v.token == "" {
+		return nil
+	}
+	err := v.do(ctx, http.MethodPost, "auth/token/revoke-self", nil, nil)
+	v.token = ""
+	if err != nil {
+		return fmt.Errorf("revoking the token of the Vault login: %w", err)
+	}
+	return nil
+}
+
 // transit makes one Transit call, logging in first when there is no token.
 func (v *vault) transit(ctx context.Context, op, key string, in map[string]any, out any) (ref string, err error) {
 	if v.token == "" {
@@ -164,7 +178,8 @@ func (v *vault) transit(ctx context.Context, op, key string, in map[string]any, 
 	return resp.RequestID, nil
 }
 
-// do makes one request; in is nil for a GET.
+// do makes one request. in is nil for one with no body, and out for one whose
+// answer has none.
 func (v *vault) do(ctx context.Context, method, path string, in, out any) error {
 	var body []byte
 	if in != nil {
@@ -190,12 +205,15 @@ func (v *vault) do(ctx context.Context, method, path string, in, out any) error 
 		return err
 	}
 	defer clear(raw)
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode/100 != 2 {
 		var e struct {
 			Errors []string `json:"errors"`
 		}
 		_ = json.Unmarshal(raw, &e)
 		return fmt.Errorf("refused with status %d: %.500s", resp.StatusCode, strings.TrimSpace(strings.Join(e.Errors, "; ")))
+	}
+	if out == nil {
+		return nil
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return errors.New("the answer is not the JSON expected")

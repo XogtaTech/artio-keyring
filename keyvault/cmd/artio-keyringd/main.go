@@ -270,6 +270,8 @@ func main() {
 			fatalf("memory hygiene: %v", err)
 		}
 		b := kms.Binding{VaultID: *vaultID, Kind: *wrapKEK, Version: *kekVersion}
+		ctx, cancel := context.WithTimeout(ctx, kms.StartTimeout)
+		defer cancel()
 		if err := custody.wrap(ctx, b, os.Stdin, os.Stdout); err != nil {
 			fatalf("-wrap-kek: %v", err)
 		}
@@ -322,11 +324,15 @@ func main() {
 			fatalf("%v", err)
 		}
 	}
+	// One bound for every KEK, its retries included.
+	kmsCtx, kmsDone := context.WithTimeout(ctx, kms.StartTimeout)
+	defer kmsDone()
 	open := func(name string, raw []byte, version int, label string) (*subjectkey.KEK, error) {
-		return custody.open(ctx, name, raw, version, label)
+		return custody.open(kmsCtx, name, raw, version, label)
 	}
 	op, err := kekSetFrom(processEnv{}, OperationalKEKEnv, OperationalPriorKEKEnv, *kekVersion, "operational", open)
 	if err != nil {
+		custody.release(ctx)
 		fatalf("%v", err)
 	}
 
@@ -340,6 +346,7 @@ func main() {
 			"which decides whether it may hold the restricted KEK: %v", err)
 	}
 	restricted, err := restrictedKEKFor(processEnv{}, role, *kekVersion, open)
+	custody.release(ctx)
 	if err != nil {
 		fatalf("%v", err)
 	}

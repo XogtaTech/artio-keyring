@@ -121,6 +121,16 @@ func TestLiveVaultTransit(t *testing.T) {
 		t.Errorf("warnings about a key with Vault's defaults: %q", got)
 	}
 
+	// A login's token is dead once it is given back.
+	token := custodian.token
+	if err := Release(ctx, custodian); err != nil {
+		t.Fatal(err)
+	}
+	used := &vault{client: root.client, addr: root.addr, token: token}
+	if _, _, err := Wrap(ctx, used, op, op1, kek); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Errorf("the token of a released login: err = %v", err)
+	}
+
 	// The KMS key rotates on its own: what is already wrapped still opens.
 	admin(t, root, http.MethodPost, mount+"/keys/operational/rotate", nil)
 	if got, _, err := Unwrap(ctx, standby, op, op1, w); err != nil || !bytes.Equal(got, kek) {

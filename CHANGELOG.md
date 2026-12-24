@@ -13,9 +13,11 @@ Earlier releases are described on the GitHub releases page.
   daemon refuses to start on any other, when the KMS refuses or cannot be
   reached, and when a KEK opens none of a sample of the rows recorded under its
   version (a version it cannot sample within two seconds is logged as `NOT
-  CHECKED`). Each use of a KMS key is one `"msg":"kek custody"` log line with the
-  KMS's own request id where it returned one. The KEK is still in the daemon's
-  memory while it runs ([ADR 0003](docs/adr/0003-keks-are-wrapped-by-a-kms.md)).
+  CHECKED`). A KMS that does not answer is tried for up to 45 seconds. The token
+  of an AppRole or Kubernetes login is revoked once the KEKs are open. Each use
+  of a KMS key is one `"msg":"kek custody"` log line with the KMS's own request
+  id where it returned one. The KEK is still in the daemon's memory while it
+  runs ([ADR 0003](docs/adr/0003-keks-are-wrapped-by-a-kms.md)).
 - `artio-keyringd -wrap-kek operational|restricted` wraps a hex KEK from
   standard input, and warns when the Transit key could leave Vault
   (`exportable`, `allow_plaintext_backup`) or be deleted. An existing

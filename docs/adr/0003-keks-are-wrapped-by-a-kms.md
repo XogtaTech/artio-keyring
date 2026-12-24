@@ -97,7 +97,8 @@ cache then warm. "Equality" is the plain `dek_version = $1 LIMIT 5`:
 
 | When | What happens |
 |---|---|
-| At start, the KMS is unreachable (15 s per request), refuses, or opens something else | The daemon logs why and exits. There is no fallback to a file and no retry inside: the supervisor restarts it |
+| At start, the KMS does not answer: a transport error, a throttle or a 5xx | The request is tried up to three times more, after 1, 2 and 4 seconds, with 15 seconds for a try and **45 seconds for the whole start**. Then the daemon logs why and exits, and the supervisor restarts it |
+| At start, the KMS refuses, its certificate does not verify, or the KEK is for something else | The daemon logs why and exits at once. There is never a fallback to a file |
 | While running, the KMS is down | Nothing. Subjects are minted, read and erased as before; the KMS is not called again |
 | A restart, or a failover that starts a daemon, during an outage | It waits for the KMS. **A KMS outage and a restart together are an outage of the vault**, so the KMS has to be as available as the vault, in each site |
 | The KMS key is disabled | Running daemons keep their KEK; the next start fails. To cut access now, stop the daemons too |
@@ -153,6 +154,11 @@ The key is in hardware when the KMS keeps it there:
 `-wrap-kek` is a mode of `artio-keyringd`, as `-migrate` and `-build-index` are,
 so there is one implementation, and it uses no database. The KMS enforces the
 table; the daemon cannot see its own policy.
+
+The daemon needs the KMS for a second at start, so it revokes the token of an
+AppRole or Kubernetes login as soon as the KEKs are open, or could not be. This
+is best effort and logged when it fails: the token's own lifetime is the limit
+then. A token the operator supplied is theirs and is left alone.
 
 ## Moving an existing vault
 

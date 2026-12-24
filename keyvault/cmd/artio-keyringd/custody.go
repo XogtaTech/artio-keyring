@@ -93,6 +93,7 @@ func (c *custody) wrap(ctx context.Context, b kms.Binding, in io.Reader, out io.
 	if err != nil {
 		return err
 	}
+	defer c.release(ctx)
 	raw, err := io.ReadAll(io.LimitReader(in, 4<<10))
 	defer secretenv.Clear(raw)
 	if err != nil {
@@ -120,6 +121,19 @@ func (c *custody) wrap(ctx context.Context, b kms.Binding, in io.Reader, out io.
 	}
 	_, err = fmt.Fprintln(out, wrapped)
 	return err
+}
+
+// release gives the KMS login back once the KEKs are open, or could not be. It
+// is best effort: the token also expires on its own.
+func (c *custody) release(ctx context.Context) {
+	if c.backend == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := kms.Release(ctx, c.backend); err != nil {
+		warnf("%v; it stays valid until it expires", err)
+	}
 }
 
 // reportKEKChecks says what is known of each KEK, by kind and version. A hex

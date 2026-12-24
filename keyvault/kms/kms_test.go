@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -40,6 +41,8 @@ type fakeKMS struct {
 	// ignoresAAD is a KMS that does not know the parameter: Vault before 1.9.
 	ignoresAAD bool
 	status     int // non-zero: refuse everything with it
+	failures   int // answer this many requests with status, then serve; 0 is all of them
+	requests   int
 	last       *http.Request
 	lastBody   []byte
 }
@@ -77,6 +80,10 @@ func (f *fakeKMS) open(key string, ct, aad []byte) ([]byte, bool) {
 func (f *fakeKMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.last = r
 	f.lastBody, _ = io.ReadAll(r.Body)
+	f.requests++
+	if f.failures > 0 && f.requests > f.failures {
+		f.status = 0
+	}
 	if f.status != 0 {
 		w.WriteHeader(f.status)
 		_, _ = io.WriteString(w, `{"errors":["permission denied"],"__type":"AccessDeniedException","Message":"not allowed"}`)
@@ -84,6 +91,10 @@ func (f *fakeKMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/" {
 		f.aws(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/auth/token/revoke-self" {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if r.URL.Path == "/v1/auth/approle/login" {
@@ -133,6 +144,13 @@ func (f *fakeKMS) aws(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"Plaintext": plain})
+}
+
+// quickRetries keeps the number of tries and drops the waits.
+func quickRetries(t *testing.T) {
+	was := retryWaits
+	retryWaits = make([]time.Duration, len(was))
+	t.Cleanup(func() { retryWaits = was })
 }
 
 func noSecrets(string) (string, error) { return "", nil }
@@ -289,6 +307,7 @@ func TestWrongKeyAndDamageAreRefused(t *testing.T) {
 }
 
 func TestARefusalAndAnOutageAreErrors(t *testing.T) {
+	quickRetries(t)
 	eachBackend(t, func(t *testing.T, b backend) {
 		w := wrapped(t, b, b.key, op1)
 		b.fake.status = http.StatusForbidden
@@ -392,6 +411,77 @@ func TestVaultAppRoleLogin(t *testing.T) {
 	wrapped(t, k, keyOp, op1)
 	if got := f.last.Header.Get("X-Vault-Token"); got != "from-approle" {
 		t.Errorf("token = %q", got)
+	}
+	// The login is given back, and a token the operator supplied is not.
+	if err := Release(context.Background(), k); err != nil || f.last.URL.Path != "/v1/auth/token/revoke-self" ||
+		f.last.Header.Get("X-Vault-Token") != "from-approle" {
+		t.Errorf("release: %v, last request %s", err, f.last.URL.Path)
+	}
+	wrapped(t, k, keyOp, op1) // logs in again
+	theirs, err := New(VaultTransit, only("VAULT_TOKEN", "operators"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped(t, theirs, keyOp, op1)
+	before := f.requests
+	if err := Release(context.Background(), theirs); err != nil || f.requests != before {
+		t.Errorf("released a token the operator supplied: %v", err)
+	}
+}
+
+// A KMS that blinks is asked again; one that refuses is not, and one that stays
+// away is given up on.
+func TestRetries(t *testing.T) {
+	quickRetries(t)
+	most := len(retryWaits) + 1
+	for _, c := range []struct {
+		name             string
+		status, failures int
+		tries            int
+		opens            bool
+	}{
+		{"unavailable, then back", http.StatusServiceUnavailable, 2, 3, true},
+		{"throttled, then not", http.StatusTooManyRequests, 1, 2, true},
+		{"unavailable throughout", http.StatusBadGateway, 0, most, false},
+		{"refused", http.StatusForbidden, 0, 1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			eachBackend(t, func(t *testing.T, b backend) {
+				w := wrapped(t, b, b.key, op1)
+				b.fake.requests, b.fake.status, b.fake.failures = 0, c.status, c.failures
+				got, _, err := Unwrap(context.Background(), b, b.key, op1, w)
+				if (err == nil) != c.opens || c.opens && !bytes.Equal(got, kek) {
+					t.Errorf("err = %v", err)
+				}
+				if b.fake.requests != c.tries {
+					t.Errorf("%d tries, want %d", b.fake.requests, c.tries)
+				}
+			})
+		})
+	}
+	// The caller's deadline ends the waiting.
+	retryWaits = []time.Duration{time.Hour}
+	eachBackend(t, func(t *testing.T, b backend) {
+		b.fake.status = http.StatusServiceUnavailable
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		if _, _, err := Wrap(ctx, b, b.key, op1, kek); err == nil || ctx.Err() == nil {
+			t.Errorf("err = %v before the deadline", err)
+		}
+	})
+}
+
+func TestWhatIsRetried(t *testing.T) {
+	throttled := []byte(`{"__type":"ThrottlingException"}`)
+	bad := &http.Response{StatusCode: http.StatusBadRequest}
+	if !retryable(throttled, bad, nil) || retryable([]byte(`{"__type":"InvalidCiphertextException"}`), bad, nil) {
+		t.Error("AWS throttles with a 400, and refuses with one")
+	}
+	if !retryable(nil, nil, io.ErrUnexpectedEOF) {
+		t.Error("a broken connection is not retried")
+	}
+	if retryable(nil, nil, &tls.CertificateVerificationError{Err: errors.New("unknown authority")}) {
+		t.Error("a certificate that does not verify is retried")
 	}
 }
 

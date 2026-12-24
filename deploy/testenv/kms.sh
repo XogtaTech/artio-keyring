@@ -106,7 +106,7 @@ ready() {
 refuses() { # refuses <what the log must say> <command>...: it must exit, not serve
   local want=$1 log="$W/$2.log" pid; shift
   ("$@") & pid=$!
-  for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  for _ in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
   if kill -0 "$pid" 2>/dev/null; then kill "$pid"; die "started, and should refuse: $want"; fi
   wait "$pid" && die "exited 0, and should refuse: $want"
   grep -qF -- "$want" "$log" || die "refused without saying '$want'"
