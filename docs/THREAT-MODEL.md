@@ -149,19 +149,22 @@ service user on the host, which the host's controls own.
 
 By default a KEK is hex in an owner-only file, and that file with a copy of
 the table decrypts everything offline. With `-kek-custody vault-transit` or
-`aws-kms` the file holds the KEK encrypted by a key the KMS does not release,
-and the daemon has the KMS open it once, at start
+`aws-kms` the file holds the KEK sealed under a data key that only the KMS can
+open, and the daemon has the KMS open it once, at start
 ([ADR 0003](adr/0003-keks-are-wrapped-by-a-kms.md)).
 
 | Someone who has | File custody | KMS custody |
 |---|---|---|
 | The KEK file and a copy of the table, its backups or the index file | Decrypts everything, offline, with no record | Decrypts nothing |
 | Those, and an identity the KMS lets decrypt | The same | Opens the KEK, by a call the KMS logs and can refuse. From then on it is offline |
-| Write access to the KEK file | Can have new subjects wrapped under a KEK they know | Needs to encrypt with the KMS key as well, and a KEK that opens the rows its version already has |
+| Write access to the KEK file | Can have new subjects wrapped under a KEK they know | Needs to create data keys with the KMS key as well, and a KEK that opens the rows its version already has |
 | Root on a running vault host | Reads the KEK from memory | The same |
 
 What remains:
 
+- **What a wrapped KEK is for is held by our own seal** (AES-256-GCM, with the
+  vault id, kind and version as its associated data), whichever KMS opens the
+  data key. That the KMS checks them too is a second lock.
 - **The KEK is in the daemon's memory** for as long as it runs, locked and kept
   out of dumps as before. The KMS does not protect a running host.
 - **The daemon's KMS credential is on the same host as the wrapped KEK.**
@@ -172,7 +175,7 @@ What remains:
   stop the daemons. A KEK already taken from memory needs a KEK rotation, and
   even that does not protect copies of the table made before it.
 - **A new KEK version has no rows to be checked against.** Someone who may
-  encrypt with the KMS key and replace the wrapped file before a rotation can
+  create data keys with the KMS key and replace the wrapped file before a rotation can
   choose the next KEK. Give that permission to the custodians alone, and not to
   the daemon.
 - **A hex KEK file that existed still decrypts** what it decrypted, wherever a
@@ -191,7 +194,7 @@ What remains:
   in Vault's storage. It moves the key off the vault host and puts a log and a
   policy in front of it; it is not hardware custody.
 
-Every use of a KMS key is a log line, `"msg":"kek custody"`, with `op`,
+Every use of a KMS key is a log line, `"msg":"key custody"`, with `op`,
 `kms_key`, `vault_id`, `kind`, `version`, `outcome` and `kms_request_id`, which
 finds the same call in Vault's audit log or CloudTrail. It is a log line and
 not a row because a read-only vault cannot write one, and because the KMS's own

@@ -189,6 +189,9 @@ instance's role, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY_FILE`;
   protect the key from deletion and back up Vault as you would the database.
 - **A read-only vault** gets an identity that may decrypt with the operational
   KEK's key only.
+- **When the KMS key rolls over**, wrapped KEKs still open. `-rewrap-kek
+  operational < kek.wrapped`, with the flags of `-wrap-kek`, wraps one again
+  under the new version.
 - **A KEK rotation** is as before, except that each new KEK is wrapped at its
   new version. `-kek-version` applies to both KEKs, so wrap a new restricted
   KEK too, and list the old one in `ARTIO_KEYRING_KEK_RESTRICTED_PRIOR` for as
@@ -463,7 +466,7 @@ the store and API tests run rather than skip.
 | `core/hygiene` | the memory protections a process holding keys applies |
 | `core/pgschema` | the schema, embedded so it cannot drift from the binary |
 | `core/secretenv` | secrets from owner-only `*_FILE` files, or the environment |
-| `keyvault/kms` | wrapping a KEK under a Vault Transit or AWS KMS key |
+| `kms` | keys that only a KMS can open: one provider for each KMS, and what uses them (a module of its own) |
 | `keyvault/pgstore` | the store, the replication gate, and the rotation |
 | `keyvault/api` | the wire surface |
 | `keyvault/cmd/artio-keyringd` | the daemon |

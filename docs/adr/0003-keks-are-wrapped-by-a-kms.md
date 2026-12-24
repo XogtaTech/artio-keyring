@@ -20,17 +20,49 @@ What the design has to fit:
 
 ## Decision
 
-**The KEK is stored only as ciphertext, wrapped by a key that never leaves the
-KMS, and opened into the daemon's locked memory at start.** `-kek-custody`
-chooses the KMS; the default, `file`, is what there was. The KEK files keep
-their names and rules and hold a wrapped KEK instead of hex:
+**The KEK is stored only as ciphertext that a key inside the KMS is needed to
+open, and is opened into the daemon's locked memory at start.** `-kek-custody`
+names the KMS; the default, `file`, is what there was. The KEK files keep their
+names and rules and hold a wrapped KEK instead of hex:
 
 ```
-artio-wrapped-kek-v1.<kind>.<version>.<vault id>.<KMS ciphertext>
+artio-wrapped-key-v1.<kind>.<version>.<vault id>.<sealed KEK>.<sealed data key>
 ```
+
+The KMS makes a 32-byte data key. The KEK is sealed here under that data key,
+with AES-256-GCM, and the data key is stored beside it as only the KMS can open
+it. The KMS never sees a KEK.
 
 Rows, KEK versions, rotation and the read-only refusal are untouched, because
 only how a KEK file is read has changed.
+
+### Fetching is one side, using is the other
+
+This is a rule and not a description:
+
+- **Fetching** is a provider, one small package for each KMS
+  (`kms/vaulttransit`, `kms/awskms`). It authenticates, and it creates or opens
+  one data key under a named key. It knows nothing of KEKs, vaults, kinds,
+  versions, rows or files.
+- **Using** is written once (`kms/wrapped`, and the daemon): the stored form,
+  the seal and its binding, the refusals, retries and their bound, the row
+  check, the audit line, rotation, start-up, zeroing. It never asks which
+  provider it has.
+- `kms/open` turns a name into a provider and is the only place that knows the
+  names. `kms/boundary_test.go` fails when a provider imports the using side,
+  or anything else imports or names a provider.
+
+A new KMS is then a new provider that passes one conformance suite
+(`kms/kmstest`: round trip, wrong key, wrong context, a denied identity, an old
+key version after a roll-over, a server that is unreachable, slow, throttling,
+oversized or malformed, one that repeats the request back, a certificate that
+does not verify, a redirect) and one start of a vault. Nothing that has been
+reviewed changes.
+
+The packages are a module of their own, `artio-keyring/kms`, for Artio Custody
+to use as well. It depends on `artio-secrets` for the estate's link and proxy
+rules, which `keyvault` already had through `artio-obs`. It is tagged with a
+release, `kms/vX.Y.Z`, before `keyvault` requires it, as `core` is.
 
 ### Alternatives
 
@@ -47,24 +79,21 @@ only how a KEK file is read has changed.
 ### Binding
 
 A wrapped KEK is bound to the vault (`vault_state.vault_id`, which a standby
-shares and which the daemon reads from the database), the kind and the version:
-
-1. As the KMS's additional authenticated data: `associated_data` for Transit,
-   the encryption context for AWS (`artio-keyring-vault`, `artio-kek-kind`,
-   `artio-kek-version`), which CloudTrail logs and a key policy can condition
-   on. The KMS refuses a ciphertext offered as anything else.
-2. Inside the plaintext, in front of the KEK, because a KMS that does not know
-   the parameter would ignore it. It also means that something else encrypted
-   with the same KMS key is not taken for a KEK.
+shares and which the daemon reads from the database), the kind and the version.
+The binding is the associated data of our own seal, so it holds in the same way
+with every KMS, one that authenticates nothing included. The same text is
+passed to the KMS where it takes additional data (`associated_data` in Transit,
+the encryption context entry `artio-context` in AWS, which CloudTrail logs).
+That is a second lock, and no argument here rests on it.
 
 The KMS key's name comes from the daemon's flags and not from the wrapped file.
 Otherwise whoever could replace the file could name a KMS key of their own.
 
-A KMS says a ciphertext is intact, not that it holds the right KEK. So the
-daemon also tries each KEK on up to five rows recorded under its version, and
-refuses to start if it opens none. This is what makes it safe to destroy the
-hex file after a move. It runs under `-kek-custody` only, so a file-custody
-vault starts exactly as it did.
+This says a file is intact and what it was wrapped as, not that it holds the
+right KEK. So the daemon also tries each KEK on up to five rows recorded under
+its version, and refuses to start if it opens none. This is what makes it safe
+to destroy the hex file after a move. It runs under a KMS only, so a
+file-custody vault starts exactly as it did.
 
 What it costs a start does not depend on the size of the vault. Operational
 rows are read in the order of the index a rotation already uses
@@ -109,27 +138,25 @@ gap this closes. It is the estate's decision; the product does not make copies.
 
 ### The KMS key's own rotation
 
-Vault and AWS keep old versions of a rotated key, so wrapped KEKs still open
-and nothing has to be done. Before raising Transit's `min_decryption_version`
-past the version a wrapped KEK used (it is in the ciphertext, `vault:v1:`),
-rotate the KEK, so that none in use is under it.
+The KMS keeps the old versions of a rolled-over key, so wrapped KEKs still open
+and nothing has to be done. `-rewrap-kek` opens a wrapped KEK and wraps it again
+under the key's current version, for when an old one is to be retired (Transit's
+`min_decryption_version`). It is the same KEK, so no row changes. The identity
+that runs it must be allowed to open as well as to create.
 
-### Backends
+### Providers
 
 | | Now | Why |
 |---|---|---|
-| HashiCorp Vault Transit | Yes | On-premises estates already run Vault for Artio. Tested against a real Vault |
-| AWS KMS | Yes | Two JSON operations. Tested against an emulator; the request signature against AWS's published example. **Not run against AWS itself** |
-| GCP Cloud KMS | No | It fits the interface: encrypt and decrypt take additional authenticated data. There was no project to test against, so it is not claimed |
-| Azure Key Vault | No | Wrapping with an RSA key takes no additional authenticated data, so only the binding inside the plaintext would hold. To be decided with a tenant to test against |
+| HashiCorp Vault Transit | Yes | On-premises estates already run Vault for Artio. The data key is made here and encrypted by Transit: its own data-key endpoint takes no associated data, and this way a custodian's identity needs only `encrypt`. Tested against a real Vault |
+| AWS KMS | Yes | `GenerateDataKey` and `Decrypt`. Tested against an emulator; the request signature against AWS's published example. **Not run against AWS itself** |
+| GCP Cloud KMS, Azure Key Vault | No | Each would be a provider. Neither is claimed until it has passed the suite against the real service |
 
-Both are plain HTTPS, with the certificate verified, TLS 1.3 (`ARTIO_TLS_MIN=1.2`
+Each is plain HTTPS, with the certificate verified, TLS 1.3 (`ARTIO_TLS_MIN=1.2`
 lowers it), the estate's proxy rule, and no redirect to another origin. The AWS
 SDK would add about a dozen modules to a process that holds keys, for one
 signature of some forty lines. What that gives up is IAM roles for service
 accounts (web identity) on EKS: use Pod Identity, or an instance or task role.
-The link and proxy rules come from `artio-secrets`, which was already in this
-module's graph through `artio-obs`; there is no new module.
 
 ### Reaching an HSM
 
@@ -140,16 +167,18 @@ The key is in hardware when the KMS keeps it there:
   held in the customer's own HSM or key manager, outside AWS.
 - Vault Enterprise can seal itself with an HSM over PKCS#11, which protects
   Transit's keys where they are stored; in use they are in Vault's memory. Its
-  managed keys delegate to an HSM. That key type has not been tested here, and
-  Artio needs one that accepts `associated_data`.
+  managed keys delegate to an HSM. That key type has not been tested here.
 
 ### Identities
 
 | Identity | Operational key | Restricted key |
 |---|---|---|
-| Custodians, who run `-wrap-kek` | encrypt | encrypt, by the restricted custodians |
-| The primary | decrypt | decrypt |
-| A read-only vault | decrypt | none |
+| Custodians, who run `-wrap-kek` | create | create, by the restricted custodians |
+| The primary | open | open |
+| A read-only vault | open | none |
+
+To create is `encrypt` in Transit and `kms:GenerateDataKey` in AWS; to open is
+`decrypt` and `kms:Decrypt`.
 
 `-wrap-kek` is a mode of `artio-keyringd`, as `-migrate` and `-build-index` are,
 so there is one implementation, and it uses no database. The KMS enforces the

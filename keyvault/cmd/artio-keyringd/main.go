@@ -46,10 +46,11 @@ import (
 	"github.com/xogtatech/artio-keyring/core/secretenv"
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
 	"github.com/xogtatech/artio-keyring/keyvault/api"
-	"github.com/xogtatech/artio-keyring/keyvault/kms"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 	"github.com/xogtatech/artio-keyring/keyvault/reveal"
 	"github.com/xogtatech/artio-keyring/keyvault/revealstate"
+	"github.com/xogtatech/artio-keyring/kms/open"
+	"github.com/xogtatech/artio-keyring/kms/wrapped"
 )
 
 // version is set at link time, as the estate release does:
@@ -165,17 +166,19 @@ func main() {
 	kekVersion := flag.Int("kek-version", 1,
 		"which KEK version the environment holds; recorded on every key wrapped")
 	kekCustody := flag.String("kek-custody", custodyFile,
-		"where a KEK is opened: "+custodyFile+" (the KEK files hold hex), or "+kms.VaultTransit+" or "+
-			kms.AWSKMS+" (they hold what -wrap-kek printed, and the KMS key opens it at start)")
+		"what opens a KEK: "+custodyFile+" (the KEK files hold hex), or a KMS (they hold what -wrap-kek "+
+			"printed, and the KMS opens it at start): "+open.Names())
 	kmsKey := flag.String("kms-key", "",
-		"the KMS key that wraps the operational KEK: <mount>/<name> for Vault Transit, a key ARN for AWS KMS")
+		"the KMS key that wraps the operational KEK, as that KMS names it")
 	kmsKeyRestricted := flag.String("kms-key-restricted", "",
 		"the KMS key that wraps the restricted KEK. A key of its own, which the identity of a read-only vault may not use")
 	wrapKEK := flag.String("wrap-kek", "",
 		"wrap the hex KEK on standard input as the \"operational\" or \"restricted\" KEK of -vault-id at "+
 			"-kek-version, print it and exit. Needs -kek-custody and that KEK's KMS key, and no database")
+	rewrapKEK := flag.String("rewrap-kek", "",
+		"like -wrap-kek for a KEK that is wrapped already, on standard input: wrap it again under the KMS key's current version")
 	vaultID := flag.String("vault-id", "",
-		"with -wrap-kek, the vault the KEK is for: SELECT vault_id FROM vault_state")
+		"with -wrap-kek and -rewrap-kek, the vault the KEK is for: SELECT vault_id FROM vault_state")
 	migrate := flag.Bool("migrate", false, "apply the schema and exit")
 	classSpec := flag.String("retention-classes", "aml:2555,audit-7y:2555,kyc:1825",
 		"retention classes as name:days, comma separated; the obligations are the "+
@@ -265,15 +268,18 @@ func main() {
 	if err != nil {
 		fatalf("%v", err)
 	}
-	if *wrapKEK != "" {
+	if *wrapKEK != "" && *rewrapKEK != "" {
+		fatalf("-wrap-kek and -rewrap-kek are one or the other")
+	}
+	if kind := *wrapKEK + *rewrapKEK; kind != "" {
 		if _, err := hygiene.MustApply(*devUnprotected); err != nil {
 			fatalf("memory hygiene: %v", err)
 		}
-		b := kms.Binding{VaultID: *vaultID, Kind: *wrapKEK, Version: *kekVersion}
-		ctx, cancel := context.WithTimeout(ctx, kms.StartTimeout)
+		b := wrapped.Binding{VaultID: *vaultID, Kind: kind, Version: *kekVersion}
+		ctx, cancel := context.WithTimeout(ctx, wrapped.StartTimeout)
 		defer cancel()
-		if err := custody.wrap(ctx, b, os.Stdin, os.Stdout); err != nil {
-			fatalf("-wrap-kek: %v", err)
+		if err := custody.wrap(ctx, b, *rewrapKEK != "", os.Stdin, os.Stdout); err != nil {
+			fatalf("wrapping the %s KEK: %v", kind, err)
 		}
 		return
 	}
@@ -317,7 +323,7 @@ func main() {
 	// A locked heap can only grow, so it is capped and paced here — see hygiene.HeapPolicy.
 	infof("%s", hygiene.ApplyHeapPolicy(report.Locked()))
 
-	if custody.backend != nil {
+	if custody.keeper != nil {
 		// Every wrapped KEK is bound to this, and it comes from the database
 		// rather than from the KEK file it is compared with.
 		if custody.vaultID, err = pgstore.VaultID(ctx, pool); err != nil {
@@ -325,14 +331,14 @@ func main() {
 		}
 	}
 	// One bound for every KEK, its retries included.
-	kmsCtx, kmsDone := context.WithTimeout(ctx, kms.StartTimeout)
+	kmsCtx, kmsDone := context.WithTimeout(ctx, wrapped.StartTimeout)
 	defer kmsDone()
-	open := func(name string, raw []byte, version int, label string) (*subjectkey.KEK, error) {
+	openKEK := func(name string, raw []byte, version int, label string) (*subjectkey.KEK, error) {
 		return custody.open(kmsCtx, name, raw, version, label)
 	}
-	op, err := kekSetFrom(processEnv{}, OperationalKEKEnv, OperationalPriorKEKEnv, *kekVersion, "operational", open)
+	op, err := kekSetFrom(processEnv{}, OperationalKEKEnv, OperationalPriorKEKEnv, *kekVersion, "operational", openKEK)
 	if err != nil {
-		custody.release(ctx)
+		custody.close(ctx)
 		fatalf("%v", err)
 	}
 
@@ -345,8 +351,8 @@ func main() {
 		fatalf("could not determine whether this vault serves a primary or a standby, "+
 			"which decides whether it may hold the restricted KEK: %v", err)
 	}
-	restricted, err := restrictedKEKFor(processEnv{}, role, *kekVersion, open)
-	custody.release(ctx)
+	restricted, err := restrictedKEKFor(processEnv{}, role, *kekVersion, openKEK)
+	custody.close(ctx)
 	if err != nil {
 		fatalf("%v", err)
 	}
@@ -364,7 +370,7 @@ func main() {
 		fatalf("%v", err)
 	}
 
-	if custody.backend != nil {
+	if custody.keeper != nil {
 		checks, err := store.CheckKEKs(ctx)
 		reportKEKChecks(checks)
 		if err != nil {
@@ -655,7 +661,7 @@ type kekOpener func(name string, raw []byte, version int, label string) (*subjec
 // by the time it returns: the cipher keeps its own expanded schedule, and
 // nothing else needs the raw key.
 func parseKEK(name string, raw []byte, version int, label string) (*subjectkey.KEK, error) {
-	if bytes.HasPrefix(raw, []byte(kms.Prefix)) {
+	if bytes.HasPrefix(raw, []byte(wrapped.Prefix)) {
 		return nil, fmt.Errorf("%s holds a wrapped KEK, and -kek-custody is %s: name the KMS that opens it", name, custodyFile)
 	}
 	key := make([]byte, hex.DecodedLen(len(raw)))
@@ -681,9 +687,9 @@ func parseKEK(name string, raw []byte, version int, label string) (*subjectkey.K
 // ignored: a configuration that hands the key to the decrypting region is
 // a mistake to fix, not a default to work around. Nothing is read when it
 // refuses, so a supplied file is never opened.
-func restrictedKEKFor(env secretenv.Env, role pgstore.Role, version int, open kekOpener) (*subjectkey.Set, error) {
+func restrictedKEKFor(env secretenv.Env, role pgstore.Role, version int, openKEK kekOpener) (*subjectkey.Set, error) {
 	if role != pgstore.RoleReadOnly {
-		return kekSetFrom(env, RestrictedKEKEnv, RestrictedPriorKEKEnv, version, "restricted", open)
+		return kekSetFrom(env, RestrictedKEKEnv, RestrictedPriorKEKEnv, version, "restricted", openKEK)
 	}
 	var supplied []string
 	for _, name := range []string{
@@ -714,12 +720,12 @@ func restrictedKEKFor(env secretenv.Env, role pgstore.Role, version int, open ke
 //	ARTIO_KEYRING_KEK_PRIOR="1:9f3a...,2:c40b..."
 //
 // Under -kek-custody each KEK, current or prior, is its wrapped form instead of
-// hex; open is what reads either.
+// hex; openKEK is what reads either.
 //
 // Retiring a key means removing it from that list, and it is the last step of a
 // rotation rather than the first: while any row still records a version, the
 // key for it has to be here.
-func kekSetFrom(env secretenv.Env, name, priorName string, version int, label string, open kekOpener) (*subjectkey.Set, error) {
+func kekSetFrom(env secretenv.Env, name, priorName string, version int, label string, openKEK kekOpener) (*subjectkey.Set, error) {
 	raw, err := loadSecret(env, name)
 	if err != nil {
 		return nil, err
@@ -730,7 +736,7 @@ func kekSetFrom(env secretenv.Env, name, priorName string, version int, label st
 			"make every key written by the previous process unreadable",
 			name, name, secretenv.FileSuffix)
 	}
-	current, err := open(name, raw, version, label)
+	current, err := openKEK(name, raw, version, label)
 	if err != nil {
 		return nil, err
 	}
@@ -756,7 +762,7 @@ func kekSetFrom(env secretenv.Env, name, priorName string, version int, label st
 		if err != nil {
 			return nil, fmt.Errorf("%s: %q is not a version number", priorName, number)
 		}
-		k, err := open(priorName, bytes.TrimSpace(hexKey), priorVersion, label)
+		k, err := openKEK(priorName, bytes.TrimSpace(hexKey), priorVersion, label)
 		if err != nil {
 			return nil, err
 		}
