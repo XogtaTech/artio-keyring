@@ -109,6 +109,13 @@ wrap() { # wrap <kind> <version> <file> <vault id> [-rewrap-kek]
 ARTIO_KEYRING_DSN_FILE="$W/dsn" "$W/artio-keyringd" -migrate >"$W/migrate.log" 2>&1 || die "applying the schema"
 ID=$(sql 'SELECT vault_id FROM vault_state')
 
+matches() { # matches [<wrapped>=<hex>...]: -match-hex-keks of the files served from, or of others
+  # shellcheck disable=SC2046
+  env ${PRIOR[@]+"${PRIOR[@]}"} $(as primary) ARTIO_KEYRING_DSN_FILE="$W/dsn" ARTIO_KEYRING_KEK_FILE="$OP" ARTIO_KEYRING_KEK_RESTRICTED_FILE="$RES" \
+    ARTIO_KEYRING_KEK_HEX_FILE="$W/kek1" ARTIO_KEYRING_KEK_RESTRICTED_HEX_FILE="$W/restricted1" \
+    "$W/artio-keyringd" -match-hex-keks "${DEV[@]}" "${CUSTODY[@]}" "${RESTRICTED[@]}" 2>"$W/match.log"
+}
+
 say "a vault with hex KEK files, moved to the KMS"
 (primary 1) & PIDS+=($!); ready "$API"
 A=$(seal customer:1 "before the move" ',"retention_class":"aml"')
@@ -120,6 +127,12 @@ wrap restricted 1 "$W/restricted1" "$ID" > "$W/res1.wrapped"
 OP="$W/op1.wrapped" RES="$W/res1.wrapped"
 (primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
 (standby 1 "${CUSTODY[@]}") & PIDS+=($!); ready "$API_STANDBY"
+matches | sed 's/^/   /' || die "the wrapped KEKs were not matched with the hex ones"
+# The daemon goes on; the files are no longer what it started with.
+wrap operational 1 "$W/other" "$ID" > "$W/changed"; OP="$W/changed"; matches >/dev/null && die "matched another KEK"
+OP="$W/op1.wrapped" RES="$W/gone"; matches >/dev/null && die "matched a file that is gone"
+echo junk > "$W/junk"; chmod 600 "$W/junk"; RES="$W/junk"; matches >/dev/null && die "matched junk"
+RES="$W/res1.wrapped"
 opens "$API" customer:1 "$A" "before the move"
 opens "$API_STANDBY" customer:1 "$A" "before the move"
 B=$(seal customer:2 "after the move")
@@ -154,6 +167,9 @@ supervised() { # as systemd runs it: Restart=on-failure, RestartSec=5s
   while :; do date +%s >> "$W/starts"; (primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}") & child=$!; wait "$child" && return; sleep 5; done
 }
 supervised & PIDS+=($!)
+sleep 3 # it is asking the KMS; a failover elsewhere now signals it
+pkill -HUP -f "$W/artio-keyringd -addr 127.0.0.1:$API " || die "nothing to signal"
+sleep 2; [ "$(wc -l < "$W/starts")" -eq 1 ] || die "SIGHUP ended a daemon that was starting"
 until [ "$(wc -l < "$W/starts" 2>/dev/null || echo 0)" -ge 2 ]; do sleep 1; done
 kms_resume
 for _ in $(seq 1 4); do curl -sf "http://127.0.0.1:$API/readyz" >/dev/null && break; ready_or_not "$API"; done
@@ -163,6 +179,8 @@ echo "   a daemon started during it tries for 45 seconds, exits, and is started 
 stop; pkill -f "$W/artio-keyringd" || true
 
 say "wrong files"
+OP="$W/other" RES="$W/restricted1"; refuses "is not the KEK that wrapped them" primary 1 # hex files are checked as well
+OP="$W/op1.wrapped" RES="$W/res1.wrapped"
 OP="$W/kek1"; refuses "not a wrapped key" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
 OP="$W/op1.wrapped"; refuses "holds a wrapped KEK, and -kek-custody is file" primary 1
 OP="$W/res1.wrapped"; refuses "wrapped for something else" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
@@ -244,6 +262,11 @@ opens "$API" customer:1 "$A" "before the move"
 opens "$API" customer:3 "$C" "while the KMS is down"
 [ "$(grep -c '"msg":"kek check: opens rows' "$W/primary.log")" = 2 ] || die "the promoted vault did not check both KEKs it has rows for"
 echo "   on the promoted database a primary starts with the primary's KEKs and identity, and not with the standby's"
+
+stop
+# Its KEKs from before the rotation: rows are under version 2.
+OP="$W/op1.again" RES="$W/res1.wrapped" PRIOR=()
+refuses "above this vault's current version 1" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
 
 if grep -qF -e "$(cat "$W/kek1")" -e "$(cat "$W/restricted1")" "$W"/*.log; then
   die "a log holds a secret"

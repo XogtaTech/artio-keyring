@@ -85,6 +85,19 @@ type Index struct {
 	// Invalidate, so neither has to lock 256 shards to replace them.
 	set atomic.Pointer[shardSet]
 
+	// changes orders erasures and links against a load. A load fills a set
+	// nobody can see, from queries that may have been answered before a change
+	// was committed, so a change made meanwhile is applied to the set in use and
+	// kept here, and the load applies it again before its set is seen. Losing
+	// one would hand out the key of someone the estate has attested is erased.
+	// Both are rare, so one lock is enough; a mint needs none, because a subject
+	// this index does not know is asked of the database.
+	changes struct {
+		sync.Mutex
+		loading bool
+		since   []func(*shardSet, *shardidx.Reader)
+	}
+
 	// loaded says whether this index has been rebuilt from the database. Until
 	// it has, every lookup must fall through: an empty index is not the same
 	// claim as an index that has looked. Atomic because the write paths read
@@ -207,15 +220,28 @@ func vaultMarker(vaultID string) [16]byte {
 // reason: a partially-populated lookup that reports "new" for something the
 // database already holds is worse than no lookup at all.
 func (ix *Index) Load(ctx context.Context, s *Store) error {
-	// Taken before the scan, not after: anything erased while the scan runs
-	// must fall inside the window a listener later catches up on.
-	loadedAt := time.Now().UTC()
+	ix.changes.Lock()
+	ix.changes.loading, ix.changes.since = true, nil
+	ix.changes.Unlock()
+	published := false
+	defer func() {
+		if !published {
+			ix.changes.Lock()
+			ix.changes.loading, ix.changes.since = false, nil
+			ix.changes.Unlock()
+		}
+	}()
 
+	// loadedAt is taken before the scan, not after: anything erased while the
+	// scan runs must fall inside the window a listener later catches up on. It is
+	// the database's time, which is what an erasure is recorded with.
+	//
 	// Which database this index is about. Checked again on every mint, so a
 	// process cannot go on answering from memory after the database it loaded
 	// from has been replaced.
 	var vaultID string
-	if err := s.pool.QueryRow(ctx, `SELECT vault_id FROM vault_state`).Scan(&vaultID); err != nil {
+	var loadedAt time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT vault_id, now() FROM vault_state`).Scan(&vaultID, &loadedAt); err != nil {
 		return fmt.Errorf("pgstore: reading vault identity: %w", err)
 	}
 
@@ -408,12 +434,7 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	// own canonical, which a link since then may have changed; the link
 	// listener only hears of links made while it was attached.
 	if mapped != nil && mapped.HasKeys() {
-		rows, err = s.pool.Query(ctx, `
-			SELECT subject_id FROM subject
-			 WHERE canonical_id IN (SELECT m.canonical_id FROM identity_link l
-			                          JOIN subject m ON m.subject_id = l.master_id
-			                         WHERE l.linked_at > $1)`,
-			watermark)
+		rows, err = s.pool.Query(ctx, linkedSinceSQL, watermark)
 		if err != nil {
 			return fmt.Errorf("pgstore: reading links since the build: %w", err)
 		}
@@ -435,16 +456,41 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 		}
 	}
 
+	if beforePublish != nil {
+		beforePublish()
+	}
+
+	// Held until the set is in use, so that a change is either in since or
+	// made to the new set.
+	published = true
+	ix.changes.Lock()
+	defer ix.changes.Unlock()
+	for _, apply := range ix.changes.since {
+		apply(set, mapped)
+	}
+	ix.changes.loading, ix.changes.since = false, nil
+
 	ix.mu.Lock()
 	ix.retire(ix.mapped.Swap(mapped))
 	ix.set.Store(set)
 	ix.loaded.Store(true)
 	ix.syncedTo = loadedAt
 	ix.vaultID = vaultID
-	ix.checkedAt.Store(loadedAt.UnixNano())
+	ix.checkedAt.Store(time.Now().UnixNano())
 	ix.mu.Unlock()
 	return nil
 }
+
+// linkedSinceSQL is every member of every group linked since a point in time.
+const linkedSinceSQL = `
+	SELECT subject_id FROM subject
+	 WHERE canonical_id IN (SELECT m.canonical_id FROM identity_link l
+	                          JOIN subject m ON m.subject_id = l.master_id
+	                         WHERE l.linked_at > $1)`
+
+// beforePublish, when a test sets it, runs once a load has read everything and
+// before anyone can see it: the moment at which a change is easiest to lose.
+var beforePublish func()
 
 // retire lets go of a replaced reader. It is not unmapped here: a lookup that
 // loaded the pointer before the swap may still be reading it, so the unmap waits
@@ -609,7 +655,20 @@ func (ix *Index) NoteBatch(subjects, canonicals []string) {
 // identifier live in the index would let the next batch resolve through it and
 // hand back a key for someone the attestation says is gone.
 func (ix *Index) NoteErased(subjects []string, at time.Time) {
-	set := ix.set.Load()
+	ix.change(func(set *shardSet, m *shardidx.Reader) { noteErased(set, m, subjects, at) })
+}
+
+// change makes a change that a load must not lose.
+func (ix *Index) change(apply func(*shardSet, *shardidx.Reader)) {
+	ix.changes.Lock()
+	defer ix.changes.Unlock()
+	if ix.changes.loading {
+		ix.changes.since = append(ix.changes.since, apply)
+	}
+	apply(ix.set.Load(), ix.mapped.Load())
+}
+
+func noteErased(set *shardSet, mapped *shardidx.Reader, subjects []string, at time.Time) {
 	g := byShard(len(subjects), func(i int) string { return subjects[i] })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -636,9 +695,9 @@ func (ix *Index) NoteErased(subjects []string, at time.Time) {
 	// is so the wrapped key does not outlive the erasure in the file, which the
 	// shred schedule treats as one of the three places key material lives. A
 	// file opened read-only cannot be zeroed and is cleared by the next build.
-	if m := ix.mapped.Load(); m != nil && m.Writable() {
+	if mapped != nil && mapped.Writable() {
 		for _, s := range subjects {
-			_, _ = m.Erase(s)
+			_, _ = mapped.Erase(s)
 		}
 	}
 }
@@ -648,7 +707,10 @@ func (ix *Index) NoteErased(subjects []string, at time.Time) {
 // canonical ids for a whole group, and re-reading is cheaper than reasoning
 // about which entries moved.
 func (ix *Index) Forget(subjects []string) {
-	set := ix.set.Load()
+	ix.change(func(set *shardSet, _ *shardidx.Reader) { forget(set, subjects) })
+}
+
+func forget(set *shardSet, subjects []string) {
 	g := byShard(len(subjects), func(i int) string { return subjects[i] })
 	for n := range g {
 		if len(g[n]) == 0 {

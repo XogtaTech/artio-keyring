@@ -41,6 +41,7 @@ type Store struct {
 	rotationPolicy rotation.Policy
 	classes        Classes
 	index          *Index
+	listener       listener
 
 	// coverage is the cached answer to "which KEK versions hold live keys", so a
 	// readiness probe does not scan the subject table. See coverage.go.
@@ -127,8 +128,14 @@ func (s *Store) LoadIndex(ctx context.Context) error { return s.index.Load(ctx, 
 
 // ReloadIndex drops the resolve index and loads it again, for a process whose
 // database has moved. In between, every lookup asks the database.
+//
+// The listener moves first. What another process changes from then on is heard,
+// and what it changed before is in what the load reads.
 func (s *Store) ReloadIndex(ctx context.Context) error {
 	s.index.Invalidate()
+	if err := s.listener.restart(ctx); err != nil {
+		return err
+	}
 	return s.index.Load(ctx, s)
 }
 

@@ -159,11 +159,11 @@ func TestCheckKEKsDoesNotScanTheTable(t *testing.T) {
 	}
 	// Three rows of version 1 are left, at the end of the table: found, and
 	// (being random bytes) not opened.
-	c, err := s.checkKEK(ctx, set, 1, operationalSampleSQL)
+	c, err := s.checkKEK(ctx, kekCheckTimeout, set, 1, operationalSampleSQL)
 	if err != nil || !c.Sampled || c.Rows != 3 || c.Opened != 0 {
 		t.Errorf("nearly drained: %+v, %v", c, err)
 	}
-	if c, err = s.checkKEK(ctx, set, 3, operationalSampleSQL); err != nil || !c.Sampled || c.Rows != 0 {
+	if c, err = s.checkKEK(ctx, kekCheckTimeout, set, 3, operationalSampleSQL); err != nil || !c.Sampled || c.Rows != 0 {
 		t.Errorf("absent: %+v, %v", c, err)
 	}
 }
@@ -194,5 +194,31 @@ func TestCheckKEKsSaysWhatItCouldNotSample(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+// Rows under a version above the current one say that the newer KEK is missing
+// here: serving would put new subjects back under the superseded one.
+func TestCheckKEKsRefusesAnOlderVersion(t *testing.T) {
+	for _, q := range []string{
+		`UPDATE subject SET dek_version = 2`,
+		`INSERT INTO retained_copy (subject_id, dek_ct, dek_version, class, expires_at) VALUES ('customer:1', '\x00', 2, 'aml', now())`,
+	} {
+		t.Run(strings.Fields(q)[0], func(t *testing.T) {
+			s, pool := testStore(t)
+			ctx := context.Background()
+			if _, err := s.Keys(ctx, "d", []string{"customer:1"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.CheckKEKs(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pool.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.CheckKEKs(ctx); err == nil || !strings.Contains(err.Error(), "above") {
+				t.Errorf("err = %v, want a refusal of a version below the rows'", err)
+			}
+		})
 	}
 }

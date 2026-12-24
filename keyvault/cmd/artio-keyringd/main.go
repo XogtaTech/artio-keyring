@@ -156,6 +156,7 @@ func deterministicMode(disabled bool, rate float64) string {
 }
 
 func main() {
+	hangup := catchHangup()
 	addr := flag.String("addr", ":18090", "listen address")
 	indexPath := flag.String("index", "",
 		"path to the mapped resolve index; empty keeps every subject in the heap")
@@ -180,6 +181,9 @@ func main() {
 		"like -wrap-kek for a KEK that is wrapped already, on standard input: wrap it again under the KMS key's current version")
 	vaultID := flag.String("vault-id", "",
 		"with -wrap-kek and -rewrap-kek, the vault the KEK is for: SELECT vault_id FROM vault_state")
+	matchHexFlag := flag.Bool("match-hex-keks", false,
+		"open every wrapped KEK this vault is configured with, compare each with the hex file it was wrapped from, named by "+
+			"the same variables with "+hexTwin+secretenv.FileSuffix+", and against rows, and exit: 0 only if the hex files may be destroyed")
 	migrate := flag.Bool("migrate", false, "apply the schema and exit")
 	classSpec := flag.String("retention-classes", "aml:2555,audit-7y:2555,kyc:1825",
 		"retention classes as name:days, comma separated; the obligations are the "+
@@ -350,12 +354,16 @@ func main() {
 	// KEK is read, because the answer decides whether it is read at all.
 	role, err := pgstore.ProbeRole(ctx, pool)
 	if err != nil {
+		custody.close(ctx)
 		fatalf("could not determine whether this vault serves a primary or a standby, "+
 			"which decides whether it may hold the restricted KEK: %v", err)
 	}
 	restricted, err := restrictedKEKFor(processEnv{}, role, *kekVersion, openKEK)
-	custody.close(ctx)
+	if !*matchHexFlag {
+		custody.close(ctx)
+	}
 	if err != nil {
+		custody.close(ctx)
 		fatalf("%v", err)
 	}
 
@@ -372,12 +380,29 @@ func main() {
 		fatalf("%v", err)
 	}
 
-	if custody.keeper != nil {
-		checks, err := store.CheckKEKs(ctx)
-		reportKEKChecks(checks)
-		if err != nil {
-			fatalf("%v", err)
+	// Under every custody: a wrong hex file is as wrong as a wrong wrapped one.
+	checkKEKs := store.CheckKEKs
+	if *matchHexFlag {
+		checkKEKs = func(ctx context.Context) ([]pgstore.KEKCheck, error) {
+			return store.CheckKEKsWithin(ctx, 2*time.Minute)
 		}
+	}
+	checks, err := checkKEKs(ctx)
+	reportKEKChecks(checks)
+	if *matchHexFlag {
+		if err == nil && custody.keeper == nil {
+			err = errors.New("-match-hex-keks needs a -kek-custody that is a KMS")
+		}
+		if err == nil {
+			err = matchHexKEKs(processEnv{}, role, *kekVersion, checks, openKEK, os.Stdout)
+		}
+		custody.close(ctx)
+	}
+	if err != nil {
+		fatalf("%v", err)
+	}
+	if *matchHexFlag {
+		return
 	}
 
 	// Whether the gate may be skipped is the database's decision, not the
@@ -474,7 +499,7 @@ func main() {
 		live, erased, store.IndexMappedKeys(), keysHeld, sightingsHeld,
 		time.Since(start).Round(time.Millisecond))
 
-	if err := followOnHangup(ctx, db, store); err != nil {
+	if err := followOnHangup(ctx, hangup, db, store); err != nil {
 		fatalf("%v", err)
 	}
 

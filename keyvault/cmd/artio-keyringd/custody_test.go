@@ -157,3 +157,63 @@ func TestCustodyRefusals(t *testing.T) {
 		t.Error("the KMS was asked")
 	}
 }
+
+// The hex files are destroyed on this answer, so everything but the same
+// versions with the same keys is a refusal.
+func TestMatchHexKEKs(t *testing.T) {
+	c, _ := memoryCustody()
+	op := func(v int, k string) string { return wrapFor(t, c, "operational", v, k) }
+	file := func(body string) string { return secretFile(t, body, 0o400) }
+	res := wrapFor(t, c, "restricted", 3, kek2)
+	good := func() mapEnv {
+		return mapEnv{
+			OperationalKEKEnv + "_FILE":          file(op(3, kek3)),
+			OperationalKEKEnv + "_HEX_FILE":      file(kek3 + "\n"),
+			OperationalPriorKEKEnv + "_FILE":     file("1:" + op(1, kek1) + "\n2:" + op(2, kek2)),
+			OperationalPriorKEKEnv + "_HEX_FILE": file("1:" + kek1 + ",2:" + kek2), // no newline
+			RestrictedKEKEnv + "_FILE":           file(res),
+			RestrictedKEKEnv + "_HEX_FILE":       file(kek2),
+		}
+	}
+	proved := []pgstore.KEKCheck{{Kind: "operational", Version: 3, Rows: 5, Opened: 5, Sampled: true}}
+	match := func(env mapEnv, checks []pgstore.KEKCheck) (string, error) {
+		var out bytes.Buffer
+		err := matchHexKEKs(env, pgstore.RolePrimary, 3, checks, c.opener(), &out)
+		return out.String(), err
+	}
+	out, err := match(good(), proved)
+	if err != nil || !strings.Contains(out, "operational: 3 wrapped") || !strings.Contains(out, "restricted: 1 wrapped") {
+		t.Fatalf("the files a move leaves: %q, %v", out, err)
+	}
+	for what, change := range map[string]func(mapEnv){
+		"wrapped file is garbage":         func(e mapEnv) { e[RestrictedKEKEnv+"_FILE"] = file("garbage") },
+		"wrapped file is gone":            func(e mapEnv) { e[OperationalKEKEnv+"_FILE"] = file(kek3) + ".gone" },
+		"wrapped file is not configured":  func(e mapEnv) { delete(e, OperationalKEKEnv+"_FILE") },
+		"another key under the version":   func(e mapEnv) { e[OperationalKEKEnv+"_FILE"] = file(op(3, kek1)) },
+		"a prior version was not wrapped": func(e mapEnv) { e[OperationalPriorKEKEnv+"_FILE"] = file("1:" + op(1, kek1)) },
+		"no prior was wrapped":            func(e mapEnv) { delete(e, OperationalPriorKEKEnv+"_FILE") },
+		"a wrapped prior has no hex": func(e mapEnv) {
+			e[OperationalPriorKEKEnv+"_HEX_FILE"] = file("1:" + kek1)
+		},
+		"another prior key": func(e mapEnv) {
+			e[OperationalPriorKEKEnv+"_FILE"] = file("1:" + op(1, kek1) + "\n2:" + op(2, kek1))
+		},
+	} {
+		env := good()
+		change(env)
+		out, err := match(env, proved)
+		if err == nil {
+			t.Errorf("%s: matched: %s", what, out)
+		} else if strings.Contains(err.Error(), kek1) || strings.Contains(err.Error(), kek3) {
+			t.Errorf("%s: the refusal holds a key", what)
+		}
+	}
+	for what, check := range map[string]pgstore.KEKCheck{
+		"not sampled":         {Kind: "operational", Version: 3},
+		"only some rows open": {Kind: "operational", Version: 3, Rows: 5, Opened: 4, Sampled: true},
+	} {
+		if _, err := match(good(), []pgstore.KEKCheck{check}); err == nil {
+			t.Errorf("%s: matched", what)
+		}
+	}
+}

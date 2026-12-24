@@ -92,9 +92,17 @@ Otherwise whoever could replace the file could name a KMS key of their own.
 
 This says a file is intact and what it was wrapped as, not that it holds the
 right KEK. So the daemon also tries each KEK on up to five rows recorded under
-its version, and refuses to start if it opens none. This is what makes it safe
-to destroy the hex file after a move. It runs under a KMS only, so a
-file-custody vault starts exactly as it did.
+its version, and refuses to start if it opens none, or if a row is recorded
+under a version above the current one: the newer KEK is then missing, and new
+subjects would go back under the one it superseded. It does so under every
+custody. A KEK that opens some of its rows and not others is a warning.
+
+Neither check is enough to destroy a hex file on. They say what the daemon held
+when it started, and the file may have changed since. `-match-hex-keks` proves
+it at the moment it is asked: it opens every wrapped KEK the vault is configured
+with, through the KMS and with the vault's identity, and compares each with its
+hex file in memory. A version that is missing, extra or different is a refusal,
+and so is one whose sampled rows did not all open.
 
 What it costs a start does not depend on the size of the vault. Operational
 rows are read in the order of the index a rotation already uses
@@ -131,6 +139,8 @@ cache then warm. "Equality" is the plain `dek_version = $1 LIMIT 5`:
 | At start, the KMS refuses, its certificate does not verify, or the KEK is for something else | The daemon logs why and exits at once. There is never a fallback to a file |
 | While running, the KMS is down | Nothing. Every operation goes on, for however long; the KMS is not called again |
 | The database fails over during an outage | The primary's daemon moves to the promoted database on `SIGHUP`, with the KEKs it holds. A read-only daemon goes on resolving |
+| `SIGHUP` reaches a daemon that is still starting | It is kept, and acted on once the vault serves |
+| A subject is erased or linked while the index is loaded again after a move | The change holds: it is applied to the index being loaded as well. The listener moves to the new database before the load begins, so what other vault processes change is heard |
 | A restart during an outage | It waits for the KMS and starts by itself when the KMS is back. Until then that daemon serves nothing, so do not restart one to follow a failover |
 | The KMS key is disabled | Running daemons keep their KEK; the next start fails. To cut access now, stop the daemons too |
 | The KMS key is deleted or lost | No KEK opens again, and once the last daemon stops neither does any subject's data |
@@ -274,11 +284,14 @@ then. A token the operator supplied is theirs and is left alone.
    prior list is `version:<wrapped>`. The log has a `kek check` line for each
    kind and version.
 4. Do the same for each read-only vault, with its own identity.
-5. When no `kek check` line says `NOT CHECKED`, destroy the hex files and every
-   copy of them. If one does, vacuum the tables and restart, or keep that
-   KEK's hex file until a start has checked it.
+5. Copy the wrapped files somewhere else as well. Without them the KMS opens
+   nothing, and once the hex is gone they are the only form of the KEKs.
+6. Run `artio-keyringd -match-hex-keks` with the vault's settings, naming each hex
+   file by the variable of its wrapped one with `_HEX_FILE`
+   (`ARTIO_KEYRING_KEK_HEX_FILE`). When it exits 0, destroy the hex files and every
+   copy of them, at once: it speaks for the moment it ran.
 
-No row is rewritten. Before step 5, going back is the old files and no flags.
+No row is rewritten. Before step 6, going back is the old files and no flags.
 If a copy of the hex may be out of reach, rotate the KEK afterwards.
 
 ## What it does not do

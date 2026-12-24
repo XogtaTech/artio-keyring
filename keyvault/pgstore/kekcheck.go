@@ -55,6 +55,14 @@ const (
 		  JOIN subject s ON s.subject_id = r.subject_id
 		  JOIN subject n ON n.canonical_id = s.canonical_id
 		 GROUP BY r.subject_id, r.dek_version, r.dek_ct`
+
+	// A row above the vault's current version, by the same index and with the
+	// same literal limit.
+	operationalAboveSQL = `
+		SELECT dek_version FROM subject
+		 WHERE dek_version > $1 AND dek_ct IS NOT NULL AND shredded_at IS NULL
+		 ORDER BY dek_version, subject_id LIMIT 1`
+	restrictedAboveSQL = `SELECT dek_version FROM retained_copy WHERE dek_version > $1 LIMIT 1`
 )
 
 // KEKCheck is what CheckKEKs learned about one KEK version.
@@ -64,7 +72,7 @@ type KEKCheck struct {
 	// Rows is how many rows recorded under the version were tried. Zero, when
 	// Sampled, means there are none.
 	Rows, Opened int
-	// Sampled is false when the sample did not finish in time: nothing is
+	// Sampled is false when a question did not finish in time: nothing is
 	// known about this version, and the caller must say so.
 	Sampled bool
 }
@@ -77,20 +85,39 @@ type KEKCheck struct {
 // KMS key and wraps one of their own, produces a file that opens. Serving
 // would then wrap new subjects under it. A version no row records yet cannot
 // be checked this way.
+//
+// It fails as well if a row is recorded under a version above the current one:
+// the newer KEK is missing here, and new subjects would go back under the one
+// it superseded.
 func (s *Store) CheckKEKs(ctx context.Context) ([]KEKCheck, error) {
+	return s.CheckKEKsWithin(ctx, kekCheckTimeout)
+}
+
+// CheckKEKsWithin is CheckKEKs with limit for each question, for a caller that
+// would sooner wait than not know.
+func (s *Store) CheckKEKsWithin(ctx context.Context, limit time.Duration) ([]KEKCheck, error) {
 	var out []KEKCheck
 	for _, k := range []struct {
-		set   *subjectkey.Set
-		query string
-	}{{s.op, operationalSampleSQL}, {s.restricted, restrictedSampleSQL}} {
+		set          *subjectkey.Set
+		query, above string
+	}{{s.op, operationalSampleSQL, operationalAboveSQL}, {s.restricted, restrictedSampleSQL, restrictedAboveSQL}} {
 		if k.set == nil {
 			continue
 		}
+		newer, known, err := s.rowAbove(ctx, limit, k.above, k.set.Version())
+		if err != nil {
+			return out, fmt.Errorf("pgstore: looking for rows above the %s KEK version %d: %w", k.set.Label(), k.set.Version(), err)
+		}
+		if newer != 0 {
+			return out, fmt.Errorf("pgstore: a row is recorded under the %s KEK version %d, above this vault's current version %d: "+
+				"the newer KEK is missing here", k.set.Label(), newer, k.set.Version())
+		}
 		for _, version := range k.set.Versions() {
-			c, err := s.checkKEK(ctx, k.set, version, k.query)
+			c, err := s.checkKEK(ctx, limit, k.set, version, k.query)
 			if err != nil {
 				return out, fmt.Errorf("pgstore: checking the %s KEK version %d: %w", k.set.Label(), version, err)
 			}
+			c.Sampled = c.Sampled && known
 			out = append(out, c)
 			if c.Rows > 0 && c.Opened == 0 {
 				return out, fmt.Errorf("pgstore: the %s KEK version %d opens none of %d rows recorded under it: "+
@@ -101,14 +128,39 @@ func (s *Store) CheckKEKs(ctx context.Context) ([]KEKCheck, error) {
 	return out, nil
 }
 
-func (s *Store) checkKEK(ctx context.Context, set *subjectkey.Set, version int, query string) (KEKCheck, error) {
-	c := KEKCheck{Kind: set.Label(), Version: version}
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		// The server's own limit, which also covers waiting for a lock.
+// bounded runs f in a transaction whose statements the server ends after
+// limit, waiting for a lock included, and says whether it did.
+func (s *Store) bounded(ctx context.Context, limit time.Duration, f func(pgx.Tx) error) (timedOut bool, err error) {
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT set_config('statement_timeout', $1, true)`,
-			strconv.FormatInt(kekCheckTimeout.Milliseconds(), 10)); err != nil {
+			strconv.FormatInt(limit.Milliseconds(), 10)); err != nil {
 			return err
 		}
+		return f(tx)
+	})
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "57014" { // query_canceled: the timeout
+		return true, nil
+	}
+	return false, err
+}
+
+// rowAbove is a version above current that a row is recorded under, or zero.
+// known is false when the question took too long.
+func (s *Store) rowAbove(ctx context.Context, limit time.Duration, query string, current int) (version int, known bool, err error) {
+	timedOut, err := s.bounded(ctx, limit, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, query, current).Scan(&version)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return version, !timedOut, err
+}
+
+func (s *Store) checkKEK(ctx context.Context, limit time.Duration, set *subjectkey.Set, version int, query string) (KEKCheck, error) {
+	c := KEKCheck{Kind: set.Label(), Version: version}
+	timedOut, err := s.bounded(ctx, limit, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, query, version)
 		if err != nil {
 			return err
@@ -135,8 +187,7 @@ func (s *Store) checkKEK(ctx context.Context, set *subjectkey.Set, version int, 
 		}
 		return rows.Err()
 	})
-	var pg *pgconn.PgError
-	if errors.As(err, &pg) && pg.Code == "57014" { // query_canceled: the timeout
+	if timedOut {
 		return KEKCheck{Kind: c.Kind, Version: version}, nil
 	}
 	c.Sampled = err == nil

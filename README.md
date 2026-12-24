@@ -173,9 +173,14 @@ instead of `openssl rand`, at the version they have now), and its prior ones
 at theirs, points `ARTIO_KEYRING_KEK_FILE` and the others at the results, and
 restarts with the flags. No row changes. Before it serves, the daemon tries each
 KEK on a sample of the rows recorded under its version, refuses to start if it
-opens none, and logs a `kek check` line for each kind and version. Once no line
-says `NOT CHECKED`, the hex files can be destroyed, with every backup of them:
-until then they still decrypt the table.
+opens none, and logs a `kek check` line for each kind and version.
+
+The hex files still decrypt the table, so they have to go, with every backup of
+them. First keep a second copy of the wrapped files, which from then on are the
+only form of the KEKs. Then run `artio-keyringd -match-hex-keks` with the vault's
+settings and the hex files named beside the wrapped ones
+(`ARTIO_KEYRING_KEK_HEX_FILE` and so on): it opens each wrapped KEK now, compares
+it with its hex file, and exits 0 only if all of them match.
 
 For Ranger KMS, `-kek-custody ranger-kms` and the names of two 256-bit keys, with
 `RANGER_KMS_URL=https://…/kms`, `RANGER_KMS_CACERT`, `RANGER_KMS_PRINCIPAL`,
