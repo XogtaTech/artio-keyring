@@ -166,8 +166,8 @@ jobs:
           if echo "$out" | grep '^govulncheck:' >/dev/null; then echo "::error::govulncheck could not run"; exit 1; fi
           if echo "$out" | grep '^Vulnerability #' >/dev/null; then echo "::error::reachable vulnerabilities (listed above)"; exit 1; fi
 
-  # Erasure, purge and rotation against a primary and a real synchronous
-  # standby: refused without one, through once it is back. The tests stop and
+  # The writes a failover must not lose, against a primary and a real
+  # synchronous standby: refused without one, through once it is back. The tests stop and
   # start the standby by name, so the pair is plain docker on the runner
   # rather than service containers.
   dr:

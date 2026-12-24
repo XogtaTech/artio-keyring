@@ -29,7 +29,7 @@ the [Artio data platform](https://github.com/xogtatech/artio).
 |---|---|
 | Per-subject keys, minting, `enc:` envelope | Implemented and tested |
 | Erasure with attestation, identity linking, retention holds and investigations | Implemented; invariants enforced by the schema |
-| Replication gate (mint, erase, purge and rotate only with a synchronous standby) | Implemented; time-boxed skip with a one-way ratchet |
+| Replication gate (mint, erase, purge, rotate, link, hold and investigate only with a synchronous standby) | Implemented; time-boxed skip with a one-way ratchet |
 | Resolve index (in-memory or mapped file) | Implemented |
 | Read-only vault on a standby | Implemented; see the threat model for what it can read |
 | KEK rotation | Implemented: online, resumable, approved by a merged pull request |
@@ -152,13 +152,15 @@ Operational flags worth knowing:
   retryable 503 and known subjects are still served. `make dr-up` builds a
   primary with a standby. `-skip-replication-gate` exists, is time-boxed, and
   is refused for ever once the vault has minted under replication.
-- **So does destroying one.** An erasure, a purge of retained copies and a KEK
-  rotation get the same retryable 503 without a synchronous standby, and
-  nothing is destroyed, moved or attested. Otherwise losing the primary could
-  promote a standby that still held a key its attestation called destroyed.
-  `-skip-replication-gate` covers these too, on the same terms; an attestation
-  made under it carries `replication.confirmed_on_standby: false`. A vault
-  running with no standby at all can erase only inside such a window.
+- **So does every write a failover must not lose.** An erasure, a purge of
+  retained copies, a KEK rotation, an identity link, a load naming a retention
+  class (known subjects included) and an investigation get the same retryable 503 without a synchronous standby, and
+  nothing is changed, attested or read. Otherwise losing the primary could
+  promote a standby that still held a key its attestation called destroyed. The
+  threat model lists what losing each would do.
+  `-skip-replication-gate` covers these too, on the same terms; an attestation or
+  investigation made under it carries `replication.confirmed_on_standby: false`.
+  A vault running with no standby at all can do these only inside such a window.
 - **Pool sizing.** Each request holds one connection from `BEGIN` to `COMMIT`,
   so `pool_max_conns` should exceed the estate's concurrent callers.
   `-max-inflight` (by default the pool less two) bounds the requests served at

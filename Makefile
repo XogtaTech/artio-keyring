@@ -48,7 +48,7 @@ dr-up:
 dr-down:
 	@deploy/testenv/down.sh
 
-# Destruction against that pair: with the standby in sync, asynchronous,
+# The gated writes against that pair: with the standby in sync, asynchronous,
 # stopped and back. It changes the primary's settings and restarts the standby.
 test-dr:
 	@cd keyvault && \

@@ -370,6 +370,11 @@ func (s *server) link(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
+		if s.writeReplicationPaused(w, err, "linking is",
+			"nothing was linked; retry once a standby is in sync", nil) {
+			s.log.WarnContext(r.Context(), "link refused", "subject", req.Subject, "error", err)
+			return
+		}
 		s.log.ErrorContext(r.Context(), "link failed", "error", err)
 		writeErr(w, http.StatusInternalServerError, "link failed")
 		return
@@ -418,7 +423,7 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if s.writeReplicationPaused(w, err, "erasure",
+		if s.writeReplicationPaused(w, err, "erasure is",
 			"nothing was destroyed and no attestation was issued; retry once a standby is in sync", nil) {
 			s.log.WarnContext(r.Context(), "erase refused", "subject", req.Subject, "error", err)
 			return
@@ -452,21 +457,22 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request) {
 				"second, guaranteed within the stated window whether or not any " +
 				"notification is delivered.",
 		},
-		"replication": replicationJSON(att.ConfirmedOnStandby),
-		"retained":    retainedJSON(att.Retained),
-		"compliance":  complianceJSON(att.Compliance),
+		"replication": replicationJSON(att.ConfirmedOnStandby,
+			"The replication gate was skipped, so the erasure is durable on the "+
+				"primary only. After a failover to a standby that missed it, the key exists "+
+				"again: erase the subject again there."),
+		"retained":   retainedJSON(att.Retained),
+		"compliance": complianceJSON(att.Compliance),
 	})
 }
 
-// replicationJSON says whether the erasure reached a synchronous standby. An
-// attestation made under a skipped gate that did not say so would claim more
-// than is true.
-func replicationJSON(confirmed bool) map[string]any {
+// replicationJSON says whether the write reached a synchronous standby, with
+// skipped as the note when it did not. An attestation or a record of a read
+// made under a skipped gate that did not say so would claim more than is true.
+func replicationJSON(confirmed bool, skipped string) map[string]any {
 	out := map[string]any{"confirmed_on_standby": confirmed}
 	if !confirmed {
-		out["note"] = "The replication gate was skipped, so the erasure is durable on the " +
-			"primary only. After a failover to a standby that missed it, the key exists " +
-			"again: erase the subject again there."
+		out["note"] = skipped
 	}
 	return out
 }
@@ -559,6 +565,12 @@ func (s *server) investigate(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if s.writeReplicationPaused(w, err, "investigation is",
+			"the key was not read and nothing was recorded; retry once a standby is in sync", nil) {
+			s.log.WarnContext(r.Context(), "investigation refused", "subject", req.Subject,
+				"authority", req.Authority, "reference", req.Reference, "error", err)
+			return
+		}
 		s.log.ErrorContext(r.Context(), "investigation failed", "error", err)
 		writeErr(w, http.StatusInternalServerError, "investigation failed")
 		return
@@ -567,13 +579,17 @@ func (s *server) investigate(w http.ResponseWriter, r *http.Request) {
 	// operation that recovers data a person asked to have erased.
 	s.log.WarnContext(r.Context(), "INVESTIGATION recovered an erased key",
 		"subject", inv.Subject, "key", inv.KeyID, "authority", req.Authority,
-		"reference", req.Reference, "class", inv.Class)
+		"reference", req.Reference, "class", inv.Class,
+		"confirmed_on_standby", inv.ConfirmedOnStandby)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"subject": inv.Subject, "canonical": inv.Canonical, "key_id": inv.KeyID,
 		"class": inv.Class, "key": base64.StdEncoding.EncodeToString(inv.DEK),
 		"expires_at": inv.ExpiresAt.Format(time.RFC3339),
 		"read_at":    inv.ReadAt.Format(time.RFC3339),
 		"note":       "This read has been recorded and cannot be unrecorded.",
+		"replication": replicationJSON(inv.ConfirmedOnStandby,
+			"The replication gate was skipped, so the record of this read is on the primary "+
+				"only and a failover can lose it. Keep this response's record."),
 	})
 }
 
@@ -598,7 +614,7 @@ func (s *server) purge(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "no retained copy for this subject")
 		case strings.Contains(err.Error(), "reason is required"):
 			writeErr(w, http.StatusBadRequest, err.Error())
-		case s.writeReplicationPaused(w, err, "purging",
+		case s.writeReplicationPaused(w, err, "purging is",
 			"nothing was purged; retry once a standby is in sync", nil):
 			s.log.WarnContext(r.Context(), "purge refused", "subject", req.Subject, "error", err)
 		default:

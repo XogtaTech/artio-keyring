@@ -228,8 +228,9 @@ func (s *server) writeKeyError(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if s.writeReplicationPaused(w, err, "minting",
-		"keys that already exist are still being served; only new subjects are refused", nil) {
+	if s.writeReplicationPaused(w, err, "minting and retention holds are",
+		"keys that already exist are still being served; only new subjects, and loads naming a "+
+			"retention class, are refused", nil) {
 		return
 	}
 	s.log.Error("key request failed", "error", err)
@@ -247,7 +248,7 @@ func (s *server) writeReplicationPaused(w http.ResponseWriter, err error, what, 
 	}
 	s.m.refused.With("replication").Inc()
 	body := map[string]any{
-		"error":  what + " is paused: synchronous replication is not being enforced",
+		"error":  what + " paused: synchronous replication is not being enforced",
 		"detail": err.Error(),
 		"note":   note,
 	}

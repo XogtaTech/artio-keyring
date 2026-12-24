@@ -165,7 +165,7 @@ func main() {
 		"retention classes as name:days, comma separated; the obligations are the "+
 			"estate's, and an attestation is only as truthful as the schedule it was given")
 	skipRepGate := flag.String("skip-replication-gate", "",
-		"reason for minting, erasing, purging and rotating without a synchronous standby; additionally requires "+
+		"reason for minting, and making the other writes that need one, without a synchronous standby; additionally requires "+
 			AckEnvName+" and is time-boxed by -skip-replication-gate-for")
 	skipFor := flag.Duration("skip-replication-gate-for", time.Hour,
 		"how long the skip lasts before those writes pause again (max 12h)")
@@ -354,7 +354,7 @@ func main() {
 						warnf("still minting unreplicated; %s left of the window",
 							remaining.Round(time.Minute))
 					} else {
-						infof("the unreplicated window has closed; minting, erasure, purges and rotation are paused " +
+						infof("the unreplicated window has closed; minting, erasure, purges, rotation, links, retention holds and investigations are paused " +
 							"until a standby returns")
 						return
 					}
@@ -362,7 +362,7 @@ func main() {
 			}
 		}()
 	} else {
-		infof("minting, erasure, purges and rotation are PAUSED until a standby returns: %s", status.Explain())
+		infof("minting, erasure, purges, rotation, links, retention holds and investigations are PAUSED until a standby returns: %s", status.Explain())
 	}
 
 	if gs, err := store.GateState(ctx); err == nil && gs.HasEverEnforced {

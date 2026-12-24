@@ -166,13 +166,19 @@ type Investigation struct {
 	DEK       []byte
 	ExpiresAt time.Time
 	ReadAt    time.Time
+
+	// ConfirmedOnStandby is whether the record of this read waited for a
+	// synchronous standby; false only under an authorised skip of the gate.
+	ConfirmedOnStandby bool
 }
 
 // Investigate returns the retained key for a subject under a named authority.
 //
 // The record is written in the same transaction that returns the key, and
 // before the caller can do anything with it. An investigation whose audit
-// entry depends on the caller remembering to write one is not audited.
+// entry depends on the caller remembering to write one is not audited. Nor is
+// one whose entry a failover can lose, so without a synchronous standby the
+// read is refused with ErrReplicationNotEnforced and the key is never opened.
 func (s *Store) Investigate(ctx context.Context, subject, authority, reference string) (*Investigation, error) {
 	// Before anything is read: a read-only vault holds no restricted KEK, and
 	// could not record the read if it did.
@@ -216,6 +222,10 @@ func (s *Store) Investigate(ctx context.Context, subject, authority, reference s
 	}
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: reading retained copy: %w", err)
+	}
+
+	if inv.ConfirmedOnStandby, err = s.durabilityGate(ctx, tx); err != nil {
+		return nil, err
 	}
 
 	// Wrapped under the canonical, because that is the identity the key
@@ -324,7 +334,7 @@ func (s *Store) Purge(ctx context.Context, subject, reason string, early bool) (
 		return nil, nil
 	}
 
-	if _, err := s.destructionGate(ctx, tx); err != nil {
+	if _, err := s.durabilityGate(ctx, tx); err != nil {
 		return nil, err
 	}
 	for _, p := range out {

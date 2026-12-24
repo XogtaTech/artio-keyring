@@ -369,6 +369,7 @@ func cmdLink(c *client, args []string) int {
 	}
 	if code != http.StatusOK {
 		fmt.Fprintf(os.Stderr, "link refused (%d): %v\n", code, body["error"])
+		explainPaused(code, body)
 		return 1
 	}
 
@@ -565,6 +566,7 @@ func cmdInvestigate(c *client, args []string) int {
 	}
 	if code != http.StatusOK {
 		fmt.Fprintf(os.Stderr, "investigation refused (%d): %v\n", code, body["error"])
+		explainPaused(code, body)
 		return 1
 	}
 

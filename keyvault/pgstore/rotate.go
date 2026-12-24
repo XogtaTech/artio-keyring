@@ -207,7 +207,7 @@ func (s *Store) rotateBatch(ctx context.Context, from, batch int) (int, error) {
 	// A finished rotation is what allows the old KEK to be destroyed. A
 	// re-wrap lost to a failover after that would leave rows only the old KEK
 	// opens, so each batch must reach the standby as a mint must.
-	if _, err := s.destructionGate(ctx, tx); err != nil {
+	if _, err := s.durabilityGate(ctx, tx); err != nil {
 		return 0, err
 	}
 

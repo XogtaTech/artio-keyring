@@ -32,7 +32,10 @@ func TestAReplicationRefusalIsRetryable(t *testing.T) {
 	for _, c := range []struct{ path, body, wants, note string }{
 		{"/v1/erase", `{"subject":"a:1","reason":"DSR-1"}`, "erasure is paused", "nothing was destroyed"},
 		{"/v1/purge", `{"subject":"a:1","reason":"vacated","early":true}`, "purging is paused", "nothing was purged"},
-		{"/v1/encrypt", `{"dataset":"d","subjects":["b:2"],"values":["x"]}`, "minting is paused", "already exist"},
+		{"/v1/encrypt", `{"dataset":"d","subjects":["b:2"],"values":["x"]}`, "retention holds are paused", "already exist"},
+		{"/v1/encrypt", `{"dataset":"d","subjects":["a:1"],"values":["x"],"retention_class":"aml"}`, "retention holds are paused", "retention class"},
+		{"/v1/link", `{"subject":"a:1","master":"MC:1","authority":"MDM","reference":"M-1"}`, "linking is paused", "nothing was linked"},
+		{"/v1/investigate", `{"subject":"a:1","authority":"FIU","reference":"SAR-1"}`, "investigation is paused", "the key was not read"},
 	} {
 		r := httptest.NewRequest("POST", c.path, strings.NewReader(c.body))
 		r.Header.Set("authorization", testToken)
@@ -41,6 +44,9 @@ func TestAReplicationRefusalIsRetryable(t *testing.T) {
 		h.ServeHTTP(w, r)
 		if w.Code != http.StatusServiceUnavailable || w.Header().Get("retry-after") == "" {
 			t.Errorf("%s: %d, retry-after %q, want 503 with one; %s", c.path, w.Code, w.Header().Get("retry-after"), w.Body)
+		}
+		if strings.Contains(w.Body.String(), `"key"`) {
+			t.Errorf("%s: a refusal carries a key", c.path)
 		}
 		var out map[string]any
 		_ = json.Unmarshal(w.Body.Bytes(), &out)

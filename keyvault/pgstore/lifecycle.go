@@ -18,6 +18,10 @@ var ErrLinkRefused = errors.New("pgstore: link refused")
 // Existing ciphertext is not rewritten. New data mints under the master's key,
 // and an erasure destroys every key in the group — which is what makes a late
 // association survivable without re-encrypting anything that already landed.
+//
+// Refused with ErrReplicationNotEnforced unless the commit will wait for a
+// synchronous standby: an erasure after a failover that lost the link would
+// destroy part of a person's keys and attest to all of them.
 func (s *Store) Link(ctx context.Context, subject, master, authority, reference string) ([]string, error) {
 	if err := s.refuseWrite("linking identities"); err != nil {
 		return nil, err
@@ -83,6 +87,11 @@ func (s *Store) Link(ctx context.Context, subject, master, authority, reference 
 		INSERT INTO identity_link (subject_id, master_id, authority, reference)
 		VALUES ($1, $2, $3, $4)`, subject, master, authority, reference); err != nil {
 		return nil, fmt.Errorf("pgstore: recording link: %w", err)
+	}
+	// After the updates, which are where a link waits for other requests' row
+	// locks. A refusal rolls them back.
+	if _, err := s.durabilityGate(ctx, tx); err != nil {
+		return nil, err
 	}
 
 	group, err := groupOf(ctx, tx, master)
@@ -242,7 +251,7 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 		return nil, fmt.Errorf("pgstore: locking group: %w", err)
 	}
 
-	confirmed, err := s.destructionGate(ctx, tx)
+	confirmed, err := s.durabilityGate(ctx, tx)
 	if err != nil {
 		return nil, err
 	}

@@ -29,6 +29,14 @@ func TestAPausedVaultLeavesNoEvidence(t *testing.T) {
 		"sweep": func(dir string) int {
 			return cmdSweep(c, []string{"-reason", "scheduled", "-evidence-dir", dir})
 		},
+		"link": func(dir string) int {
+			return cmdLink(c, []string{"-subject", "a:1", "-master", "MC:1", "-authority", "MDM",
+				"-reference", "M-1", "-evidence-dir", dir})
+		},
+		"investigate": func(dir string) int {
+			return cmdInvestigate(c, []string{"-subject", "a:1", "-authority", "FIU",
+				"-reference", "SAR-1", "-evidence-dir", dir})
+		},
 		"rotate": func(string) int {
 			return cmdRotate(c, []string{"-from", "1", "-authorization", authFile(t)})
 		},

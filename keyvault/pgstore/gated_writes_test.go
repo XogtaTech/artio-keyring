@@ -8,15 +8,16 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Destroying a key is gated on synchronous replication as minting one is. A
-// purge and a rotation batch are gated for the same reason: each destroys or
-// replaces key material that a failover could otherwise bring back.
+// The writes a failover must not lose are gated on synchronous replication as
+// minting is: durabilityGate says what losing each would mean.
 //
 // Two groups. The tests against ARTIO_KEYRING_TEST_DSN (a single node, so
 // there is never a standby) cover the refusal, the skip and the pool. The
@@ -34,13 +35,14 @@ func gated(t *testing.T, s *Store, pool *pgxpool.Pool) *Store {
 	return g
 }
 
-// contents is every row an erasure, a purge or a rotation can change, so
+// contents is every row a gated operation can change, so
 // "nothing changed" is a comparison and not a list of things to remember.
 func contents(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
 	var out strings.Builder
 	for _, table := range []string{
 		"subject", "retained_copy", "erasure_event", "purge_event", "rotation_event", "vault_state",
+		"identity_link", "investigation_event", "dataset_sighting",
 	} {
 		var rows string
 		if err := pool.QueryRow(context.Background(),
@@ -52,9 +54,9 @@ func contents(t *testing.T, pool *pgxpool.Pool) string {
 	return out.String()
 }
 
-// destructive is every gated operation, each with something to do: seed gives
+// gatedWrites is every gated operation, each with something to do: seed gives
 // customer:1 a key on version 1 and an expired retained copy.
-var destructive = []struct {
+var gatedWrites = []struct {
 	name string
 	run  func(context.Context, *Store) error
 }{
@@ -77,6 +79,21 @@ var destructive = []struct {
 		_, err := s.Rotate(ctx, 1, approved(1, 2), 10, 0, nil)
 		return err
 	}},
+	{"link", func(ctx context.Context, s *Store) error {
+		_, err := s.Link(ctx, "customer:1", "MC:1", "MDM", "M-1")
+		return err
+	}},
+	{"hold", func(ctx context.Context, s *Store) error {
+		_, err := s.KeysWithRetention(ctx, "d", "brief", []string{"customer:1"})
+		return err
+	}},
+	{"investigate", func(ctx context.Context, s *Store) error {
+		inv, err := s.Investigate(ctx, "customer:1", "FIU", "SAR-1")
+		if err != nil && inv != nil {
+			return errors.New("a key came back with the error")
+		}
+		return err
+	}},
 }
 
 func seed(t *testing.T, s *Store, pool *pgxpool.Pool) {
@@ -93,8 +110,8 @@ func seed(t *testing.T, s *Store, pool *pgxpool.Pool) {
 	grow(t, s, 2)
 }
 
-func TestDestructionIsRefusedWithoutAStandby(t *testing.T) {
-	for _, op := range destructive {
+func TestGatedWritesAreRefusedWithoutAStandby(t *testing.T) {
+	for _, op := range gatedWrites {
 		t.Run(op.name, func(t *testing.T) {
 			s, pool := testStore(t)
 			ctx := context.Background()
@@ -126,7 +143,7 @@ func TestDestructionIsRefusedWithoutAStandby(t *testing.T) {
 
 // What has nothing to destroy keeps its own answer rather than reporting a
 // replication outage that is not what is wrong.
-func TestRefusalsThatDestroyNothingAreNotGated(t *testing.T) {
+func TestRefusalsThatWriteNothingAreNotGated(t *testing.T) {
 	s, pool := testStore(t)
 	ctx := context.Background()
 	s.classes = Classes{"aml": 2555}
@@ -140,6 +157,9 @@ func TestRefusalsThatDestroyNothingAreNotGated(t *testing.T) {
 	}
 	if _, err := g.Purge(ctx, "customer:1", "sweep", false); !errors.Is(err, ErrHoldLive) {
 		t.Errorf("live hold: %v, want ErrHoldLive", err)
+	}
+	if _, err := g.Investigate(ctx, "nobody:1", "FIU", "SAR-1"); !errors.Is(err, ErrNoRetainedCopy) {
+		t.Errorf("no retained copy: %v, want ErrNoRetainedCopy", err)
 	}
 	if got, err := g.Purge(ctx, "", "sweep", false); err != nil || len(got) != 0 {
 		t.Errorf("a sweep with nothing due: %v, %v", got, err)
@@ -178,9 +198,9 @@ func TestErasureFollowsTheSameSkip(t *testing.T) {
 
 // The gate runs on the transaction that does the destroying. A second pooled
 // connection would never come here: the pool has one.
-func TestDestructionNeedsOneConnection(t *testing.T) {
+func TestGatedWritesNeedOneConnection(t *testing.T) {
 	for _, mode := range []string{"skipped", "gated"} {
-		for _, op := range destructive {
+		for _, op := range gatedWrites {
 			t.Run(op.name+"/"+mode, func(t *testing.T) {
 				s := oneConnStore(t, 1, true)
 				seed(t, s, s.pool)
@@ -198,10 +218,10 @@ func TestDestructionNeedsOneConnection(t *testing.T) {
 	}
 }
 
-// eraseAndMint runs many more erasures and mints than the pool has
-// connections, some of the erasures on the same subject, and requires every
+// manyWrites runs many more erasures, mints, links, holds and investigations
+// than the pool has connections, some on the same subject, and requires every
 // one to finish.
-func eraseAndMint(t *testing.T, s *Store) {
+func manyWrites(t *testing.T, s *Store) {
 	t.Helper()
 	const callers = 48
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -211,10 +231,29 @@ func eraseAndMint(t *testing.T, s *Store) {
 			t.Fatal(err)
 		}
 	}
+	s.classes = Classes{"brief": 1}
+	if _, err := s.KeysWithRetention(ctx, "d", "brief", []string{"held:1"}); err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
-	errs := make(chan error, callers*2)
+	errs := make(chan error, callers*5)
 	for i := 0; i < callers; i++ {
-		wg.Add(2)
+		wg.Add(5)
+		go func() {
+			defer wg.Done()
+			_, err := s.Link(ctx, fmt.Sprintf("alias:%d", i), fmt.Sprintf("MC:%d", i), "MDM", "M-1")
+			errs <- err
+		}()
+		go func() {
+			defer wg.Done()
+			_, err := s.KeysWithRetention(ctx, "d", "brief", []string{"held:1"})
+			errs <- err
+		}()
+		go func() {
+			defer wg.Done()
+			_, err := s.Investigate(ctx, "held:1", "FIU", "SAR-1")
+			errs <- err
+		}()
 		go func() {
 			defer wg.Done()
 			_, err := s.Shred(ctx, fmt.Sprintf("s:%d", i%(callers/2)), "DSR")
@@ -230,13 +269,13 @@ func eraseAndMint(t *testing.T, s *Store) {
 	close(errs)
 	for err := range errs {
 		if err != nil {
-			t.Fatalf("concurrent erase and mint: %v", err)
+			t.Fatalf("concurrent gated writes: %v", err)
 		}
 	}
 }
 
-func TestEraseManyCallersSmallPool(t *testing.T) {
-	eraseAndMint(t, oneConnStore(t, 4, true))
+func TestGatedWritesManyCallersSmallPool(t *testing.T) {
+	manyWrites(t, oneConnStore(t, 4, true))
 }
 
 // drStore is a gated store on a primary with a standby in sync, and the
@@ -282,8 +321,8 @@ func waitForDR(t *testing.T, what string, ok func() bool) {
 
 // With a standby in sync every operation goes through, and an erasure's
 // tombstone is on the standby.
-func TestDRDestructionWithASynchronousStandby(t *testing.T) {
-	for _, op := range destructive {
+func TestDRGatedWritesWithASynchronousStandby(t *testing.T) {
+	for _, op := range gatedWrites {
 		t.Run(op.name, func(t *testing.T) {
 			s, pool, _ := drStore(t)
 			seed(t, s, pool)
@@ -325,8 +364,8 @@ func TestDRDestructionWithASynchronousStandby(t *testing.T) {
 
 // A standby that is connected but asynchronous confirms nothing, so nothing is
 // destroyed until it is synchronous again.
-func TestDRDestructionIsRefusedWithAnAsyncStandby(t *testing.T) {
-	for _, op := range destructive {
+func TestDRGatedWritesAreRefusedWithAnAsyncStandby(t *testing.T) {
+	for _, op := range gatedWrites {
 		t.Run(op.name, func(t *testing.T) {
 			s, pool, standbyNames := drStore(t)
 			// Were the gate missing, the commit would wait for ever for the
@@ -369,7 +408,7 @@ func TestDRSessionCannotLowerSynchronousCommit(t *testing.T) {
 		}
 		w := gated(t, s, weak)
 		before := contents(t, pool)
-		for _, op := range destructive {
+		for _, op := range gatedWrites {
 			if err := op.run(ctx, w); !errors.Is(err, ErrReplicationNotEnforced) {
 				t.Errorf("%s with synchronous_commit=%s: err = %v, want ErrReplicationNotEnforced", op.name, level, err)
 			}
@@ -422,7 +461,7 @@ func TestDREraseStopsWithTheStandbyAndResumesWithIt(t *testing.T) {
 }
 
 // The gate unskipped, so the first mints also race to engage the ratchet.
-func TestDREraseManyCallersSmallPool(t *testing.T) {
+func TestDRGatedWritesManyCallersSmallPool(t *testing.T) {
 	s, pool, _ := drStore(t)
 	cfg := pool.Config()
 	cfg.MaxConns, cfg.MinConns = 4, 0
@@ -431,5 +470,133 @@ func TestDREraseManyCallersSmallPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer small.Close()
-	eraseAndMint(t, gated(t, s, small))
+	manyWrites(t, gated(t, s, small))
+}
+
+// statusReads counts reads of the replication status.
+type statusReads struct{ n atomic.Int64 }
+
+func (c *statusReads) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(d.SQL, "pg_stat_replication") {
+		c.n.Add(1)
+	}
+	return ctx
+}
+func (c *statusReads) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// The load path checks once per transaction, whatever the batch writes, and
+// not at all for known subjects with no retention class: also when a subject
+// is linked, because recording an alias restates a link already committed.
+func TestTheLoadPathChecksReplicationAtMostOnce(t *testing.T) {
+	base, pool := testStore(t)
+	ctx := context.Background()
+	reads := &statusReads{}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = reads
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer traced.Close()
+	s, err := New(Options{Pool: traced, Operational: base.op, Restricted: base.restricted,
+		Classes: Classes{"brief": 1}, SkipRepGate: true, SkipRepReason: "single-node test database"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Link(ctx, "a:1", "MC:1", "MDM", "M-1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, class string
+		subjects    []string
+		want        int64
+	}{
+		{"mint", "", []string{"a:1", "b:1"}, 1},
+		{"known, one of them linked", "", []string{"a:1", "b:1"}, 0},
+		{"hold on known subjects", "brief", []string{"a:1", "b:1"}, 1},
+		{"mint and hold together", "brief", []string{"b:1", "c:1"}, 1},
+	} {
+		reads.n.Store(0)
+		if _, err := s.KeysWithRetention(ctx, "d", tc.class, tc.subjects); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := reads.n.Load(); got != tc.want {
+			t.Errorf("%s: read the replication status %d times, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A load of known subjects stops without a standby only when it names a
+// retention class.
+func TestAKnownSubjectResolvesWithoutAStandby(t *testing.T) {
+	base, pool := testStore(t)
+	ctx := context.Background()
+	base.classes = Classes{"brief": 1}
+	if _, err := base.Link(ctx, "a:1", "MC:1", "MDM", "M-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := base.Keys(ctx, "d", []string{"a:1"}); err != nil {
+		t.Fatal(err)
+	}
+	g := gated(t, base, pool)
+	if _, err := g.Keys(ctx, "another dataset", []string{"a:1"}); err != nil {
+		t.Errorf("a known, linked subject was refused: %v", err)
+	}
+	if _, err := g.KeysWithRetention(ctx, "d", "brief", []string{"a:1"}); !errors.Is(err, ErrReplicationNotEnforced) {
+		t.Errorf("hold: err = %v, want ErrReplicationNotEnforced", err)
+	}
+}
+
+// Under a skip whose status read fails, nothing is recorded as replicated: the
+// key is marked, and the attestation and the record of a read say no standby
+// confirmed them. The view shadows pg_stat_replication with one the query
+// cannot run on, so a real statement fails inside the transaction, which must
+// still commit.
+func TestAnUnreadableStatusIsNeverConfirmed(t *testing.T) {
+	base, pool := testStore(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `CREATE VIEW pg_stat_replication AS SELECT 1 AS nothing_useful`); err != nil {
+		t.Fatal(err)
+	}
+	cfg := pool.Config()
+	cfg.ConnConfig.RuntimeParams["search_path"] += ", pg_catalog"
+	blind, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blind.Close()
+	s, err := New(Options{Pool: blind, Operational: base.op, Restricted: base.restricted,
+		Classes: Classes{"brief": 1}, SkipRepGate: true, SkipRepReason: "single-node test database"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReplicationStatus(ctx); err == nil {
+		t.Fatal("the status is readable; this test proves nothing")
+	}
+
+	if _, err := s.KeysWithRetention(ctx, "d", "brief", []string{"a:1"}); err != nil {
+		t.Fatal(err)
+	}
+	var marked bool
+	if err := pool.QueryRow(ctx,
+		`SELECT minted_unreplicated FROM subject WHERE subject_id = 'a:1'`).Scan(&marked); err != nil {
+		t.Fatal(err)
+	}
+	if !marked {
+		t.Error("a key minted with the replication status unknown is not marked unreplicated")
+	}
+	inv, err := s.Investigate(ctx, "a:1", "FIU", "SAR-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.ConfirmedOnStandby {
+		t.Error("the record of a read claims a standby confirmed it; the status was unknown")
+	}
+	att, err := s.Shred(ctx, "a:1", "DSR-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if att.ConfirmedOnStandby {
+		t.Error("the attestation claims a standby confirmed it; the status was unknown")
+	}
 }
