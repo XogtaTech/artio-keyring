@@ -63,7 +63,7 @@ kms_start() {
   for g in "$W"/*.policy; do
     who=$(basename "$g" .policy)
     v policy write "$who" - < "$g" >/dev/null
-    v write "auth/approle/role/$who" token_policies="$who" token_ttl=5m >/dev/null
+    v write "auth/approle/role/$who" token_policies="$who" token_ttl=10s >/dev/null
     v write -f -field=secret_id "auth/approle/role/$who/secret-id" > "$W/$who.secret-id"
     cat > "$W/$who.env" <<ENV
 VAULT_ADDR=https://127.0.0.1:$VAULT_PORT

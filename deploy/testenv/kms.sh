@@ -9,8 +9,8 @@
 # First the provider's conformance suite (kms/kmstest). Then, through the daemon
 # on the primary and a read-only one on the standby, what no provider changes: a
 # vault whose KEKs are hex files moves to the KMS without a row changing,
-# refuses every wrong file, keeps serving while the KMS is down but does not
-# start, wraps again after the KMS key rolls over, rotates its KEK, and fails
+# refuses every wrong file, does all its work while the KMS is down but does
+# not start, wraps again after the KMS key rolls over, rotates its KEK, and fails
 # over. The failover promotes the standby, so `make dr-up` again afterwards.
 #
 # KMS=<name> picks kms/testenv/<name>.sh, which holds all that is particular to a
@@ -84,6 +84,7 @@ ready() {
   for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:$1/readyz" >/dev/null && return; sleep 0.5; done
   die "the daemon on :$1 is not ready"
 }
+ready_or_not() { for _ in $(seq 1 30); do curl -sf "http://127.0.0.1:$1/readyz" >/dev/null && return; sleep 0.5; done; }
 refuses() { # refuses <what the log must say> <command>...: it must exit, not serve
   local want=$1 log="$W/$2.log" pid; shift
   ("$@") & pid=$!
@@ -94,6 +95,8 @@ refuses() { # refuses <what the log must say> <command>...: it must exit, not se
   echo "   refused: $want"
 }
 post() { curl -sf "http://127.0.0.1:$1$2" -H "authorization: Bearer $(cat "$W/token")" \
+  -H "x-restricted-capability: $(cat "$W/capability")" -H 'content-type: application/json' -d "$3"; }
+status() { curl -s -o "$W/answer" -w '%{http_code}' "http://127.0.0.1:$1$2" -H "authorization: Bearer $(cat "$W/token")" \
   -H "x-restricted-capability: $(cat "$W/capability")" -H 'content-type: application/json' -d "$3"; }
 seal() { post "$API" /v1/encrypt "{\"dataset\":\"d\",\"subjects\":[\"$1\"],\"values\":[\"$2\"]${3:-}}" | sed -n 's/.*"values":\["\([^"]*\)".*/\1/p'; }
 opens() { post "$1" /v1/decrypt "{\"subjects\":[\"$2\"],\"values\":[\"$3\"]}" | grep -qF "\"$4\"" || die "$2 did not open on :$1"; }
@@ -128,16 +131,36 @@ grep '"msg":"key custody"' "$W/primary.log" | grep -c '"outcome":"ok"' | grep -q
 kms_audited "$W/primary.log"
 echo "   both open what was written before; no wrapped subject key changed; each unwrap is on the daemon's log and the KMS's"
 
-say "the KMS down: the running daemons serve, a restart refuses"
+say "the KMS down for longer than a login to it lasts"
 kms_pause
+asked=$(grep -c '"msg":"key custody"' "$W/primary.log")
+sleep 12 # the Vault login's token lives ten seconds
 opens "$API" customer:1 "$A" "before the move"
 C=$(seal customer:3 "while the KMS is down")
-opens "$API_STANDBY" customer:1 "$A" "before the move"
 opens "$API" customer:3 "$C" "while the KMS is down"
-echo "   both daemons still serve, and the primary still mints"
+D=$(seal customer:4 "held, then erased" ',"retention_class":"aml"')
+"$W/artio-keyring" erase -subject customer:4 -reason test -evidence-dir "$W/evidence" >/dev/null || die "erasing during the outage"
+gone="{\"subjects\":[\"customer:4\"],\"values\":[\"$D\"]}"
+[ "$(status "$API" /v1/decrypt "$gone")" = 410 ] || die "an erased subject still opens"
+"$W/artio-keyring" investigate -subject customer:4 -authority FIU -reference T-1 -evidence-dir "$W/evidence" >/dev/null || die "investigating during the outage"
+opens "$API_STANDBY" customer:1 "$A" "before the move"
+[ "$(grep -c '"msg":"key custody"' "$W/primary.log")" = "$asked" ] || die "the primary asked the KMS for something"
+grep -q "did not answer" "$W/primary.log" "$W/standby.log" && die "a daemon tried the KMS"
+echo "   the primary resolves, mints, retains, erases and investigates, and the standby resolves; neither asks the KMS for anything"
 stop
 refuses "opening the operational KEK version 1" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
+supervised() { # as systemd runs it: Restart=on-failure, RestartSec=5s
+  trap 'kill "$child" 2>/dev/null; exit' TERM
+  while :; do date +%s >> "$W/starts"; (primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}") & child=$!; wait "$child" && return; sleep 5; done
+}
+supervised & PIDS+=($!)
+until [ "$(wc -l < "$W/starts" 2>/dev/null || echo 0)" -ge 2 ]; do sleep 1; done
 kms_resume
+for _ in $(seq 1 4); do curl -sf "http://127.0.0.1:$API/readyz" >/dev/null && break; ready_or_not "$API"; done
+opens "$API" customer:1 "$A" "before the move"
+awk 'NR > 4 && $1 - t[NR % 4] < 10 { exit 1 } { t[NR % 4] = $1 }' "$W/starts" || die "five starts in ten seconds: systemd gives up"
+echo "   a daemon started during it tries for 45 seconds, exits, and is started again; it is up without anyone once the KMS is back"
+stop; pkill -f "$W/artio-keyringd" || true
 
 say "wrong files"
 OP="$W/kek1"; refuses "not a wrapped key" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
@@ -191,16 +214,30 @@ opens "$API" customer:3 "$C" "while the KMS is down"
 echo "   everything opens with the operational KEK version 1 gone"
 
 
-say "a failover"
+say "a failover while the KMS is down"
 stop
+(primary 2 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
 (standby 2 "${CUSTODY[@]}") & PIDS+=($!); ready "$API_STANDBY"
+kms_pause
 docker stop -t 5 "$PRIMARY" >/dev/null
 docker exec "$STANDBY" psql -U postgres -Atc 'SELECT pg_promote()' | grep -qx t || die "the standby was not promoted"
+new='{"dataset":"d","subjects":["customer:9"],"values":["x"]}'
+# The read-only daemon goes on as it was.
 opens "$API_STANDBY" customer:1 "$A" "before the move"
-stop
-echo "   the read-only daemon serves through it"
-refuses "ARTIO_KEYRING_KEK_RESTRICTED" standby 2 "${CUSTODY[@]}"
+[ "$(status "$API_STANDBY" /v1/encrypt "$new")" = 403 ] || die "a read-only daemon minted: $(cat "$W/answer")"
+echo "   the read-only daemon still resolves; asked for a new key it says: $(sed -n 's/.*"error":"\([^"]*\)".*/\1/p' "$W/answer" | cut -c1-120)"
+# The primary's daemon follows its database, with the KEKs it holds.
 dsn "$PORT_STANDBY" > "$W/dsn"
+kill -HUP "$(pgrep -f "$W/artio-keyringd -addr 127.0.0.1:$API " | head -1)"
+for _ in $(seq 1 60); do grep -q 'SIGHUP: on the database' "$W/primary.log" && break; sleep 0.5; done
+opens "$API" customer:1 "$A" "before the move"
+opens "$API" customer:3 "$C" "while the KMS is down"
+[ "$(status "$API" /v1/encrypt "$new")/$(grep -c standby "$W/answer")" = 503/1 ] || die "minting with no standby: $(cat "$W/answer")"
+echo "   the primary's follows to the promoted database on SIGHUP and resolves; new keys wait for a standby, as after any failover, and not for the KMS"
+stop
+refuses "opening the operational KEK version 2" primary 2 "${CUSTODY[@]}" "${RESTRICTED[@]}"
+kms_resume
+refuses "ARTIO_KEYRING_KEK_RESTRICTED" standby 2 "${CUSTODY[@]}"
 AS=standby; refuses "$KMS_DENIED" primary 2 "${CUSTODY[@]}" "${RESTRICTED[@]}"; AS=primary
 (primary 2 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
 opens "$API" customer:1 "$A" "before the move"

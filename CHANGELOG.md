@@ -25,6 +25,9 @@ Earlier releases are described on the GitHub releases page.
   again after the KMS key has rolled over.
 - `-kek-custody ranger-kms`: the KEKs in Ranger KMS, the key server of a Cloudera
   estate, with Kerberos.
+- `SIGHUP` makes `artio-keyringd` read its DSN file again and move to the
+  database it names, once that one shows this vault's id and, for a primary, is
+  promoted. A failover then needs no restart, and so nothing that holds the KEKs.
 - Module `artio-keyring/kms`: what fetches a data key from a KMS, one provider
   for each, apart from what uses it, and a conformance suite for providers.
 

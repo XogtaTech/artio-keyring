@@ -129,10 +129,33 @@ cache then warm. "Equality" is the plain `dek_version = $1 LIMIT 5`:
 |---|---|
 | At start, the KMS does not answer: a transport error, a throttle or a 5xx | The request is tried up to three times more, after 1, 2 and 4 seconds, with 15 seconds for a try and **45 seconds for the whole start**. Then the daemon logs why and exits, and the supervisor restarts it |
 | At start, the KMS refuses, its certificate does not verify, or the KEK is for something else | The daemon logs why and exits at once. There is never a fallback to a file |
-| While running, the KMS is down | Nothing. Subjects are minted, read and erased as before; the KMS is not called again |
-| A restart, or a failover that starts a daemon, during an outage | It waits for the KMS. **A KMS outage and a restart together are an outage of the vault**, so the KMS has to be as available as the vault, in each site |
+| While running, the KMS is down | Nothing. Every operation goes on, for however long; the KMS is not called again |
+| The database fails over during an outage | The primary's daemon moves to the promoted database on `SIGHUP`, with the KEKs it holds. A read-only daemon goes on resolving |
+| A restart during an outage | It waits for the KMS and starts by itself when the KMS is back. Until then that daemon serves nothing, so do not restart one to follow a failover |
 | The KMS key is disabled | Running daemons keep their KEK; the next start fails. To cut access now, stop the daemons too |
 | The KMS key is deleted or lost | No KEK opens again, and once the last daemon stops neither does any subject's data |
+
+**Open: the primary's host is lost during a KMS outage.** What is left is the
+read-only daemon at the other site. After its database is promoted it goes on
+resolving and refuses the rest with a 403, because it was started read-only and
+has no restricted KEK. To become the primary it has to be restarted with the
+primary's settings, which waits for the KMS. So new subjects and erasures wait
+too. Three ways to answer that:
+
+1. *As it is.* Reads survive, writes wait for the KMS.
+2. *The read-only daemon takes the primary's role on an operator's `SIGHUP`, once
+   its database is promoted, without the restricted KEK.* Its operational KEK is
+   all that resolving, minting, erasing, linking and purging need. A load that
+   names a retention class and an investigation are refused with a 503 that says
+   why, until the daemon is restarted with the primary's settings. An erasure
+   cannot skip a retained copy: the copy is made when the class is named, before
+   the data is encrypted, so a refused load leaves nothing to retain.
+3. *The other site holds the restricted KEK wrapped, and an identity that may
+   open it, used only after a promotion.* It heals by itself, and the read-only
+   site can then always open the restricted KEK, which is what it must not.
+
+The second is recommended. It changes what a read-only vault may become, so it
+is the owner's decision and is not built.
 
 Offline escrow of a KEK in the clear would cover the last row and reopen the
 gap this closes. It is the estate's decision; the product does not make copies.
