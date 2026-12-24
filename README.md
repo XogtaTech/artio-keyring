@@ -134,6 +134,10 @@ in `PGPASSWORD`.
 The operator CLI `artio-keyring` reads `ARTIO_KEYRING_URI`, and reads
 `ARTIO_KEYRING_API_TOKEN` and `ARTIO_KEYRING_RESTRICTED_CAPABILITY` the same
 way: `_FILE` by default, the plain variable only under the same opt-in.
+`ARTIO_KEYRING_CA` names the CA file it verifies the vault with (the system's
+roots otherwise), and `ARTIO_KEYRING_CLIENT_CERT` and
+`ARTIO_KEYRING_CLIENT_KEY` the certificate and key files it presents, which a
+vault run with `-client-ca` requires.
 
 `ARTIO_KEYRING_URI`, and the Go client's `Endpoint`, are https: plain http is
 refused, except to a loopback address (127.0.0.0/8, `::1`, `localhost`) under

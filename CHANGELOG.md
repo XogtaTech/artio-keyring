@@ -2,6 +2,16 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.6.6
+
+### Fixed
+- `artio-keyring` could not reach a vault that requires client certificates
+  (`-client-ca`), which is how the estate installer runs it: there was no way
+  to give it one, so status, erase, link and rotate all ended in `certificate
+  required`. It reads `ARTIO_KEYRING_CLIENT_CERT` and
+  `ARTIO_KEYRING_CLIENT_KEY`, and `ARTIO_KEYRING_CA` for the CA to verify the
+  vault with, the names artio-extract uses. With none set nothing changes.
+
 ## v1.6.5
 
 ### Fixed
