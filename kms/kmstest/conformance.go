@@ -243,15 +243,15 @@ func Run(t *testing.T, f Fixture) {
 			var said strings.Builder
 			_ = r.Header.Write(&said)
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = io.WriteString(w, echo(said.String()+string(body)))
+			_, _ = io.Copy(w, strings.NewReader(echo(said.String()+string(body))))
 		},
 		"oversized": func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, `{"pad":"`+strings.Repeat("x", 2<<20)+`"}`)
+			_, _ = io.Copy(w, strings.NewReader(`{"pad":"`+strings.Repeat("x", 2<<20)+`"}`))
 		},
-		"not JSON":   func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "<html>sign in</html>") },
+		"not JSON":   func(w http.ResponseWriter, _ *http.Request) { _, _ = io.Copy(w, strings.NewReader("<html>sign in</html>")) },
 		"empty":      func(http.ResponseWriter, *http.Request) {},
-		"no fields":  func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{}`) },
-		"wrong type": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `[{"data":7}]`) },
+		"no fields":  func(w http.ResponseWriter, _ *http.Request) { _, _ = io.Copy(w, strings.NewReader(`{}`)) },
+		"wrong type": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.Copy(w, strings.NewReader(`[{"data":7}]`)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv, ca := server(t, h)
