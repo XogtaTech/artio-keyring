@@ -303,7 +303,7 @@ func TestSweepAppliesErasuresWithoutAnyNotification(t *testing.T) {
 
 	// The sweep is the mechanism the promise rests on: asking the database
 	// directly, with nothing delivered.
-	at, n, err := b.resyncErasures(ctx, b.index.SyncedTo())
+	at, n, err := b.resync(ctx, b.index.SyncedTo())
 	if err != nil {
 		t.Fatal(err)
 	}

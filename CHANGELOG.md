@@ -26,10 +26,24 @@ Earlier releases are described on the GitHub releases page.
 - `SIGHUP` makes `artio-keyringd` read its DSN file again and move to the
   database it names, once that one shows this vault's id and, for a primary, is
   promoted. A failover then needs no restart, and so nothing that holds the KEKs.
+- `artio-keyringd -match-hex-keks` opens every wrapped KEK a vault is configured
+  with and compares each with the hex file it came from, version by version. Its
+  exit status is what the hex files may be destroyed on.
 - Module `artio-keyring/kms`: what fetches a data key from a KMS, one provider
   for each, apart from what uses it, and a conformance suite for providers.
 
 The default is unchanged: hex KEKs in owner-only files.
+
+### Changed
+- A vault on hex KEK files makes the same checks at start: it refuses to serve
+  when a KEK opens none of a sample of the rows recorded under its version, or
+  when a row is recorded under a version above `-kek-version`.
+
+### Fixed
+- A link made while a vault process was not listening for it was not noticed: a
+  dropped connection, or a read-only vault, which hears no notification. New
+  data for that identifier went on under its own key instead of its master's.
+  Each sweep for erasures now looks for links too.
 
 ## v1.6.6
 

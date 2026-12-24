@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 
 	"github.com/xogtatech/artio-keyring/core/secretenv"
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
@@ -144,10 +147,106 @@ func reportKEKChecks(checks []pgstore.KEKCheck) {
 		case !c.Sampled:
 			logger.Warn("kek check: NOT CHECKED, the rows recorded under this version could not be sampled in time; "+
 				"keep any other copy of this KEK until a start has checked it", args...)
+		case c.Opened < c.Rows:
+			logger.Warn("kek check: opens SOME of the rows sampled under this version and not all of them; "+
+				"the others are damaged or under another KEK of the same number: keep any other copy of this KEK", args...)
 		case c.Rows == 0:
 			logger.Info("kek check: no row is recorded under this version", args...)
 		default:
 			logger.Info("kek check: opens rows recorded under this version", args...)
 		}
 	}
+}
+
+// hexTwin is the suffix of the variables that name, for -match-hex-keks, the hex
+// file each KEK file was wrapped from: ARTIO_KEYRING_KEK_HEX_FILE beside
+// ARTIO_KEYRING_KEK_FILE.
+const hexTwin = "_HEX"
+
+// hexEnv reads the twins' variables under the names of the files themselves.
+type hexEnv struct{ secretenv.Env }
+
+func (e hexEnv) Lookup(name string) (string, bool) {
+	n, ok := strings.CutSuffix(name, secretenv.FileSuffix)
+	if !ok {
+		return "", false // a twin is a file
+	}
+	return e.Env.Lookup(n + hexTwin + secretenv.FileSuffix)
+}
+
+// keks collects the KEKs that open makes, by version.
+func keks(into map[int]*subjectkey.KEK, open kekOpener) kekOpener {
+	return func(name string, raw []byte, version int, label string) (*subjectkey.KEK, error) {
+		k, err := open(name, raw, version, label)
+		if err == nil {
+			into[version] = k
+		}
+		return k, err
+	}
+}
+
+// matchHex proves that the wrapped KEKs of a kind are the hex ones: the same
+// versions, no more and no fewer, and under each the same key, shown by one
+// opening what the other sealed. It returns the versions.
+//
+// It is what the hex files are destroyed on. That a daemon runs says what its
+// files held when it started, and not what they hold now.
+func matchHex(env secretenv.Env, name, priorName string, version int, label string, openKEK kekOpener) ([]int, error) {
+	sealed, plain := map[int]*subjectkey.KEK{}, map[int]*subjectkey.KEK{}
+	if _, err := kekSetFrom(env, name, priorName, version, label, keks(sealed, openKEK)); err != nil {
+		return nil, err
+	}
+	if _, err := kekSetFrom(hexEnv{env}, name, priorName, version, label, keks(plain, parseKEK)); err != nil {
+		return nil, fmt.Errorf("the hex %s KEKs: %w", label, err)
+	}
+	var versions []int
+	for v, p := range plain {
+		w := sealed[v]
+		if w == nil {
+			return nil, fmt.Errorf("the hex files hold the %s KEK version %d, and no wrapped file does", label, v)
+		}
+		probe := make([]byte, subjectkey.DEKBytes)
+		if _, err := rand.Read(probe); err != nil {
+			return nil, err
+		}
+		ct, err := p.Wrap("match", probe)
+		if err != nil {
+			return nil, err
+		}
+		if got, err := w.Unwrap("match", ct); err != nil || !bytes.Equal(got, probe) {
+			return nil, fmt.Errorf("the wrapped %s KEK version %d is not the one in the hex file", label, v)
+		}
+		versions = append(versions, v)
+	}
+	for v := range sealed {
+		if plain[v] == nil {
+			return nil, fmt.Errorf("the wrapped files hold the %s KEK version %d, and no hex file does", label, v)
+		}
+	}
+	slices.Sort(versions)
+	return versions, nil
+}
+
+// matchHexKEKs is -match-hex-keks: matchHex for each kind this vault has, on
+// top of checks that found every row they sampled opening.
+func matchHexKEKs(env secretenv.Env, role pgstore.Role, version int, checks []pgstore.KEKCheck, openKEK kekOpener, out io.Writer) error {
+	for _, c := range checks {
+		if !c.Sampled || c.Opened < c.Rows {
+			return fmt.Errorf("the %s KEK version %d is not proved by the rows under it (%d of %d opened)", c.Kind, c.Version, c.Opened, c.Rows)
+		}
+	}
+	kinds := [][3]string{{OperationalKEKEnv, OperationalPriorKEKEnv, "operational"}}
+	if role != pgstore.RoleReadOnly {
+		kinds = append(kinds, [3]string{RestrictedKEKEnv, RestrictedPriorKEKEnv, "restricted"})
+	}
+	for _, k := range kinds {
+		versions, err := matchHex(env, k[0], k[1], version, k[2], openKEK)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(out, "%s: %d wrapped, each the same key as its hex file: versions %v\n", k[2], len(versions), versions); err != nil {
+			return err
+		}
+	}
+	return nil
 }

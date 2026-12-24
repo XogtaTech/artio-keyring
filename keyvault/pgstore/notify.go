@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -38,6 +39,73 @@ func notify(ctx context.Context, tx pgx.Tx, channel, canonical string) error {
 	return nil
 }
 
+// listener is the state of the one Listen a process runs. Its connection is held
+// and not the pool's to replace, so when the pool moves to another server the
+// listener has to be told, or it goes on waiting on the one that was left.
+type listener struct {
+	mu      sync.Mutex
+	running bool
+	end     context.CancelFunc
+	waiting []chan struct{}
+}
+
+// round starts one connection's worth of listening.
+func (l *listener) round(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.running, l.end = true, cancel
+	return ctx, cancel
+}
+
+// attached says this round's connection listens, unless the round has ended.
+func (l *listener) attached(ctx context.Context) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if ctx.Err() == nil {
+		l.release()
+	}
+}
+
+func (l *listener) stopped() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.running = false
+	l.release()
+}
+
+func (l *listener) release() {
+	for _, w := range l.waiting {
+		close(w)
+	}
+	l.waiting = nil
+}
+
+// restart has a running listener leave its connection, and returns once it
+// listens on another.
+func (l *listener) restart(ctx context.Context) error {
+	l.mu.Lock()
+	if !l.running {
+		l.mu.Unlock()
+		return nil
+	}
+	w := make(chan struct{})
+	l.waiting = append(l.waiting, w)
+	l.end()
+	l.mu.Unlock()
+	select {
+	case <-w:
+		return nil
+	case <-ctx.Done():
+	case <-time.After(listenTimeout):
+	}
+	return errors.New("pgstore: not listening for other processes' erasures on the database yet")
+}
+
+// listenTimeout covers a few tries: a promoted server refuses its first
+// connections.
+const listenTimeout = 30 * time.Second
+
 // Listen keeps this process's index in step with erasures and merges made by
 // other vault processes.
 //
@@ -53,20 +121,25 @@ func (s *Store) Listen(ctx context.Context, logger *log.Logger) error {
 	if logger == nil {
 		logger = log.Default()
 	}
+	defer s.listener.stopped()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
 		}
+		// Of its own, so that a restart ends this round and not the listener.
+		ctx, cancel := s.listener.round(ctx)
 		// From where the index is known to be current, which is the moment it
 		// was loaded — not the moment this listener started. A process can
 		// serve from its index for a while before anything listens for it, and
 		// an erasure in that gap is exactly what must not be missed.
 		caughtUp, err := s.listenOnce(ctx, logger, s.index.SyncedTo())
+		restarted := ctx.Err() != nil
+		cancel()
 		if !caughtUp.IsZero() {
 			s.index.AdvanceSync(caughtUp)
 		}
-		if ctx.Err() != nil {
-			return nil
+		if restarted {
+			continue
 		}
 		if err != nil {
 			logger.Printf("listener: %v; reconnecting in 2s", err)
@@ -106,11 +179,12 @@ func (s *Store) listenOnce(ctx context.Context, logger *log.Logger, since time.T
 			"to a standby, so erasures arrive through the periodic sweep alone, "+
 			"every %s", (s.propagationSLA / 24).Round(time.Minute))
 	}
+	s.listener.attached(ctx)
 
 	// Catch up before serving from the index again. This covers the window
 	// between whatever this process last saw and now — on first entry that is
 	// nothing, and after a dropped connection it is everything missed.
-	caughtUp, n, err := s.resyncErasures(ctx, since)
+	caughtUp, n, err := s.resync(ctx, since)
 	s.index.AdvanceSync(caughtUp)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("catching up on erasures: %w", err)
@@ -144,14 +218,13 @@ func (s *Store) listenOnce(ctx context.Context, logger *log.Logger, since time.T
 	sweep := time.NewTicker(interval)
 	defer sweep.Stop()
 
-	sweepDone := make(chan error, 1)
 	go func() {
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-sweep.C:
-				at, n, err := s.resyncErasures(ctx, s.index.SyncedTo())
+				at, n, err := s.resync(ctx, s.index.SyncedTo())
 				if err != nil {
 					logger.Printf("listener: periodic sweep: %v", err)
 					continue
@@ -164,7 +237,6 @@ func (s *Store) listenOnce(ctx context.Context, logger *log.Logger, since time.T
 			}
 		}
 	}()
-	_ = sweepDone
 
 	if !listening {
 		// Nothing to wait for. The sweep goroutine above is the whole
@@ -208,11 +280,30 @@ func (s *Store) listenOnce(ctx context.Context, logger *log.Logger, since time.T
 	}
 }
 
-// resyncErasures tombstones everything erased since a point in time.
-func (s *Store) resyncErasures(ctx context.Context, since time.Time) (time.Time, int, error) {
+// resyncOverlap is how far before the last change it knows of a resync looks.
+// A change is recorded with the time its transaction began, so one can appear
+// that is older than another already seen.
+const resyncOverlap = 10 * time.Minute
+
+// resync applies what was changed since a point in time: tombstones for
+// everything erased, and for every linked group a fresh read. It reports the
+// time of the last erasure, and how many this index did not know.
+func (s *Store) resync(ctx context.Context, since time.Time) (time.Time, int, error) {
+	linked, err := s.pool.Query(ctx, linkedSinceSQL, since.Add(-resyncOverlap))
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	members, err := pgx.CollectRows(linked, pgx.RowTo[string])
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	if len(members) > 0 {
+		s.index.Forget(members)
+	}
+
 	rows, err := s.pool.Query(ctx, `
 		SELECT subject_id, shredded_at FROM subject
-		 WHERE shredded_at IS NOT NULL AND shredded_at > $1`, since)
+		 WHERE shredded_at IS NOT NULL AND shredded_at > $1`, since.Add(-resyncOverlap))
 	if err != nil {
 		return time.Time{}, 0, err
 	}
@@ -236,10 +327,14 @@ func (s *Store) resyncErasures(ctx context.Context, since time.Time) (time.Time,
 	if err := rows.Err(); err != nil {
 		return time.Time{}, 0, err
 	}
+	missed := 0
 	for i, id := range ids {
-		s.index.NoteErased([]string{id}, ats[i])
+		if _, _, _, gone := s.index.Lookup(id); !gone {
+			missed++
+			s.index.NoteErased([]string{id}, ats[i])
+		}
 	}
-	return latest, len(ids), nil
+	return latest, missed, nil
 }
 
 // groupErasure returns every identifier in an erased group, and when.
