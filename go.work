@@ -7,4 +7,5 @@ use (
 	./core
 	./custodian
 	./keyvault
+	./kms
 )

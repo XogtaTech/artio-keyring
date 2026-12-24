@@ -77,7 +77,7 @@ cat <<'GAPS'
   - Postgres. The store's tests run against whatever ARTIO_KEYRING_TEST_DSN
     names and are skipped when it names nothing, so a green run here may
     have checked the in-memory paths alone. CI sets it.
-  - A KMS. The live tests of keyvault/kms skip here; make test-kms runs them
+  - A KMS. The live tests of kms skip here; make test-kms runs them
     and the daemon against a real Vault Transit and an AWS KMS emulator, and
     CI runs that. Nothing runs against AWS itself.
   - Destruction as an operator sees it. That a shredded key is gone from the

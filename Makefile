@@ -9,11 +9,12 @@ TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=dis
 all: fmt vet test
 
 fmt:
-	@gofmt -l -w core keyvault custodian
+	@gofmt -l -w core kms keyvault custodian
 
 vet:
 	@cd core && go vet ./...
 	@cd client && go vet ./...
+	@cd kms && go vet ./...
 	@cd keyvault && go vet ./...
 	@cd custodian && go vet ./...
 
@@ -22,6 +23,7 @@ vet:
 test:
 	@cd core && go test ./... -count=1
 	@cd client && go test ./... -count=1
+	@cd kms && go test ./... -count=1
 	@cd custodian && go build ./...
 	@cd keyvault && ARTIO_KEYRING_TEST_DSN="$(TEST_DSN)" go test ./... -count=1
 
@@ -63,7 +65,8 @@ test-linked:
 	@deploy/testenv/linked.sh
 
 # KEKs kept in a KMS: a real Vault Transit and an AWS KMS emulator in
-# containers, then the daemon with Vault against that pair.
+# containers, then the daemon with Vault against that pair, whose standby it
+# promotes at the end.
 test-kms:
 	@deploy/testenv/kms.sh
 

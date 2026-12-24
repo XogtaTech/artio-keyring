@@ -30,6 +30,7 @@ COPY core/go.mod core/go.sum* core/
 COPY client/go.mod client/go.sum* client/
 COPY custodian/go.mod custodian/go.sum* custodian/
 COPY keyvault/go.mod keyvault/go.sum* keyvault/
+COPY kms/go.mod kms/go.sum* kms/
 RUN go mod download all 2>/dev/null || true
 
 COPY . .
