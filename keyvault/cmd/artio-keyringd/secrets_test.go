@@ -37,7 +37,7 @@ func secretFile(t *testing.T, body string, mode os.FileMode) string {
 
 func versions(t *testing.T, env mapEnv) []int {
 	t.Helper()
-	set, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	set, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational", parseKEK)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestKEKFromEnvIsRemovedFromTheEnvironment(t *testing.T) {
 
 func TestKEKFileReadableByOthersIsRefused(t *testing.T) {
 	env := mapEnv{OperationalKEKEnv + "_FILE": secretFile(t, kek3, 0o644)}
-	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational", parseKEK)
 	if !errors.Is(err, secretenv.ErrPermissions) {
 		t.Fatalf("err = %v, want ErrPermissions", err)
 	}
@@ -78,14 +78,14 @@ func TestKEKFileReadableByOthersIsRefused(t *testing.T) {
 
 func TestKEKInBothPlacesIsRefused(t *testing.T) {
 	env := mapEnv{OperationalKEKEnv: kek3, OperationalKEKEnv + "_FILE": secretFile(t, kek3, 0o400)}
-	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational", parseKEK)
 	if !errors.Is(err, secretenv.ErrBoth) {
 		t.Fatalf("err = %v, want ErrBoth", err)
 	}
 }
 
 func TestKEKMissingNamesBothForms(t *testing.T) {
-	_, err := kekSetFrom(mapEnv{}, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	_, err := kekSetFrom(mapEnv{}, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational", parseKEK)
 	if err == nil || !strings.Contains(err.Error(), OperationalKEKEnv+"_FILE") {
 		t.Fatalf("err = %v, want it to name %s_FILE", err, OperationalKEKEnv)
 	}
@@ -94,7 +94,7 @@ func TestKEKMissingNamesBothForms(t *testing.T) {
 // A malformed prior entry is key material; the error must not echo it.
 func TestMalformedPriorDoesNotEchoTheKey(t *testing.T) {
 	env := mapEnv{OperationalKEKEnv: kek3, OperationalPriorKEKEnv: kek1}
-	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational", parseKEK)
 	if err == nil {
 		t.Fatal("a prior entry without a version was accepted")
 	}
@@ -145,7 +145,7 @@ func TestDefaultRefusesAKEKInTheEnvironment(t *testing.T) {
 		t.Fatal("artio-keyringd starts lenient; strict should be the default")
 	}
 	env := mapEnv{OperationalKEKEnv: kek1}
-	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational", parseKEK)
 	if !errors.Is(err, secretenv.ErrEnvRefused) {
 		t.Fatalf("err = %v, want ErrEnvRefused", err)
 	}
@@ -193,7 +193,7 @@ func TestEnvSecretWarnsOncePerVariable(t *testing.T) {
 func TestStrictModeRefusesAKEKInTheEnvironment(t *testing.T) {
 	strictMode(t)
 	env := mapEnv{OperationalKEKEnv: kek1}
-	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational", parseKEK)
 	if !errors.Is(err, secretenv.ErrEnvRefused) {
 		t.Fatalf("err = %v, want ErrEnvRefused", err)
 	}
@@ -212,7 +212,7 @@ func TestStrictModeRefusesAKEKInTheEnvironment(t *testing.T) {
 func TestStrictModeRefusesBothForms(t *testing.T) {
 	strictMode(t)
 	env := mapEnv{OperationalKEKEnv: kek1, OperationalKEKEnv + "_FILE": secretFile(t, kek1, 0o400)}
-	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	_, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational", parseKEK)
 	if !errors.Is(err, secretenv.ErrBoth) {
 		t.Fatalf("err = %v, want ErrBoth", err)
 	}
@@ -224,7 +224,7 @@ func TestStrictModeReadsFiles(t *testing.T) {
 		OperationalKEKEnv + "_FILE":      secretFile(t, kek3, 0o400),
 		OperationalPriorKEKEnv + "_FILE": secretFile(t, "1:"+kek1, 0o400),
 	}
-	set, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational")
+	set, err := kekSetFrom(env, OperationalKEKEnv, OperationalPriorKEKEnv, 3, "operational", parseKEK)
 	if err != nil {
 		t.Fatal(err)
 	}

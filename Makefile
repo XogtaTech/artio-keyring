@@ -4,7 +4,7 @@ PG      ?= artio-keyring-test-pg
 PGPORT  ?= 5455
 TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=disable
 
-.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked clean
+.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms clean
 
 all: fmt vet test
 
@@ -61,5 +61,10 @@ test-dr:
 # (primary and read-only standby) and the CLI, against that pair.
 test-linked:
 	@deploy/testenv/linked.sh
+
+# KEKs kept in a KMS: a real Vault Transit and an AWS KMS emulator in
+# containers, then the daemon with Vault against that pair.
+test-kms:
+	@deploy/testenv/kms.sh
 
 clean: test-db-down dr-down

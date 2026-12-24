@@ -11,7 +11,7 @@ deployment's responsibility, it says so.
 | Per-subject DEKs (AES-256) | Only ever plaintext inside an `artio-keyringd` request, zeroed after use | Wrapping under the operational KEK |
 | Wrapped DEKs | `subject` rows, the database's WAL and backups, standbys, the mapped index file (`-index`, mode 0600), the process's in-memory delta | The operational KEK; erasure nulls the row and zeroes the index record |
 | Retained copies (retention holds) | `retained_copy` rows wrapped under the restricted KEK | The restricted KEK and the `/v1/investigate` capability |
-| Operational and restricted KEKs | `artio-keyringd` process memory (`mlockall`, no core dumps, not dumpable) on the primary; a read-only vault holds the operational KEK only; the file or variable they were read from | `ARTIO_KEYRING_KEK_FILE`/`_RESTRICTED_FILE` owner-only files (the variables are refused unless `-allow-env-secrets` opts in, and warned about when it does) |
+| Operational and restricted KEKs | `artio-keyringd` process memory (`mlockall`, no core dumps, not dumpable) on the primary; a read-only vault holds the operational KEK only; the file or variable they were read from | `ARTIO_KEYRING_KEK_FILE`/`_RESTRICTED_FILE` owner-only files, which under `-kek-custody` hold only ciphertext (the variables are refused unless `-allow-env-secrets` opts in, and warned about when it does) |
 | API token, restricted capability | Callers' configuration; daemon memory | `_FILE` variants, constant-time comparison, TLS 1.3, optional mutual TLS |
 | Plaintext values | Request bodies of `/v1/encrypt` and `/v1/decrypt` | TLS 1.3; never logged |
 
@@ -23,7 +23,8 @@ Decryption needs a DEK, and a DEK needs a wrapped key **and** the KEK that wrapp
   decrypt every live subject's data, offline, without the service. The copies
   are the table, its WAL and backups, every standby, and the mapped index
   file. That is why the KEK and those copies must have different custodians,
-  and why the index file is to be handled like a backup.
+  and why the index file is to be handled like a backup. Under `-kek-custody`
+  the KEK file is not the KEK: see [KEKs in a KMS](#keks-in-a-kms).
 - **A caller with the API token and the restricted capability** can call
   `/v1/decrypt` and read any live subject's values back. The capability also
   opens identity reads, links, erasure, rotation and holds.
@@ -144,6 +145,51 @@ itself, such as `PGPASSWORD` read by the Postgres driver, never passes through
 the check; and nothing here protects the files themselves from root or the
 service user on the host, which the host's controls own.
 
+## KEKs in a KMS
+
+By default a KEK is hex in an owner-only file, and that file with a copy of
+the table decrypts everything offline. With `-kek-custody vault-transit` or
+`aws-kms` the file holds the KEK encrypted by a key the KMS does not release,
+and the daemon has the KMS open it once, at start
+([ADR 0003](adr/0003-keks-are-wrapped-by-a-kms.md)).
+
+| Someone who has | File custody | KMS custody |
+|---|---|---|
+| The KEK file and a copy of the table, its backups or the index file | Decrypts everything, offline, with no record | Decrypts nothing |
+| Those, and an identity the KMS lets decrypt | The same | Opens the KEK, by a call the KMS logs and can refuse. From then on it is offline |
+| Write access to the KEK file | Can have new subjects wrapped under a KEK they know | Needs to encrypt with the KMS key as well, and a KEK that opens the rows its version already has |
+| Root on a running vault host | Reads the KEK from memory | The same |
+
+What remains:
+
+- **The KEK is in the daemon's memory** for as long as it runs, locked and kept
+  out of dumps as before. The KMS does not protect a running host.
+- **The daemon's KMS credential is on the same host as the wrapped KEK.**
+  Someone with both, and a network path to the KMS, is the second row. Prefer
+  an identity the platform issues (an instance or task role, Kubernetes auth)
+  or an AppRole secret id bound to the host's address, over a long-lived token.
+- **Revoking the KMS key does not reach a running daemon.** Disable the key and
+  stop the daemons. A KEK already taken from memory needs a KEK rotation, and
+  even that does not protect copies of the table made before it.
+- **A new KEK version has no rows to be checked against.** Someone who may
+  encrypt with the KMS key and replace the wrapped file before a rotation can
+  choose the next KEK. Give that permission to the custodians alone, and not to
+  the daemon.
+- **A hex KEK file that existed still decrypts** what it decrypted, wherever a
+  copy of it is. After moving to a KMS, destroy every copy or rotate the KEK.
+- **Two KMS keys keep the two KEKs apart.** With one key for both the daemon
+  warns, because a read-only vault's identity could then open the restricted
+  KEK if it obtained the wrapped form. The daemon there never reads it.
+- **Vault Transit without an HSM** holds its key in Vault's memory and, sealed,
+  in Vault's storage. It moves the key off the vault host and puts a log and a
+  policy in front of it; it is not hardware custody.
+
+Every use of a KMS key is a log line, `"msg":"kek custody"`, with `op`,
+`kms_key`, `vault_id`, `kind`, `version`, `outcome` and `kms_request_id`, which
+finds the same call in Vault's audit log or CloudTrail. It is a log line and
+not a row because a read-only vault cannot write one, and because the KMS's own
+log is the record its operators hold.
+
 ## Writes a failover must not lose
 
 These writes commit only when a synchronous standby has them, as a mint does.
@@ -215,4 +261,4 @@ rather than waiting without bound for a connection.
   invariants the schema enforces.
 - Destruction of wrapped keys in backups and WAL. They age out on the estate's
   backup-retention schedule, which is the estate's to set.
-- Hardware key custody. There is no HSM or cloud KMS backend.
+- The security of the KMS that `-kek-custody` names, and what stands behind it.
