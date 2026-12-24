@@ -171,6 +171,9 @@ What remains:
   Someone with both, and a network path to the KMS, is the second row. Prefer
   an identity the platform issues (an instance or task role, Kubernetes auth)
   or an AppRole secret id bound to the host's address, over a long-lived token.
+- **`SIGHUP` moves the daemon to another database**, the one its DSN file names,
+  and only to one with this vault's id. Whoever can write that file and signal
+  the daemon could already restart it on it.
 - **Revoking the KMS key does not reach a running daemon.** Disable the key and
   stop the daemons. A KEK already taken from memory needs a KEK rotation, and
   even that does not protect copies of the table made before it.

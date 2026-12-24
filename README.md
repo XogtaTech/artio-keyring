@@ -182,9 +182,25 @@ instance's role, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY_FILE`;
 `AWS_ENDPOINT_URL_KMS` names a private or FIPS endpoint. Vault takes
 `VAULT_TOKEN_FILE`, AppRole or `VAULT_K8S_ROLE`.
 
-- **A restart needs the KMS.** A daemon that cannot reach it gives up after 45
-  seconds of trying, one that is refused at once, and neither starts. One
-  already running keeps serving through an outage.
+- **The KMS is asked when a daemon starts and never again**, so an outage of it
+  stops nothing that runs:
+
+  | While the KMS is down | Primary | Read-only vault |
+  |---|---|---|
+  | Encrypt and decrypt for known subjects | works | decrypts |
+  | New subjects | works | refused, as always |
+  | Loads naming a retention class, investigations | works | refused, as always |
+  | Erasure, links, purges, re-wrapping rows in a KEK rotation | works | refused, as always |
+  | Its database fails over | follows on `SIGHUP` and goes on | decrypts, and stays read-only |
+  | Start, restart, a new KEK version | waits for the KMS | waits for the KMS |
+
+  A daemon started in an outage tries for 45 seconds, exits and is started again
+  by its supervisor (systemd's `Restart=on-failure` with a `RestartSec` of a
+  second or more never meets its start limit), so it comes up by itself once the
+  KMS is back. One the KMS refuses exits at once.
+- **`SIGHUP` moves a daemon to the database its DSN file now names**, after
+  checking that it is this vault's and, for a primary, promoted. The KEKs stay in
+  memory. Use it, and not a restart, when the database fails over.
 - **Losing the KMS key loses the vault.** Nothing else opens the KEKs, so
   protect the key from deletion and back up Vault as you would the database.
 - **A read-only vault** gets an identity that may decrypt with the operational

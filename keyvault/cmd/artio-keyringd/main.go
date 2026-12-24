@@ -15,6 +15,9 @@
 // Under -kek-custody the KEK files hold ciphertext that a KMS key opens, once,
 // at start (custody.go, docs/adr/0003).
 //
+// SIGHUP re-reads the DSN file and moves to the database it names, for a
+// failover: the KEKs stay in memory, so nothing that holds them is asked again.
+//
 // A read-only vault — one whose database is a standby — loads the operational
 // KEK only. It resolves keys and never retains or investigates, so it has no
 // use for the restricted KEK, and it refuses to start if one is supplied.
@@ -37,8 +40,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/xogtatech/artio-ingest/artio-obs"
 	"github.com/xogtatech/artio-keyring/core/hygiene"
@@ -292,10 +293,11 @@ func main() {
 		fatalf("%s (or %s%s) is required", DSNEnv, DSNEnv, secretenv.FileSuffix)
 	}
 
-	pool, err := pgxpool.New(ctx, dsn)
+	db, err := openDatabase(ctx, dsn)
 	if err != nil {
 		fatalf("connecting: %v", err)
 	}
+	pool := db.pool
 	defer pool.Close()
 	if msg, warn := checkPoolSize(pool.Config().MaxConns, getenv(ExpectedCallersEnv)); warn {
 		warnf("%s", msg)
@@ -471,6 +473,10 @@ func main() {
 		"%d in the delta, %d sightings in the delta, loaded in %s",
 		live, erased, store.IndexMappedKeys(), keysHeld, sightingsHeld,
 		time.Since(start).Round(time.Millisecond))
+
+	if err := followOnHangup(ctx, db, store); err != nil {
+		fatalf("%v", err)
+	}
 
 	// Keep this process's index in step with erasures made by other vault
 	// processes. Without it a second process would go on serving keys for

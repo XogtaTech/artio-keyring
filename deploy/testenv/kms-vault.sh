@@ -34,7 +34,7 @@ vault_ready() {
 identity() { # identity <name> <path>...: an AppRole that may use those paths
   local name=$1 p; shift
   for p in "$@"; do echo "path \"transit/$p\" { capabilities = [\"update\"] }"; done | v policy write "$name" - >/dev/null
-  v write "auth/approle/role/$name" token_policies="$name" token_ttl=5m >/dev/null
+  v write "auth/approle/role/$name" token_policies="$name" token_ttl=10s >/dev/null
   v write -f -field=secret_id "auth/approle/role/$name/secret-id" > "$W/$name.secret-id"
   cat > "$W/$name.env" <<ENV
 VAULT_ADDR=https://127.0.0.1:$VAULT_PORT

@@ -125,6 +125,13 @@ type Options struct {
 // to claim a subject is absent.
 func (s *Store) LoadIndex(ctx context.Context) error { return s.index.Load(ctx, s) }
 
+// ReloadIndex drops the resolve index and loads it again, for a process whose
+// database has moved. In between, every lookup asks the database.
+func (s *Store) ReloadIndex(ctx context.Context) error {
+	s.index.Invalidate()
+	return s.index.Load(ctx, s)
+}
+
 // UseMappedIndex points the store's index at a built file before it is loaded.
 // An empty path keeps every subject in the heap, which is what a vault that has
 // never built one does.
