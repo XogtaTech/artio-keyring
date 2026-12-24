@@ -3,6 +3,7 @@ package kmstest
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
@@ -268,6 +269,17 @@ func Run(t *testing.T, f Fixture) {
 			t.Error("a request was sent to it")
 		}
 	})
+	t.Run("a server without TLS 1.3", func(t *testing.T) {
+		srv := httptest.NewUnstartedServer(nil)
+		srv.TLS = &tls.Config{MaxVersion: tls.VersionTLS12} // #nosec G402 -- what the suite checks is refused
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		both(t, f.At(t, srv.URL, ""), ctx, func(err error) {
+			if errors.Is(err, kms.ErrUnavailable) || err != nil && !strings.Contains(err.Error(), "ARTIO_TLS_MIN") {
+				t.Errorf("err = %v, want a refusal that says what to do", err)
+			}
+		})
+	})
 	t.Run("a redirect elsewhere", func(t *testing.T) {
 		asked := false
 		elsewhere, _ := server(t, func(http.ResponseWriter, *http.Request) { asked = true })
@@ -297,6 +309,7 @@ func ClearEnv(t *testing.T) {
 		}
 	}
 	t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "")
+	t.Setenv("ARTIO_TLS_MIN", "")
 }
 
 // Secrets is a secret reader over a map.

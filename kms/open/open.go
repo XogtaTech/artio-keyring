@@ -9,11 +9,13 @@ import (
 
 	"github.com/xogtatech/artio-keyring/kms"
 	"github.com/xogtatech/artio-keyring/kms/awskms"
+	"github.com/xogtatech/artio-keyring/kms/rangerkms"
 	"github.com/xogtatech/artio-keyring/kms/vaulttransit"
 )
 
 var providers = map[string]func(secret Secret) (kms.Provider, error){
 	"vault-transit": func(s Secret) (kms.Provider, error) { return vaulttransit.New(s) },
+	"ranger-kms":    func(s Secret) (kms.Provider, error) { return rangerkms.New(s) },
 	"aws-kms":       func(s Secret) (kms.Provider, error) { return awskms.New(s) },
 }
 
