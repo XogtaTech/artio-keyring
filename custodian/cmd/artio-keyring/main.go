@@ -120,6 +120,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	tlsConf, err := vaultTLS(endpoint, os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if tlsConf != nil {
+		tr.TLSClientConfig = tlsConf
+	}
 	c := &client{
 		endpoint: endpoint,
 		cap:      capability,
@@ -183,6 +191,11 @@ Environment:
   ARTIO_KEYRING_RESTRICTED_CAPABILITY    credential for identity operations
   ARTIO_KEYRING_API_TOKEN                the vault's bearer token (required)
   ARTIO_ALLOW_ENV_SECRETS=1              same as -allow-env-secrets
+  ARTIO_KEYRING_CA                       CA file to verify the vault with
+                                         (default: the system's)
+  ARTIO_KEYRING_CLIENT_CERT, _KEY        certificate and key files to present;
+                                         a vault run with -client-ca, as the
+                                         estate installs it, requires them
 
 Each credential is read from NAME_FILE, an owner-only file, and the plain
 variable NAME is refused. Where a file is not possible, -allow-env-secrets
