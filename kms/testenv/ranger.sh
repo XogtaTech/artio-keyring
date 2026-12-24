@@ -3,9 +3,10 @@
 # release archives, PostgreSQL for both, and an MIT KDC. Kerberos over TLS, and
 # policies decided by Ranger.
 #
-#   deploy/testenv/ranger.sh up <dir>     # writes ca.pem, krb5.conf and keytabs
-#   deploy/testenv/ranger.sh rollover <key> | audit | pause | resume
-#   deploy/testenv/ranger.sh down | purge     # purge drops the download too
+#   ranger.sh up <dir>     # a new directory: writes ca.pem, krb5.conf and keytabs
+#   ranger.sh grant <dir> <key> <user>=generateeek,decrypteek...   # a key and who may use it
+#   ranger.sh rollover <key> | audit | pause | resume
+#   ranger.sh down | purge     # purge drops the download too
 #
 # About 3 GB of memory and 2 GB of disk; the first start downloads 650 MB.
 # shellcheck disable=SC2016 # the scripts given to a container expand there
@@ -43,9 +44,36 @@ principal() { # principal <file> <principal>
   kadmin "ktadd -k /keytabs/$1.keytab $2"
 }
 
+admin() { # admin <user> <path> <body>: a request to Ranger Admin
+  docker exec -i "$N-admin" curl -sS --fail-with-body -u "$1:$PW" -H 'content-type: application/json' -d "$3" "http://localhost:6080/service/$2" || die "Ranger Admin: $2"
+}
+account() { # account <dir> <name>: known to Ranger and to the KDC, with a keytab in <dir>
+  [ ! -e "$1/$2.keytab" ] || return 0
+  admin admin xusers/secure/users "{\"name\":\"$2\",\"firstName\":\"$2\",\"password\":\"$PW\",\"userRoleList\":[\"ROLE_USER\"]}" >/dev/null
+  principal "$2" "$2"
+  docker exec "$N-kdc" cat "/keytabs/$2.keytab" > "$1/$2.keytab"
+  chmod 0400 "$1/$2.keytab"
+}
+policy() { # policy <dir> <key or pattern> <user=access,access>...
+  local dir=$1 key=$2 items="" g a; shift 2
+  for g in "$@"; do
+    account "$dir" "${g%%=*}"
+    a=$(tr ',' '\n' <<<"${g#*=}" | sed 's/.*/{"type":"&","isAllowed":true}/' | paste -sd, -)
+    items="$items${items:+,}{\"users\":[\"${g%%=*}\"],\"accesses\":[$a]}"
+  done
+  admin keyadmin public/v2/api/policy "{\"service\":\"kms_test\",\"name\":\"$key\",\"isEnabled\":true,\"isAuditEnabled\":true,
+    \"resources\":{\"keyname\":{\"values\":[\"$key\"]}},\"policyItems\":[$items]}" >/dev/null
+}
+grant() { # grant <dir> <key> <user=access,access>...: a 256-bit key and its policy, once
+  [ ! -e "$1/$2.granted" ] || return 0
+  policy "$@"
+  keyadmin keys "{\"name\":\"$2\",\"cipher\":\"AES/CTR/NoPadding\",\"length\":256}"
+  touch "$1/$2.granted"
+}
+
 up() {
   local out=$1
-  mkdir -p "$out"
+  mkdir "$out" || die "$out has to be a new directory"
   down
   docker network create "$N" >/dev/null
   docker volume create "$N-opt" >/dev/null
@@ -77,7 +105,7 @@ up() {
   principal admin HTTP/admin.ranger.test; principal admin rangeradmin/admin.ranger.test; principal admin rangerlookup/admin.ranger.test
   # Reached from this machine as localhost, which is the name the client checks.
   principal kms HTTP/localhost; principal kms HTTP/127.0.0.1; principal kms rangerkms/kms.ranger.test
-  for p in keyadmin keyring-custodian keyring-primary keyring-standby; do principal "$p" "$p"; done
+  principal keyadmin keyadmin
   docker exec "$N-kdc" chmod 0444 /keytabs/admin.keytab /keytabs/kms.keytab /keytabs/keyadmin.keytab
 
   say "a certificate for the KMS"
@@ -106,30 +134,16 @@ up() {
     ./setup.sh && printf '<configuration><property><name>hadoop.security.authentication</name><value>kerberos</value></property></configuration>' > conf/core-site.xml &&
     ./ews/ranger-admin-services.sh start; tail -F /var/log/ranger/*.log" >/dev/null
   for _ in $(seq 1 120); do docker exec "$N-admin" curl -sf -u "keyadmin:$PW" http://localhost:6080/service/public/v2/api/service >/dev/null 2>&1 && break; sleep 3; done
-  admin() { # admin <user> <path> <body>
-    docker exec -i "$N-admin" curl -sS --fail-with-body -u "$1:$PW" -H 'content-type: application/json' -d "$3" "http://localhost:6080/service/$2" || die "Ranger Admin: $2"
-  }
   # The accounts the KMS service's default policies name, and Keyring's three.
-  for u in hive hdfs hbase om ranger rangeradmin rangerlookup keyring-custodian keyring-primary keyring-standby; do
+  for u in hive hdfs hbase om ranger rangeradmin rangerlookup; do
     admin admin xusers/secure/users "{\"name\":\"$u\",\"firstName\":\"$u\",\"password\":\"$PW\",\"userRoleList\":[\"ROLE_USER\"]}" >/dev/null
   done
   admin keyadmin public/v2/api/service "{\"name\":\"kms_test\",\"type\":\"kms\",\"isEnabled\":true,\"configs\":{
     \"username\":\"keyadmin\",\"password\":\"$PW\",\"provider\":\"kms://https@kms.ranger.test:9393/kms\",
     \"policy.download.auth.users\":\"rangerkms\"}}" >/dev/null
 
-  say "Ranger's policies: who may generate and who may decrypt"
-  policy() { # policy <name> <keys, quoted> <user=accesses>...
-    local name=$1 keys=$2 items="" g a; shift 2
-    for g in "$@"; do
-      a=$(tr ',' '\n' <<<"${g#*=}" | sed 's/.*/{"type":"&","isAllowed":true}/' | paste -sd, -)
-      items="$items${items:+,}{\"users\":[\"${g%%=*}\"],\"accesses\":[$a]}"
-    done
-    admin keyadmin public/v2/api/policy "{\"service\":\"kms_test\",\"name\":\"$name\",\"isEnabled\":true,\"isAuditEnabled\":true,
-      \"resources\":{\"keyname\":{\"values\":[$keys]}},\"policyItems\":[$items]}" >/dev/null
-  }
-  policy keyring-operational '"keyring-operational"' keyring-custodian=generateeek,decrypteek keyring-primary=decrypteek keyring-standby=decrypteek
-  policy keyring-restricted '"keyring-restricted"' keyring-custodian=generateeek,decrypteek keyring-primary=decrypteek
-  policy conformance '"conformance-*"' keyring-custodian=generateeek,decrypteek
+  policy "$out" 'conformance-*' conformance-user=generateeek,decrypteek
+  account "$out" conformance-denied
 
   say "Ranger KMS, over TLS and Kerberos"
   run kms -p "127.0.0.1:$KMS_PORT:9393" -u 0 -v "$N-opt:/opt/ranger" -v "$N-keytabs:/etc/keytabs:ro" \
@@ -161,6 +175,7 @@ PY
 }
 x $c/core-site.xml hadoop.security.authentication=kerberos hadoop.security.auth_to_local=DEFAULT
 x $c/kms-site.xml hadoop.kms.authentication.type=kerberos hadoop.kms.authentication.kerberos.keytab=/etc/keytabs/kms.keytab hadoop.kms.authentication.kerberos.principal=HTTP/localhost@$REALM hadoop.kms.authentication.kerberos.name.rules=DEFAULT
+x $c/ranger-kms-security.xml ranger.plugin.kms.policy.pollIntervalMs=2000
 x $c/ranger-kms-audit.xml xasecure.audit.destination.file=true xasecure.audit.destination.file.dir=/var/log/ranger/audit xasecure.audit.destination.file.batch.batch.interval.ms=1000
 # Ranger offers TLS 1.2 alone unless told otherwise.
 x $c/ranger-kms-site.xml ranger.service.https.attrib.ssl.protocol=TLSv1.3 ranger.service.https.attrib.ssl.enabled.protocols=TLSv1.3,TLSv1.2
@@ -172,15 +187,10 @@ chown -R rangerkms:ranger /var/log/ranger /opt/ranger/kms/ews
   done
 
   # What a client on this machine needs.
-  for p in keyadmin keyring-custodian keyring-primary keyring-standby; do
-    docker exec "$N-kdc" cat "/keytabs/$p.keytab" > "$out/$p.keytab"; chmod 0400 "$out/$p.keytab"
-  done
+  docker exec "$N-kdc" cat /keytabs/keyadmin.keytab > "$out/keyadmin.keytab"; chmod 0400 "$out/keyadmin.keytab"
   printf '[libdefaults]\n default_realm = %s\n dns_lookup_kdc = false\n dns_lookup_realm = false\n udp_preference_limit = 1\n[realms]\n %s = {\n  kdc = 127.0.0.1:%s\n }\n' \
     "$REALM" "$REALM" "$KDC_PORT" > "$out/krb5.conf"
-
-  say "two 256-bit keys"
   docker exec "$N-kms" sh -c 'cp /etc/keytabs/krb5.conf /etc/krb5.conf; kinit -kt /etc/keytabs/keyadmin.keytab keyadmin'
-  for k in keyring-operational keyring-restricted; do keyadmin keys "{\"name\":\"$k\",\"cipher\":\"AES/CTR/NoPadding\",\"length\":256}"; done
   say "Ranger KMS is on https://localhost:$KMS_PORT/kms"
 }
 
@@ -193,9 +203,10 @@ case "${1:-}" in
   up) up "${2:?a directory for the client files}" ;;
   down) down ;;
   purge) down; docker volume rm "$N-dist" >/dev/null 2>&1 || true ;;
+  grant) shift; grant "$@" ;;
   rollover) keyadmin "key/${2:?a key}" '{}' ;;
   audit) docker exec "$N-kms" sh -c 'cat /var/log/ranger/audit/*' ;;
   pause) docker pause "$N-kms" >/dev/null ;;
   resume) docker unpause "$N-kms" >/dev/null ;;
-  *) echo "usage: $0 up <dir> | rollover <key> | audit | pause | resume | down | purge" >&2; exit 2 ;;
+  *) echo "usage: $0 up <dir> | grant <dir> <key> <user=rights>... | rollover <key> | audit | pause | resume | down | purge" >&2; exit 2 ;;
 esac

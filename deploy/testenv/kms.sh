@@ -13,7 +13,8 @@
 # start, wraps again after the KMS key rolls over, rotates its KEK, and fails
 # over. The failover promotes the standby, so `make dr-up` again afterwards.
 #
-# KMS=<name> picks kms-<name>.sh, which holds all that is particular to a KMS.
+# KMS=<name> picks kms/testenv/<name>.sh, which holds all that is particular to a
+# KMS; vault.sh there says what that is.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -30,13 +31,21 @@ PIDS=()
 stop() { [ ${#PIDS[@]} -eq 0 ] || kill "${PIDS[@]}" 2>/dev/null || true; wait 2>/dev/null || true; PIDS=(); }
 die() { echo "FAIL $*" >&2; for f in "$W"/*.log; do echo "-- $f"; tail -n 20 "$f"; done >&2 || true; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
-# shellcheck source=deploy/testenv/kms-vault.sh
-. "deploy/testenv/kms-${KMS:-vault}.sh"
+KMS_KEYS=(keyring-operational keyring-restricted)
+KMS_GRANTS=(
+  "custodian keyring-operational create" "custodian keyring-restricted create"
+  "custodian keyring-operational open" # to wrap again
+  "primary keyring-operational open" "primary keyring-restricted open"
+  "standby keyring-operational open"
+)
+# shellcheck source=kms/testenv/vault.sh
+. "kms/testenv/${KMS:-vault}.sh"
+KMS_OP=$(kms_name keyring-operational) KMS_RES=$(kms_name keyring-restricted)
 trap 'stop; kms_stop; docker exec "$PRIMARY" dropdb -U postgres --if-exists --force "${DB:-none}" >/dev/null 2>&1 || true; rm -rf "$W"' EXIT
 
 say "$KMS_NAME"
 kms_start
-kms_live_tests
+(cd kms && kms_live_tests)
 
 (cd keyvault && go build -o "$W/artio-keyringd" ./cmd/artio-keyringd)
 (cd custodian && go build -o "$W/artio-keyring" ./cmd/artio-keyring)
@@ -116,7 +125,7 @@ after=$(sql "SELECT md5(string_agg(dek_ct::text, ',' ORDER BY subject_id)) FROM 
 [ "$before" = "$after" ] || die "a wrapped subject key changed"
 grep '"msg":"key custody"' "$W/primary.log" | grep -c '"outcome":"ok"' | grep -qx 2 || die "not two audited unwraps"
 [ "$(grep -c '"msg":"kek check: opens rows' "$W/primary.log")" = 2 ] || die "not both KEKs checked against rows"
-kms_audited
+kms_audited "$W/primary.log"
 echo "   both open what was written before; no wrapped subject key changed; each unwrap is on the daemon's log and the KMS's"
 
 say "the KMS down: the running daemons serve, a restart refuses"
@@ -148,7 +157,7 @@ RES="$W/res1.wrapped"
 AS=standby; refuses "$KMS_DENIED" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"; AS=primary
 
 say "the KMS key rolls over"
-kms_rollover
+kms_rollover keyring-operational
 (primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
 stop
 wrap operational 1 "$W/op1.wrapped" "$ID" -rewrap-kek > "$W/op1.again"

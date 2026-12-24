@@ -271,7 +271,7 @@ func Run(t *testing.T, f Fixture) {
 	})
 	t.Run("a server without TLS 1.3", func(t *testing.T) {
 		srv := httptest.NewUnstartedServer(nil)
-		srv.TLS = &tls.Config{MaxVersion: tls.VersionTLS12} // #nosec G402 -- what the suite checks is refused
+		srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12} // #nosec G402 -- what the suite checks is refused
 		srv.StartTLS()
 		t.Cleanup(srv.Close)
 		both(t, f.At(t, srv.URL, ""), ctx, func(err error) {

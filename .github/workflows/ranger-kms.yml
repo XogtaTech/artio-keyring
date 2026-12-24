@@ -9,8 +9,7 @@ on:
   pull_request:
     paths:
       - "kms/**"
-      - "deploy/testenv/kms*.sh"
-      - "deploy/testenv/ranger.sh"
+      - "deploy/testenv/kms.sh"
       - ".github/workflows/ranger-kms.yml"
   schedule:
     - cron: "41 4 * * 3"

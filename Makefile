@@ -70,9 +70,9 @@ test-linked:
 test-kms:
 	@deploy/testenv/kms.sh
 
-# The same with a real Ranger KMS (deploy/testenv/ranger.sh: 3 GB of memory, a
+# The same with a real Ranger KMS (kms/testenv/ranger.sh: 3 GB of memory, a
 # 650 MB download). RANGER_DIR=<dir> uses one that `ranger.sh up <dir>` started.
 test-ranger:
-	@KMS=ranger deploy/testenv/kms.sh
+	@KMS=ranger-kms deploy/testenv/kms.sh
 
 clean: test-db-down dr-down

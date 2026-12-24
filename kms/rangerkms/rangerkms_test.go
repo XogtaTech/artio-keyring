@@ -18,11 +18,11 @@ import (
 )
 
 // Against a real Ranger KMS with Kerberos, TLS and Ranger's policies, which
-// deploy/testenv/ranger.sh starts; dir is the one it wrote.
+// testenv/ranger.sh starts; dir is the one it wrote.
 func TestLiveConformance(t *testing.T) {
 	dir, url := os.Getenv("ARTIO_KEYRING_TEST_RANGER_DIR"), os.Getenv("ARTIO_KEYRING_TEST_RANGER_URL")
 	if dir == "" {
-		t.Skip("ARTIO_KEYRING_TEST_RANGER_DIR is not set; run `make test-ranger`")
+		t.Skip("ARTIO_KEYRING_TEST_RANGER_DIR is not set; run `make test-ranger` in the repository")
 	}
 	kmstest.ClearEnv(t)
 	t.Setenv("KRB5_CONFIG", filepath.Join(dir, "krb5.conf"))
@@ -51,16 +51,16 @@ func TestLiveConformance(t *testing.T) {
 	}
 	key, other, short := create(run+"-one", 256), create(run+"-two", 256), create(run+"-short", 128)
 
-	custodian := as(t, "keyring-custodian", url, ca)
+	custodian := as(t, "conformance-user", url, ca)
 	kmstest.Run(t, kmstest.Fixture{
-		Provider: custodian, Key: key, OtherKey: other, Denied: as(t, "keyring-standby", url, ca),
+		Provider: custodian, Key: key, OtherKey: other, Denied: as(t, "conformance-denied", url, ca),
 		RollOver: func(t *testing.T) {
 			var out any
 			if err := admin.do(ctx, http.MethodPost, "/v1/key/"+key, nil, map[string]any{}, &out); err != nil {
 				t.Fatal(err)
 			}
 		},
-		At: func(t *testing.T, url, ca string) kms.Provider { return as(t, "keyring-custodian", url, ca) },
+		At: func(t *testing.T, url, ca string) kms.Provider { return as(t, "conformance-user", url, ca) },
 	})
 
 	// After the roll-over a new data key is under the new version.
@@ -75,12 +75,12 @@ func TestLiveConformance(t *testing.T) {
 		t.Errorf("a 128-bit key: err = %v", err)
 	}
 	// An identity the KDC does not know, and a KDC that is not there.
-	wrong := as(t, "keyring-custodian", url, ca)
+	wrong := as(t, "conformance-user", url, ca)
 	wrong.user = "somebody-else"
 	if _, err := wrong.Create(ctx, key, ""); err == nil || isUnavailable(err) {
 		t.Errorf("an unknown principal: err = %v", err)
 	}
-	noKDC := as(t, "keyring-custodian", url, ca)
+	noKDC := as(t, "conformance-user", url, ca)
 	conf := *noKDC.krb5
 	conf.Realms = append(conf.Realms[:0:0], conf.Realms...)
 	conf.Realms[0].KDC = []string{"127.0.0.1:1"}
