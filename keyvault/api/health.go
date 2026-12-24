@@ -87,7 +87,7 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 		out.Replication = status.SynchronousCommit
 		if len(status.SyncStandbys) == 0 && !status.InRecovery {
 			// Not a reason to refuse traffic: keys that already exist still
-			// resolve, and only minting is paused. Reported so an operator
+			// resolve; only minting and the other gated writes are paused. Reported so an operator
 			// sees it without the vault taking itself out of service for
 			// something half its work is unaffected by.
 			out.Replication = status.SynchronousCommit + " (no synchronous standby)"

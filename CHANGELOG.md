@@ -2,6 +2,53 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.6.5 (unreleased)
+
+### Fixed
+- An erasure was not gated on synchronous replication, as a mint is. Losing the
+  primary just after an erasure committed without a standby could promote a
+  database that still held the key, after the attestation was issued. An
+  erasure now runs the gate inside its own transaction, before anything is
+  destroyed, and is refused unless its commit will wait for a synchronous
+  standby. The gate reads the session's own `synchronous_commit`.
+- The same gap in `POST /v1/purge` (a retained copy could return) and in KEK
+  rotation (a lost re-wrap leaves rows only the old KEK opens, after coverage
+  said it could be retired). Each rotation batch is gated.
+- The same gap in identity links (a later erasure would miss a key and still
+  attest), in retention holds (a key could be destroyed inside its obligation)
+  and in investigation records (a key read with no record of it). An
+  investigation without a synchronous standby is refused before the key is
+  opened.
+- A key minted under a skip while the replication status could not be read was
+  not marked `minted_unreplicated`. It is now.
+- A mint refused because a time-boxed skip had lapsed answered 500. It is the
+  replication refusal, a 503 with `retry-after`.
+
+### Changed
+- `/v1/erase`, `/v1/purge`, `/v1/rotate`, `/v1/link`, `/v1/investigate`, and
+  `/v1/encrypt` with a `retention_class`, answer **503** with `retry-after` when
+  no synchronous standby is in sync. Nothing was changed, attested or read; the
+  same request succeeds once one is. The CLI prints the
+  reason, says it is temporary, and writes no evidence file.
+- **Upgrade impact:** a vault with no synchronous standby can no longer erase,
+  purge, rotate, link, investigate or run a load that names a retention class,
+  except inside a `-skip-replication-gate` window, whose terms are unchanged.
+  During a standby outage such a load stops even if every subject is known;
+  loads without a class go on as before. Attach a synchronous standby before
+  upgrading.
+- The erase and investigate responses have a `replication` object: `confirmed_on_standby` is
+  false, with a note, only under a skip, when no standby was in sync or the
+  status could not be read.
+- `artio_keyring_refusals_total` has the reason `replication`.
+
+### Tests
+- `TestGatedWrites*`, `TestErasureFollowsTheSameSkip`,
+  `TestAnUnreadableStatusIsNeverConfirmed` and
+  `TestTheLoadPathChecksReplicationAtMostOnce` on a single node, and
+  `TestDR*` (`make dr-up test-dr`, now a CI job) against a real standby: in
+  sync, asynchronous, stopped and back, with a lowered `synchronous_commit`,
+  and with many callers on a small pool.
+
 ## v1.6.4
 
 ### Fixed

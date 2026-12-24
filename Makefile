@@ -4,7 +4,7 @@ PG      ?= artio-keyring-test-pg
 PGPORT  ?= 5455
 TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=disable
 
-.PHONY: all fmt vet test test-db test-db-down clean
+.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr clean
 
 all: fmt vet test
 
@@ -47,5 +47,14 @@ dr-up:
 
 dr-down:
 	@deploy/testenv/down.sh
+
+# The gated writes against that pair: with the standby in sync, asynchronous,
+# stopped and back. It changes the primary's settings and restarts the standby.
+test-dr:
+	@cd keyvault && \
+	ARTIO_KEYRING_DR_PRIMARY_DSN="postgres://postgres:dev@127.0.0.1:5456/artio_keyring?sslmode=disable" \
+	ARTIO_KEYRING_DR_STANDBY_DSN="postgres://postgres:dev@127.0.0.1:5457/artio_keyring?sslmode=disable" \
+	ARTIO_KEYRING_DR_STANDBY_CONTAINER=artio-keyring-pg-standby \
+		go test ./pgstore -run TestDR -v -count=1 -timeout 10m
 
 clean: test-db-down dr-down

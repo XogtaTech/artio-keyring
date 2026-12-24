@@ -142,6 +142,7 @@ func cmdRotate(c *client, args []string) int {
 		}
 		if code != http.StatusOK {
 			fmt.Fprintf(os.Stderr, "vault returned %d: %v\n", code, body["error"])
+			explainPaused(code, body)
 			return 1
 		}
 		moved := int(numberOf(body["rewrapped"]))

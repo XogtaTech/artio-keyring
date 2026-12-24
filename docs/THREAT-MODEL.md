@@ -144,6 +144,50 @@ itself, such as `PGPASSWORD` read by the Postgres driver, never passes through
 the check; and nothing here protects the files themselves from root or the
 service user on the host, which the host's controls own.
 
+## Writes a failover must not lose
+
+These writes commit only when a synchronous standby has them, as a mint does.
+Without one they are refused with a retryable 503 and change nothing:
+
+| Write | What losing it to a failover would do |
+|---|---|
+| Erasure, purge of a retained copy | bring back a key that was attested destroyed |
+| KEK rotation batch | leave rows only the old KEK opens, after coverage said it could be retired |
+| Identity link | make a later erasure miss a key and still attest to the whole person |
+| Retention hold | let the key be destroyed inside the obligation |
+| Investigation record | leave a key read with no record of who read it |
+
+The check runs in the write's own transaction, after its row locks, and reads
+`synchronous_commit` as that session has it, so a value lowered by the DSN or
+the role is refused. An investigation is refused before the key is opened, and
+returns it only after the record has committed.
+
+A load naming a retention class attaches or extends a hold every time, so it
+stops without a standby even when every subject is known. A load without one
+still encrypts and decrypts known subjects.
+
+What remains:
+
+- Under `-skip-replication-gate` these writes are durable on the primary only.
+  An attestation and an investigation's response say so
+  (`replication.confirmed_on_standby: false`), and also when the replication
+  status could not be read.
+- The check precedes the commit. If the last synchronous standby goes in
+  between, the commit waits for it to return. A caller that gives up during
+  that wait gets an error and no attestation, but the primary has committed.
+  Erase again: the call is refused until a standby is in sync, and then its
+  attestation is confirmed (`keys_destroyed` is empty the second time; the
+  first call's `erasure_event` row lists them). Do not end the wait with
+  `pg_cancel_backend`: PostgreSQL then reports success for a commit no standby
+  has.
+- An asynchronous standby can lag the erasure. Promoting one while a
+  synchronous standby exists can bring a destroyed key back.
+- Dataset sightings are not gated: a known subject must stay encryptable
+  without a standby. A failover can lose one, and a later attestation then
+  omits that dataset. The key is destroyed all the same.
+- Reveal counts are not gated. A failover can lose recent ones, and a grant can
+  then reveal that many values again within its window.
+
 ## Overload
 
 Each request holds exactly one database connection from `BEGIN` to `COMMIT`,

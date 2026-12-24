@@ -166,13 +166,19 @@ type Investigation struct {
 	DEK       []byte
 	ExpiresAt time.Time
 	ReadAt    time.Time
+
+	// ConfirmedOnStandby is whether the record of this read waited for a
+	// synchronous standby; false only under an authorised skip of the gate.
+	ConfirmedOnStandby bool
 }
 
 // Investigate returns the retained key for a subject under a named authority.
 //
 // The record is written in the same transaction that returns the key, and
 // before the caller can do anything with it. An investigation whose audit
-// entry depends on the caller remembering to write one is not audited.
+// entry depends on the caller remembering to write one is not audited. Nor is
+// one whose entry a failover can lose, so without a synchronous standby the
+// read is refused with ErrReplicationNotEnforced and the key is never opened.
 func (s *Store) Investigate(ctx context.Context, subject, authority, reference string) (*Investigation, error) {
 	// Before anything is read: a read-only vault holds no restricted KEK, and
 	// could not record the read if it did.
@@ -218,6 +224,10 @@ func (s *Store) Investigate(ctx context.Context, subject, authority, reference s
 		return nil, fmt.Errorf("pgstore: reading retained copy: %w", err)
 	}
 
+	if inv.ConfirmedOnStandby, err = s.durabilityGate(ctx, tx); err != nil {
+		return nil, err
+	}
+
 	// Wrapped under the canonical, because that is the identity the key
 	// belongs to however the caller reached it.
 	dek, err := s.restricted.Unwrap(canonical, retainedVersion, wrapped)
@@ -255,6 +265,10 @@ type Purged struct {
 // overrides the expiry check and is recorded as such — there are legitimate
 // reasons (a court order vacating a hold) and the audit trail has to be able
 // to tell them from a mistake.
+//
+// When there is something to destroy, it is refused with
+// ErrReplicationNotEnforced unless the commit will wait for a synchronous
+// standby, for the reason an erasure is.
 func (s *Store) Purge(ctx context.Context, subject, reason string, early bool) ([]Purged, error) {
 	if err := s.refuseWrite("purging a retained copy"); err != nil {
 		return nil, err
@@ -320,6 +334,9 @@ func (s *Store) Purge(ctx context.Context, subject, reason string, early bool) (
 		return nil, nil
 	}
 
+	if _, err := s.durabilityGate(ctx, tx); err != nil {
+		return nil, err
+	}
 	for _, p := range out {
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM retained_copy WHERE subject_id = $1`, p.Subject); err != nil {

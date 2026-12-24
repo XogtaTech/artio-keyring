@@ -22,7 +22,9 @@ type querier interface {
 }
 
 // ErrReplicationNotEnforced means the database is not configured to block
-// commits on a standby, so minting must not proceed.
+// commits on a standby, so nothing may be minted, destroyed,
+// linked, held or investigated. Retryable: it clears when a standby is in sync
+// again, and the refused call changed nothing.
 var ErrReplicationNotEnforced = errors.New("pgstore: synchronous replication is not being enforced")
 
 // ReplicationStatus describes what the primary is actually doing.
@@ -74,7 +76,7 @@ func (r ReplicationStatus) Explain() string {
 			"synchronous_standby_names is %q — check the application_name each standby reports",
 			r.AsyncStandbys, r.SynchronousStandbyNames)
 	case len(r.SyncStandbys) == 0:
-		return "no standby is connected; minting must stop until one returns, " +
+		return "no standby is connected; minting and every write that must survive a failover stop until one returns, " +
 			"though resolving keys that already exist remains safe"
 	default:
 		return fmt.Sprintf("synchronous_commit=%s with standbys %v in sync",
@@ -161,26 +163,11 @@ func (s *Store) RequireSynchronousReplication(ctx context.Context) error {
 //
 // With an authorised skip in force the gate passes, but the status is still
 // read, so a key minted during a skip while a standby happens to be in sync is
-// not marked unreplicated. A failure to read it then leaves enforcing true, as
-// it always has.
+// not marked unreplicated. If it cannot be read, the key is marked.
 func (s *Store) replicationGate(ctx context.Context, q querier) (enforcing bool, err error) {
-	skipping, err := s.skipActive()
-	if err != nil {
-		return false, err
-	}
-	if skipping {
-		status, err := statusTolerant(ctx, q)
-		if err != nil {
-			return true, nil
-		}
-		return status.Enforcing(), nil
-	}
-	status, err := replicationStatus(ctx, q)
-	if err != nil {
-		return false, err
-	}
-	if !status.Enforcing() {
-		return false, fmt.Errorf("%w: %s", ErrReplicationNotEnforced, status.Explain())
+	enforcing, skipping, err := s.checkReplication(ctx, q)
+	if err != nil || skipping {
+		return enforcing, err
 	}
 	// The gate has passed, so this vault has now minted with a standby in
 	// sync. Engage the ratchet: it may never be skipped here again. On the
@@ -189,6 +176,56 @@ func (s *Store) replicationGate(ctx context.Context, q querier) (enforcing bool,
 		return false, err
 	}
 	return true, nil
+}
+
+// checkReplication is the decision the mint gate and durabilityGate share. It
+// writes nothing. It returns an error when q's commit would not wait for a
+// synchronous standby, unless an authorised skip is in force. Under a skip an
+// unreadable status is reported as not enforcing: what could not be read is
+// never recorded or attested as replicated. The settings are read in q's own session, so a synchronous_commit lowered by the
+// DSN, the role or the database is seen: it is the value q's commit will use.
+func (s *Store) checkReplication(ctx context.Context, q querier) (enforcing, skipping bool, err error) {
+	skipping, err = s.skipActive()
+	if err != nil {
+		return false, false, err
+	}
+	if skipping {
+		status, err := statusTolerant(ctx, q)
+		if err != nil {
+			return false, true, nil
+		}
+		return status.Enforcing(), true, nil
+	}
+	status, err := replicationStatus(ctx, q)
+	if err != nil {
+		return false, false, err
+	}
+	if !status.Enforcing() {
+		return false, false, fmt.Errorf("%w: %s", ErrReplicationNotEnforced, status.Explain())
+	}
+	return true, false, nil
+}
+
+// durabilityGate refuses a write that must survive a failover once it has been
+// reported done, unless its commit will wait for a synchronous standby. Losing
+// the primary promotes a standby that never heard of the write. For an erasure,
+// a purge or a rotation batch, a key called destroyed is readable again or a
+// live one is not. For a link, a later erasure misses a key and attests anyway;
+// for a retention hold, the key is not kept as long as it must be; for an
+// investigation, a key was read and no record says so.
+//
+// It takes the transaction rather than a querier, because it must run on the
+// one that does the writing (see replicationGate on the pool deadlock). The
+// callers run it after their row locks, which can wait on other requests. It
+// does not engage the ratchet: that records that this vault has minted under
+// replication, and writing it here would take a lock on vault_state after
+// locks on subject, the opposite order to a mint.
+//
+// confirmed is false only under an authorised skip, when no standby is in sync
+// or that could not be read.
+func (s *Store) durabilityGate(ctx context.Context, tx pgx.Tx) (confirmed bool, err error) {
+	confirmed, _, err = s.checkReplication(ctx, tx)
+	return confirmed, err
 }
 
 // statusTolerant reads the status where a failure is tolerated. On a

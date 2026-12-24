@@ -166,13 +166,43 @@ jobs:
           if echo "$out" | grep '^govulncheck:' >/dev/null; then echo "::error::govulncheck could not run"; exit 1; fi
           if echo "$out" | grep '^Vulnerability #' >/dev/null; then echo "::error::reachable vulnerabilities (listed above)"; exit 1; fi
 
+  # The writes a failover must not lose, against a primary and a real
+  # synchronous standby: refused without one, through once it is back. The tests stop and
+  # start the standby by name, so the pair is plain docker on the runner
+  # rather than service containers.
+  dr:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: DR topology (make test-dr)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+
+      - name: make dr-up
+        run: make dr-up
+
+      - name: make test-dr
+        run: make test-dr
+
+      - name: Container logs on failure
+        if: failure()
+        run: |
+          docker logs --tail 80 artio-keyring-pg-primary || true
+          docker logs --tail 80 artio-keyring-pg-standby || true
+
   # This workflow's required check (branch protection also requires the six
   # security-scan checks of security.yml). It fails unless changes
   # succeeded and every other job succeeded, or was skipped because the
   # change was Markdown alone (code=false). Cancelled or failed always fails.
   ci-required:
     name: ci-required
-    needs: [changes, check, govulncheck]
+    needs: [changes, check, govulncheck, dr]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -18,6 +18,10 @@ var ErrLinkRefused = errors.New("pgstore: link refused")
 // Existing ciphertext is not rewritten. New data mints under the master's key,
 // and an erasure destroys every key in the group — which is what makes a late
 // association survivable without re-encrypting anything that already landed.
+//
+// Refused with ErrReplicationNotEnforced unless the commit will wait for a
+// synchronous standby: an erasure after a failover that lost the link would
+// destroy part of a person's keys and attest to all of them.
 func (s *Store) Link(ctx context.Context, subject, master, authority, reference string) ([]string, error) {
 	if err := s.refuseWrite("linking identities"); err != nil {
 		return nil, err
@@ -84,6 +88,11 @@ func (s *Store) Link(ctx context.Context, subject, master, authority, reference 
 		VALUES ($1, $2, $3, $4)`, subject, master, authority, reference); err != nil {
 		return nil, fmt.Errorf("pgstore: recording link: %w", err)
 	}
+	// After the updates, which are where a link waits for other requests' row
+	// locks. A refusal rolls them back.
+	if _, err := s.durabilityGate(ctx, tx); err != nil {
+		return nil, err
+	}
 
 	group, err := groupOf(ctx, tx, master)
 	if err != nil {
@@ -147,6 +156,12 @@ type Attestation struct {
 	// rather than uncertainty.
 	PropagatedBy time.Time
 
+	// ConfirmedOnStandby is whether the erasure's commit waited for a
+	// synchronous standby. False only while an authorised skip of the
+	// replication gate is in force: the key is destroyed on the primary, and a
+	// failover to a standby that missed the commit would bring it back.
+	ConfirmedOnStandby bool
+
 	// Retained describes a copy kept past this erasure under a retention
 	// obligation, if there is one. An attestation that did not mention it
 	// would be a false statement: operational access is gone, but the data is
@@ -192,6 +207,10 @@ type Compliance struct {
 // — the canonical usually does not — because the mint path resolves before it
 // checks. Tombstoning only the identifiers that held keys is the defect this
 // product shipped with once, and the schema now refuses to let it recur.
+//
+// Like a mint, an erasure is refused with ErrReplicationNotEnforced unless its
+// commit will wait for a synchronous standby. A refusal changes nothing and
+// can be retried.
 func (s *Store) Shred(ctx context.Context, subject, reason string) (*Attestation, error) {
 	return s.ShredRequest(ctx, subject, Request{Reason: reason})
 }
@@ -230,6 +249,11 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	if _, err := tx.Exec(ctx,
 		`SELECT 1 FROM subject WHERE canonical_id = $1 ORDER BY subject_id FOR UPDATE`, canonical); err != nil {
 		return nil, fmt.Errorf("pgstore: locking group: %w", err)
+	}
+
+	confirmed, err := s.durabilityGate(ctx, tx)
+	if err != nil {
+		return nil, err
 	}
 
 	// Whether anything is retained decides what this erasure means, so it is
@@ -289,8 +313,9 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	}
 	att := &Attestation{
 		Subject: subject, Canonical: canonical, Reason: reason, ErasedAt: now,
-		PropagatedBy: now.Add(s.propagationSLA),
-		Retained:     retained,
+		PropagatedBy:       now.Add(s.propagationSLA),
+		ConfirmedOnStandby: confirmed,
+		Retained:           retained,
 	}
 	if !req.RequestedAt.IsZero() {
 		elapsed := now.Sub(req.RequestedAt)

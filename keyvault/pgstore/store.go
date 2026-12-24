@@ -264,7 +264,8 @@ type Key struct {
 
 // Keys resolves or mints keys for subjects, recording which dataset asked.
 //
-// Minting is gated on synchronous replication; resolving is not. A batch that
+// Minting is gated on synchronous replication, and so is attaching a retention
+// hold (KeysWithRetention); resolving is not. A batch that
 // contains even one new subject therefore needs a standby, while a batch of
 // subjects already known proceeds during an outage — the degradation the
 // design offers, applied per batch rather than per service.
@@ -493,6 +494,17 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 			return nil, err
 		}
 		enforcing = e
+	} else if days > 0 {
+		// A hold on a subject that already has its key. Lost to a failover, the
+		// key would be gone for good at the next erasure, or purged on the old
+		// date, inside the obligation. A mint in the same batch has already run
+		// the gate for the one commit both share.
+		if err := s.needRestricted("retaining a key under a retention class"); err != nil {
+			return nil, err
+		}
+		if _, err := s.durabilityGate(ctx, tx); err != nil {
+			return nil, err
+		}
 	}
 
 	// Everything below is set-based, one statement per batch.
@@ -845,6 +857,9 @@ func (s *Store) mintBatch(ctx context.Context, tx pgx.Tx, targets []string,
 }
 
 // aliasBatch records identifiers that resolve elsewhere and hold no key.
+//
+// It asserts nothing new: a target other than the identifier itself came from
+// that identifier's own row, which Link wrote and the gate covered.
 func (s *Store) aliasBatch(ctx context.Context, tx pgx.Tx, aliases, targets []string) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO subject (subject_id, canonical_id)
