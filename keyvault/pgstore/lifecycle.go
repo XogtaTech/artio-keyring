@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,52 +36,42 @@ func (s *Store) Link(ctx context.Context, subject, master, authority, reference 
 		}
 	}
 
+	if err := s.createSubjects(ctx, subject, master); err != nil {
+		return nil, err
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	ids, err := lockIdentities(ctx, tx, subject, master)
+	if err != nil {
+		return nil, err
+	}
+
 	// A link involving an erased identity would either resurrect a key into a
-	// live group or silently extend an erasure to data nobody erased.
+	// live group or silently extend an erasure to data nobody erased. Asked
+	// under the locks, so an erasure of either is wholly before this or after.
 	for _, id := range []string{subject, master} {
-		var at *time.Time
-		err := tx.QueryRow(ctx, `
-			SELECT s.shredded_at FROM subject s
-			WHERE s.subject_id = $1
-			   OR s.subject_id = (SELECT canonical_id FROM subject WHERE subject_id = $1)
-			ORDER BY s.shredded_at NULLS LAST LIMIT 1`, id).Scan(&at)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return nil, fmt.Errorf("pgstore: checking %s: %w", id, err)
-		}
-		if at != nil {
+		if at := ids.erasedAt(id); at != nil {
 			return nil, fmt.Errorf("%w: %s was erased at %s",
 				ErrLinkRefused, id, at.Format(time.RFC3339))
 		}
 	}
 
-	// The master must exist as a row before anything can reference it. It
-	// usually holds no key: it comes into being here, and data keeps landing
-	// under the source-local keys that already exist.
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO subject (subject_id, canonical_id) VALUES ($1, $1)
-		ON CONFLICT (subject_id) DO NOTHING`, master); err != nil {
-		return nil, fmt.Errorf("pgstore: creating master %s: %w", master, err)
+	// Point the subject, the master, and everything already pointing at either,
+	// at what the master resolves to, which is not always the master itself: it
+	// may have been linked to another identity already. Transitivity is handled
+	// here rather than at read time so that resolution is a column lookup and
+	// never a recursive walk. Where the two are one identity already, the named
+	// master becomes the one it resolves to.
+	canonical := ids.root(master)
+	if ids.root(subject) == canonical {
+		canonical = master
 	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO subject (subject_id, canonical_id) VALUES ($1, $2)
-		ON CONFLICT (subject_id) DO NOTHING`, subject, master); err != nil {
-		return nil, fmt.Errorf("pgstore: creating subject %s: %w", subject, err)
-	}
-
-	// Point the subject, and everything already pointing at it, at the master.
-	// Transitivity is handled here rather than at read time so that resolution
-	// is a column lookup and never a recursive walk.
-	if _, err := tx.Exec(ctx, `
-		UPDATE subject SET canonical_id = $2
-		 WHERE subject_id = $1
-		    OR canonical_id = (SELECT canonical_id FROM subject WHERE subject_id = $1)`,
-		subject, master); err != nil {
+	if err := ids.pointAt(ctx, tx, canonical); err != nil {
 		return nil, fmt.Errorf("pgstore: linking %s: %w", subject, err)
 	}
 	if _, err := tx.Exec(ctx, `
@@ -88,17 +79,17 @@ func (s *Store) Link(ctx context.Context, subject, master, authority, reference 
 		VALUES ($1, $2, $3, $4)`, subject, master, authority, reference); err != nil {
 		return nil, fmt.Errorf("pgstore: recording link: %w", err)
 	}
-	// After the updates, which are where a link waits for other requests' row
-	// locks. A refusal rolls them back.
+	// After the row locks, which are where a link waits for other requests. A
+	// refusal rolls everything back.
 	if _, err := s.durabilityGate(ctx, tx); err != nil {
 		return nil, err
 	}
 
-	group, err := groupOf(ctx, tx, master)
+	group, err := groupOf(ctx, tx, canonical)
 	if err != nil {
 		return nil, err
 	}
-	if err := notify(ctx, tx, LinkChannel, master); err != nil {
+	if err := notify(ctx, tx, LinkChannel, canonical); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -110,6 +101,63 @@ func (s *Store) Link(ctx context.Context, subject, master, authority, reference 
 	// re-read: a merge is rare and a wrong canonical is not.
 	s.index.Forget(group)
 	return group, nil
+}
+
+// createSubjects makes sure each subject has a row, holding no key, for Link to
+// lock. An MDM master often comes into being here.
+//
+// In a transaction of its own: a row inserted by the link's would be locked
+// before the ones already there, out of subject order, and could deadlock with
+// a mint. The commit does not wait for the standby, because the row alone says
+// nothing and the link's commit, which does wait, comes after it.
+// The gate and the erasure check still come first, so a link that will be
+// refused leaves no row behind.
+func (s *Store) createSubjects(ctx context.Context, subjects ...string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("pgstore: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	found := map[string]bool{}
+	erased := false
+	rows, err := tx.Query(ctx,
+		`SELECT subject_id, shredded_at IS NOT NULL FROM subject WHERE subject_id = ANY($1)`, subjects)
+	if err != nil {
+		return fmt.Errorf("pgstore: looking for %v: %w", subjects, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var gone bool
+		if err := rows.Scan(&id, &gone); err != nil {
+			return fmt.Errorf("pgstore: looking for %v: %w", subjects, err)
+		}
+		found[id] = true
+		erased = erased || gone
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("pgstore: looking for %v: %w", subjects, err)
+	}
+	if erased || !slices.ContainsFunc(subjects, func(id string) bool { return !found[id] }) {
+		return nil
+	}
+	if _, err := s.durabilityGate(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = local`); err != nil {
+		return fmt.Errorf("pgstore: creating %v: %w", subjects, err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO subject (subject_id, canonical_id)
+		SELECT DISTINCT u.sid, u.sid FROM unnest($1::text[]) AS u(sid) ORDER BY u.sid
+		ON CONFLICT (subject_id) DO NOTHING`, subjects); err != nil {
+		return fmt.Errorf("pgstore: creating %v: %w", subjects, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("pgstore: creating %v: %w", subjects, err)
+	}
+	return nil
 }
 
 func groupOf(ctx context.Context, tx pgx.Tx, canonical string) ([]string, error) {
@@ -231,29 +279,29 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var canonical string
-	err = tx.QueryRow(ctx,
-		`SELECT canonical_id FROM subject WHERE subject_id = $1`, subject).Scan(&canonical)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("pgstore: unknown subject %s", subject)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("pgstore: resolving %s: %w", subject, err)
-	}
-
 	// Lock the whole group for the duration, so a concurrent mint cannot
-	// slip a key in between the tombstone and the commit, and so the
-	// erasure waits for every reveal holding one of its rows (ResolveHeld).
-	// In subject order, the order ResolveHeld takes them in, so the two
-	// cannot deadlock.
-	if _, err := tx.Exec(ctx,
-		`SELECT 1 FROM subject WHERE canonical_id = $1 ORDER BY subject_id FOR UPDATE`, canonical); err != nil {
-		return nil, fmt.Errorf("pgstore: locking group: %w", err)
+	// slip a key in between the tombstone and the commit, a concurrent link
+	// cannot move part of the group, and the erasure waits for every reveal
+	// holding one of its rows (ResolveHeld).
+	ids, err := lockIdentities(ctx, tx, subject)
+	if err != nil {
+		return nil, err
+	}
+	if !ids.known(subject) {
+		return nil, fmt.Errorf("pgstore: unknown subject %s", subject)
 	}
 
 	confirmed, err := s.durabilityGate(ctx, tx)
 	if err != nil {
 		return nil, err
+	}
+
+	// A vault that ran a release up to v1.6.4 may hold a group left in pieces
+	// (deploy/identity/check.sql). Put this one together first, so that the
+	// erasure is of the person whatever happened to their rows before.
+	canonical := ids.root(subject)
+	if err := ids.pointAt(ctx, tx, canonical); err != nil {
+		return nil, fmt.Errorf("pgstore: gathering the group of %s: %w", subject, err)
 	}
 
 	// Whether anything is retained decides what this erasure means, so it is

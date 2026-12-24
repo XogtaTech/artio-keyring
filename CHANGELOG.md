@@ -5,6 +5,29 @@ Earlier releases are described on the GitHub releases page.
 ## v1.6.5 (unreleased)
 
 ### Fixed
+- An erasure could miss one of a person's identifiers and still issue its
+  attestation, because the identifier had fallen out of the person's group. A
+  load wrote back the canonical identity it had read, undoing a link made in
+  between. A load no longer writes `canonical_id`.
+- Three links could leave the same gap, the first with no race at all: linking
+  to a master that had itself been linked to another; two links at once; and a
+  link overtaken by an erasure of its master. A link now locks both groups,
+  reads them under the lock, and points them at what the master resolves to.
+- An erasure follows canonical pointers both ways, so it covers the whole person
+  even where an earlier release left the group in pieces. An erasure that waited
+  for a link answered "unknown subject"; it now covers the group as the link
+  left it.
+- Mints lock rows in subject order, as links, erasures and reveals do. Two mints
+  of the same new subjects, or a mint and a link, could deadlock.
+
+### Upgrade
+- **Check a vault that has links.** `deploy/identity/check.sql` lists identifiers
+  left outside their group and changes nothing; no rows means the vault is
+  sound. `deploy/identity/repair.sql` puts the groups back together and prints
+  the people whose erasure was incomplete, to be erased again. Upgrade every
+  vault process first: an older one can still undo a link.
+
+### Fixed: replication gate
 - An erasure was not gated on synchronous replication, as a mint is. Losing the
   primary just after an erasure committed without a standby could promote a
   database that still held the key, after the attestation was issued. An
