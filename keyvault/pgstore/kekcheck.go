@@ -89,7 +89,7 @@ func (s *Store) CheckKEKs(ctx context.Context) ([]KEKCheck, error) {
 		for _, version := range k.set.Versions() {
 			c, err := s.checkKEK(ctx, k.set, version, k.query)
 			if err != nil {
-				return out, fmt.Errorf("pgstore: checking the %s KEK version %d: %w", c.Kind, version, err)
+				return out, fmt.Errorf("pgstore: checking the %s KEK version %d: %w", k.set.Label(), version, err)
 			}
 			out = append(out, c)
 			if c.Rows > 0 && c.Opened == 0 {
