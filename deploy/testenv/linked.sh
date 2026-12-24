@@ -4,6 +4,8 @@
 #
 #   make dr-up test-linked
 #
+# On Linux the daemon locks its memory, so run it with `ulimit -l unlimited`.
+#
 # Values are written before a link, after it and after a second link, with a
 # KEK rotation in between. Every one must open by every name of the person on
 # both daemons, and none by any name once the person is erased. The demo and
@@ -23,7 +25,7 @@ umask 077
 PIDS=()
 stop() { [ ${#PIDS[@]} -eq 0 ] || kill "${PIDS[@]}" 2>/dev/null || true; wait 2>/dev/null || true; PIDS=(); }
 trap 'stop; docker exec "$PRIMARY" dropdb -U postgres --if-exists --force "${DB:-none}" >/dev/null 2>&1; rm -rf "$W"' EXIT
-die() { echo "FAIL $*" >&2; tail -20 "$W"/*.log >&2 || true; exit 1; }
+die() { echo "FAIL $*" >&2; for f in "$W"/*.log; do echo "-- $f"; tail -n 20 "$f"; done >&2 || true; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 
 (cd keyvault && go build -o "$W/artio-keyringd" ./cmd/artio-keyringd)

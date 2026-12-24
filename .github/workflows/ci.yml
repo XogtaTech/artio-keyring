@@ -194,7 +194,11 @@ jobs:
       # after a link open by every name, and answer 410 by every name once
       # the person is erased.
       - name: make test-linked
-        run: make test-linked
+        run: |
+          # The daemon locks its memory, as it must, and refuses to start on
+          # the runner's default limit.
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          make test-linked
 
       - name: Container logs on failure
         if: failure()
