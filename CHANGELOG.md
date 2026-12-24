@@ -2,7 +2,7 @@
 
 Earlier releases are described on the GitHub releases page.
 
-## v1.6.5 (unreleased)
+## v1.6.5
 
 ### Fixed
 - A linked person could not be read back. `/v1/decrypt`, `/v1/reveal/decrypt`
