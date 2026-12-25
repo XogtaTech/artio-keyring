@@ -20,7 +20,7 @@ Earlier releases are described on the GitHub releases page.
 - A load with a retention class leaves a retained copy as it is when it has the person's present key,
   and only moves its expiry. It used to make it anew each time.
 
-## v1.7.0 (unreleased)
+## v1.7.0
 
 ### Fixed
 - **Postgres's statistics held whole wrapped keys, those of erased people too.** Every `ANALYZE`,
@@ -38,8 +38,8 @@ Earlier releases are described on the GitHub releases page.
   `rotate -kind restricted` moves the copies, with an approval of its own.
 - One key that did not open ended its batch of a rotation, and every later run met it again, with
   the answer of a refused approval. It is left, counted and named in the daemon's log; the others
-  move, and the answer is 422. A call ends after 20,000 rows looked at and not moved, and gives
-  a `place` for the next one, so that many of them keep no other row from being reached.
+  move, and the answer is 422. A call ends after 20,000 rows, moved or not, and gives a `place`
+  for the next one, so that many of them keep no other row from being reached.
 - `rotate -from` a version that the vault does not hold is refused as that.
 - The health answer's `retirable_kek_versions` names no version under which there is a retained
   copy. `retirable_restricted_kek_versions` is new.
@@ -47,6 +47,16 @@ Earlier releases are described on the GitHub releases page.
   as a metric, and `-check-keks` ends with an error. Until now only a KEK newer than the current
   one was missed. `-match-hex-keks` ends with 3 when what is here matches and rows need a KEK
   that is not: keep the hex files then.
+- A link made while a vault process was not listening for it was not noticed: a
+  dropped connection, or a read-only vault, which hears no notification. New
+  data for that identifier went on under its own key instead of its master's.
+  Each sweep for erasures now looks for links too.
+- A vault whose primary was brought back from an older image went on minting. PostgreSQL
+  confirms a commit once the standby has flushed that far, and a standby with newer rows
+  had, so it confirmed keys, erasures, links and holds that it never applies. A
+  synchronous standby now counts once it has replayed something written after it connected,
+  and not at all if it is ahead. Without one these writes are refused as they
+  are without a standby (503, retryable), and the reason names the cause.
 
 ### Added
 - KEKs can be kept in a KMS: HashiCorp Vault Transit, Ranger KMS (with Kerberos) or AWS
@@ -108,22 +118,6 @@ The default is unchanged: hex KEKs in owner-only files.
   `AWS_ENDPOINT_URL_KMS` has to be a name AWS gives an endpoint of KMS, and the
   container credential agent has to be on the machine. Keys of the AWS European Sovereign
   Cloud (`aws-eusc`) are taken.
-
-### Fixed
-- A link made while a vault process was not listening for it was not noticed: a
-  dropped connection, or a read-only vault, which hears no notification. New
-  data for that identifier went on under its own key instead of its master's.
-  Each sweep for erasures now looks for links too.
-
-## v1.6.7 (unreleased)
-
-### Fixed
-- A vault whose primary was brought back from an older image went on minting. PostgreSQL
-  confirms a commit once the standby has flushed that far, and a standby with newer rows
-  had, so it confirmed keys, erasures, links and holds that it never applies. A
-  synchronous standby now counts once it has replayed something written after it connected,
-  and not at all if it is ahead. Without one these writes are refused as they
-  are without a standby (503, retryable), and the reason names the cause.
 
 ## v1.6.6
 
