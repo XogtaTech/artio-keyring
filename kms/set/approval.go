@@ -11,9 +11,9 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/xogtatech/artio-keyring/kms/wrapped"
 )
@@ -174,13 +174,13 @@ func Words(raw []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// A letter of another alphabet can look like one of ours, in a host name too.
+	odd := false
 	shown := func(v string) string {
-		return strings.Map(func(r rune) rune {
-			if unicode.IsPrint(r) {
-				return r
-			}
-			return '?'
-		}, v)
+		q := strconv.QuoteToASCII(v)
+		q = strings.ReplaceAll(q[1:len(q)-1], `\"`, `"`)
+		odd = odd || q != v
+		return q
 	}
 	var b strings.Builder
 	line := func(name, value string) { fmt.Fprintf(&b, "  %-22s %s\n", name, shown(value)) }
@@ -211,6 +211,10 @@ func Words(raw []byte) (string, error) {
 	} else {
 		side("from", s.From)
 		side("to", s.To)
+	}
+	if odd {
+		return "WARNING: this request has characters that are not plain letters, digits and signs. They are shown as\n" +
+			"\\u and a number. A name that should have none may be made to look like another one.\n\n" + b.String(), nil
 	}
 	return b.String(), nil
 }

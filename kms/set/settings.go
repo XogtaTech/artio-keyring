@@ -2,8 +2,10 @@ package set
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -41,10 +43,30 @@ func (s settings) Get(name string) string {
 	if v, ok := s[name]; ok {
 		return v
 	}
-	if name == "ARTIO_TLS_MIN" || strings.HasPrefix(name, "AWS_CONTAINER_") {
+	switch {
+	case name == "ARTIO_TLS_MIN", strings.HasPrefix(name, "AWS_CONTAINER_"),
+		// Not taken by any provider, and refused by the one that is asked for it: it has
+		// to see it, or it would use the node's identity in place of the pod's.
+		name == "AWS_WEB_IDENTITY_TOKEN_FILE",
+		name == "IDENTITY_ENDPOINT", name == "IDENTITY_HEADER",
+		slices.Contains(podIdentity, name) && s.podIdentity():
 		return os.Getenv(name)
 	}
 	return ""
+}
+
+// podIdentity is what a platform sets in a pod for one identity, which is several
+// names: they are taken together or not at all, and an identity in the settings is
+// never completed with a part of another.
+var podIdentity = []string{"AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_FEDERATED_TOKEN_FILE", "AZURE_AUTHORITY_HOST"}
+
+func (s settings) podIdentity() bool {
+	for _, name := range append([]string{"AZURE_CLIENT_SECRET_FILE", "AZURE_KMS_ACCESS_TOKEN_FILE"}, podIdentity...) {
+		if s[name] != "" {
+			return false
+		}
+	}
+	return os.Getenv("AZURE_FEDERATED_TOKEN_FILE") != ""
 }
 
 // Secret implements kms.Settings: from NAME_FILE, a file its owner alone may read.
@@ -68,4 +90,25 @@ func (s settings) Secret(name string) (string, error) {
 		return "", fmt.Errorf("%s_FILE: %w", name, err)
 	}
 	return strings.TrimSpace(string(b)), nil
+}
+
+// sameLogin is whether two identities are one to the KMS: the same settings, and the
+// same credentials in the files they name or, where neither names any, the machine's.
+func sameLogin(a, b string) bool {
+	of := func(dir string) (settings, error) {
+		s, err := readSettings(dir)
+		for name, v := range s {
+			if strings.HasPrefix(v, dir+string(filepath.Separator)) {
+				raw, err := os.ReadFile(v) // #nosec G304 -- a file of that identity
+				if err != nil {
+					return nil, err
+				}
+				s[name] = string(raw)
+			}
+		}
+		return s, err
+	}
+	x, err1 := of(a)
+	y, err2 := of(b)
+	return err1 == nil && err2 == nil && maps.Equal(x, y)
 }

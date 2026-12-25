@@ -31,11 +31,11 @@ import (
 
 // Prefix starts every stored key:
 //
-//	artio-wrapped-key-v2.<kind>.<version>.<vault id>.<approver>.<previous>.<move>.<sealed key>.<sealed data key>
+//	artio-wrapped-key-v2.<kind>.<version>.<vault id>.<approver>.<place>.<previous>.<move>.<sealed key>.<sealed data key>
 //
 // It is one line without spaces or commas and holds no secret. The first three
 // fields in the clear only make a refusal readable: what counts is the binding the
-// caller expects. The three after them are the pins, which the seal authenticates and
+// caller expects. The four after them are the pins, which the seal authenticates and
 // Open returns.
 const Prefix = "artio-wrapped-key-v2"
 
@@ -45,6 +45,10 @@ type Pins struct {
 	// Approver is the public key of the approver of this KMS, base64url. A move to
 	// another KMS needs their signature.
 	Approver string
+	// Place is a digest of where that KMS is: its address, the CA it is verified with
+	// and the key. The approver signed for it, so settings that name another place do
+	// not open the key, not even through a server that passes everything on.
+	Place string
 	// Previous is that of the KMS the vault came from, and Move the number of the move,
 	// or both are empty. They are in the keys, so that a vault cannot forget that it has
 	// a KMS it did not retire. The number tells one move from a later one between the
@@ -55,6 +59,9 @@ type Pins struct {
 func (p Pins) check() error {
 	if !IsPin(p.Approver) {
 		return errors.New("a key is wrapped for an approver, and none is named")
+	}
+	if p.Place == "" || strings.ContainsAny(p.Place, ". ,\n") {
+		return errors.New("a key is wrapped for a place, and none is named")
 	}
 	if p.Previous != "" && !IsPin(p.Previous) {
 		return errors.New("the approver of the previous KMS is not a public key")
@@ -74,9 +81,15 @@ func IsPin(s string) bool {
 // ErrPins means keys that belong together name different approvers.
 var ErrPins = errors.New("the vault's keys do not all name the same approvers")
 
+// ErrPlace means settings that name another KMS, or another way to it, than the key was
+// wrapped for.
+var ErrPlace = errors.New("the KMS's address, its CA or its key is not the one that the approver of this vault signed for. " +
+	"Putting another one here needs their approval, as a move does")
+
 // with are the pins of keys that have p, some of them, and q: the same, but for the
 // ones made after the previous KMS was retired, which no longer name it.
 func (p Pins) with(q Pins) (Pins, error) {
+	p.Place, q.Place = "", "" // each kind of key has its own
 	switch {
 	case p == (Pins{}) || p == q || p == Pins{Approver: q.Approver}:
 		return q, nil
@@ -137,7 +150,7 @@ func (b Binding) String() string {
 
 // bound is the binding with the pins, which is what the seal authenticates.
 func (b Binding) bound(p Pins) string {
-	return fmt.Sprintf("%s approver=%s previous=%s move=%s", b, p.Approver, p.Previous, p.Move)
+	return fmt.Sprintf("%s approver=%s place=%s previous=%s move=%s", b, p.Approver, p.Place, p.Previous, p.Move)
 }
 
 // StartTimeout bounds everything a start asks of the KMS, tries and waits
@@ -162,12 +175,14 @@ type Keeper struct {
 	// never what a stored key names: otherwise whoever could replace the file
 	// could have the vault use a key they know.
 	Keys map[string]string
-	Log  *slog.Logger
+	// Places are where those keys are (Pins.Place), as this keeper's settings say.
+	Places map[string]string
+	Log    *slog.Logger
 
 	pins Pins // of the keys seen so far
 }
 
-// Pins are those of the keys this keeper has opened or wrapped, which go together.
+// Pins, without a place, are those of the keys this keeper has opened or wrapped, which go together.
 func (k *Keeper) Pins() Pins { return k.pins }
 
 func (k *Keeper) same(p Pins) error {
@@ -182,13 +197,14 @@ func (k *Keeper) same(p Pins) error {
 	return nil
 }
 
-// Wrap seals key for b, with pins, and returns the stored form. It refuses other pins
-// than the ones of the keys this keeper has seen.
+// Wrap seals key for b, with pins and this keeper's place for it, and returns the stored
+// form. It refuses other pins than the ones of the keys this keeper has seen.
 func (k *Keeper) Wrap(ctx context.Context, b Binding, pins Pins, key []byte) (form string, err error) {
 	kmsKey, err := k.kmsKey(b)
 	if err != nil {
 		return "", err
 	}
+	pins.Place = k.Places[b.Kind]
 	if err := k.same(pins); err != nil {
 		return "", err
 	}
@@ -213,7 +229,7 @@ func (k *Keeper) Wrap(ctx context.Context, b Binding, pins Pins, key []byte) (fo
 		return "", err
 	}
 	sealed := aead.Seal(nonce, nonce, key, []byte(b.bound(pins)))
-	return strings.Join([]string{Prefix, b.Kind, strconv.Itoa(b.Version), b.VaultID, pins.Approver, pins.Previous, pins.Move,
+	return strings.Join([]string{Prefix, b.Kind, strconv.Itoa(b.Version), b.VaultID, pins.Approver, pins.Place, pins.Previous, pins.Move,
 		base64.RawURLEncoding.EncodeToString(sealed), dk.Sealed}, "."), nil
 }
 
@@ -226,26 +242,30 @@ func (k *Keeper) Open(ctx context.Context, b Binding, form string) (key []byte, 
 	}
 	start, ref := time.Now(), ""
 	defer func() { k.audit("open", kmsKey, b, ref, start, err) }()
-	f := strings.SplitN(form, ".", 9)
-	if len(f) != 9 || f[0] != Prefix {
+	f := strings.SplitN(form, ".", 10)
+	if len(f) != 10 || f[0] != Prefix {
 		return nil, ErrNotWrapped
 	}
 	if f[1] != b.Kind || f[2] != strconv.Itoa(b.Version) || f[3] != b.VaultID {
 		return nil, fmt.Errorf("%w: it is the %.32s key version %.20s of vault %.40s, and this is the %s key version %d of vault %s",
 			ErrBinding, f[1], f[2], f[3], b.Kind, b.Version, b.VaultID)
 	}
-	pins := Pins{Approver: f[4], Previous: f[5], Move: f[6]}
+	pins := Pins{Approver: f[4], Place: f[5], Previous: f[6], Move: f[7]}
 	if err := pins.check(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrBinding, err)
 	}
-	sealed, err := base64.RawURLEncoding.DecodeString(f[7])
+	// Before anything is asked there.
+	if pins.Place != k.Places[b.Kind] {
+		return nil, ErrPlace
+	}
+	sealed, err := base64.RawURLEncoding.DecodeString(f[8])
 	if err != nil {
 		return nil, fmt.Errorf("%w: its sealed key is not base64url", ErrBinding)
 	}
 	var dk []byte
 	defer func() { clear(dk) }()
 	if err = k.ask(ctx, func(ctx context.Context) (err error) {
-		dk, ref, err = k.Provider.Open(ctx, kmsKey, f[8], b.bound(pins))
+		dk, ref, err = k.Provider.Open(ctx, kmsKey, f[9], b.bound(pins))
 		return err
 	}); err != nil {
 		return nil, err
@@ -269,11 +289,11 @@ func (k *Keeper) Open(ctx context.Context, b Binding, form string) (key []byte, 
 
 // Said are the pins of a stored key as it has them in the clear. Only Open proves them.
 func Said(form string) (Pins, error) {
-	f := strings.SplitN(strings.TrimSpace(form), ".", 9)
-	if len(f) != 9 || f[0] != Prefix {
+	f := strings.SplitN(strings.TrimSpace(form), ".", 10)
+	if len(f) != 10 || f[0] != Prefix {
 		return Pins{}, ErrNotWrapped
 	}
-	p := Pins{Approver: f[4], Previous: f[5], Move: f[6]}
+	p := Pins{Approver: f[4], Place: f[5], Previous: f[6], Move: f[7]}
 	return p, p.check()
 }
 

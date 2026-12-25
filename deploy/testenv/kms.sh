@@ -102,7 +102,9 @@ change() { # change <command> <flag>...: prepare, activate, tidy
     key_set tidy -base "$BASE" -dev-allow-unprotected-memory; }
 target() { printf '%s\n' -kms "$KMS_NAME" -kms-key "operational=$KMS_OP" -kms-key "restricted=$KMS_RES" \
   -identity "$(identity primary)" -custodian "$(identity custodian)" -approver "$APPROVER"; }
-derive() { rm -rf "${W:?}/site"; key_set derive -base "$BASE" -dev-allow-unprotected-memory -kind operational -identity "$(identity standby)" -out "$W/site"; }
+site() { # the read-only vault's set: the operational KEKs alone, and its own identity
+  rm -rf "${W:?}/site"; cp -R "$BASE/active/current" "$W/site"; chmod -R u+w "$W/site"
+  rm "$W"/site/restricted.*; cp "$(identity standby)/kms.env" "$W/site/identity/kms.env"; }
 
 ARTIO_KEYRING_DSN_FILE="$W/dsn" "$W/artio-keyringd" -migrate >"$W/migrate.log" 2>&1 || die "applying the schema"
 ID=$(sql 'SELECT vault_id FROM vault_state')
@@ -123,7 +125,7 @@ TARGET=(); while IFS= read -r x; do TARGET+=("$x"); done < <(target)
 change init "${TARGET[@]}" || die "making the key set"
 ENV=()
 (primary "${SET[@]}") & PIDS+=($!); ready "$API"
-derive || die "a set for the standby"
+site
 (standby -kek-set "$W/site") & PIDS+=($!); ready "$API_STANDBY"
 matches | sed 's/^/   /' || die "the KEKs in the set were not matched with the hex ones"
 matches "$W/other" >/dev/null && die "matched another KEK"
@@ -214,6 +216,7 @@ cat > "$W/approval.json" <<JSON
  "Approvals":[{"Reviewer":"bob","Commit":"9f3ac40b9f3ac40b9f3ac40b9f3ac40b9f3ac40b"},
               {"Reviewer":"carol","Commit":"9f3ac40b9f3ac40b9f3ac40b9f3ac40b9f3ac40b"}]}
 JSON
+change remove -key operational.1 && die "removed a KEK that rows are under"
 "$W/artio-keyring" rotate -from 1 -authorization "$W/approval.json" | sed 's/^/   /'
 stop
 change remove -key operational.1 || die "removing the old KEK" # not the restricted one: the retained copy is still under it
@@ -224,7 +227,7 @@ echo "   everything opens with the operational KEK version 1 gone"
 
 say "a failover while the KMS is down"
 stop
-derive || die "the standby's set after the rotation"
+site
 (primary "${SET[@]}") & PIDS+=($!); ready "$API"
 (standby -kek-set "$W/site") & PIDS+=($!); ready "$API_STANDBY"
 kms_pause

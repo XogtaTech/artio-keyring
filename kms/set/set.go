@@ -19,8 +19,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -32,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/xogtatech/artio-keyring/kms"
 	"github.com/xogtatech/artio-keyring/kms/open"
@@ -43,8 +46,6 @@ type Meta struct {
 	Vault string            `json:"vault"`
 	KMS   string            `json:"kms"`
 	Keys  map[string]string `json:"keys"`
-	// Derived says that this is a reading site's copy, which has no previous set.
-	Derived bool `json:"derived,omitempty"`
 }
 
 // Key names one of the vault's keys.
@@ -86,9 +87,35 @@ const (
 	identityDir    = "identity"
 	approvalFile   = "approval"   // what a switch to this set was approved with
 	retirementFile = "retirement" // what gave up the previous KMS
-	link           = "active"
-	requestFile    = "request"
+	abandonedFile  = "abandoned"  // the moves from here that the vault came back from
+	removedFile    = "removed"    // the versions that were taken out
 )
+
+// records are the files of a set that belong to its history, and to its digest.
+var records = []string{approvalFile, retirementFile, abandonedFile, removedFile}
+
+// names in a base directory, and in each <name>.
+const (
+	link        = "active"
+	requestFile = "request"
+	lockFile    = ".lock"
+	fromFile    = "from" // the state of the vault that <name> was built from
+	usedFile    = "used" // <name> has been in use, so rows may need its keys
+	staging     = ".previous-"
+)
+
+// lock takes the base for one command. What a command read is then still so when it
+// writes; between two commands it is Activate that asks again.
+func lock(base string) (unlock func(), err error) {
+	f, err := os.OpenFile(filepath.Join(base, lockFile), os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- the vault's own key directory
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, errors.Join(fmt.Errorf("another command is changing the key sets in %s: %w", base, err), f.Close())
+	}
+	return func() { _ = f.Close() }, nil
+}
 
 // Load reads a set's description.
 func Load(dir string) (*Set, error) {
@@ -153,7 +180,69 @@ func (m Meta) keeper(identity string, log *slog.Logger) (*wrapped.Keeper, error)
 	if err != nil {
 		return nil, err
 	}
-	return &wrapped.Keeper{Provider: p, Name: m.KMS, Keys: m.Keys, Log: log}, nil
+	k := &wrapped.Keeper{Provider: p, Name: m.KMS, Keys: m.Keys, Places: map[string]string{}, Log: log}
+	for kind, name := range m.Keys {
+		if kind == ApproverKind {
+			k.Places[kind] = "any" // on the approver's own machine it is theirs to say
+			continue
+		}
+		at, _, err := m.where(p, name)
+		if err != nil {
+			return nil, err
+		}
+		k.Places[kind] = m.place(at)
+	}
+	return k, nil
+}
+
+// where says where a KMS key is, for a person, and until when the CA there lasts.
+func (m Meta) where(p kms.Provider, name string) (at KMSKey, caUntil time.Time, err error) {
+	w, err := p.Where(name)
+	if err != nil {
+		return at, caUntil, err
+	}
+	at = KMSKey{Name: name, Address: w.Address, CA: "the system's roots"}
+	if w.CAFile != "" {
+		at.CA, caUntil, err = readCA(w.CAFile)
+	}
+	return at, caUntil, err
+}
+
+// place is wrapped.Pins.Place for a key.
+func (m Meta) place(at KMSKey) string {
+	b, _ := json.Marshal([]string{m.KMS, at.Name, at.Address, at.CA})
+	sum := sha256.Sum256(b)
+	return b64.EncodeToString(sum[:])
+}
+
+// readCA is the fingerprint of the certificates in a CA file, in no order, and when the
+// last of them ends.
+func readCA(file string) (fingerprint string, until time.Time, err error) {
+	raw, err := os.ReadFile(file) // #nosec G304 -- the CA file of a KMS identity
+	if err != nil {
+		return "", until, fmt.Errorf("the CA: %w", err)
+	}
+	var sums []string
+	for {
+		var b *pem.Block
+		if b, raw = pem.Decode(raw); b == nil {
+			break
+		}
+		c, err := x509.ParseCertificate(b.Bytes)
+		if err != nil {
+			return "", until, fmt.Errorf("the CA in %s: %w", file, err)
+		}
+		sum := sha256.Sum256(c.Raw)
+		sums = append(sums, hex.EncodeToString(sum[:]))
+		if c.NotAfter.After(until) {
+			until = c.NotAfter
+		}
+	}
+	if len(sums) == 0 {
+		return "", until, fmt.Errorf("%s has no certificate", file)
+	}
+	slices.Sort(sums)
+	return strings.Join(slices.Compact(sums), "+"), until, nil
 }
 
 // Open opens the keys of the kinds given, or of all, with the vault's identity. All
@@ -203,16 +292,19 @@ func (s *Set) Open(ctx context.Context, log *slog.Logger, kinds ...string) (Keys
 	return keys, pins, nil
 }
 
-// digest is of all that makes a set what it is: its description and its keys as they
-// are stored. Not of the identity, which is renewed.
+// digest is of all that makes a set what it is: its description, its keys as they are
+// stored and its history. Not of the identity, which is renewed.
 func (s *Set) digest() (string, error) {
 	names, err := s.Names()
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
-	for _, f := range append([]string{metaFile}, stringsOf(names)...) {
+	for _, f := range append(append([]string{metaFile}, stringsOf(names)...), records...) {
 		b, err := os.ReadFile(filepath.Join(s.Dir, f)) // #nosec G304 -- as above
+		if errors.Is(err, fs.ErrNotExist) && slices.Contains(records, f) {
+			continue
+		}
 		if err != nil {
 			return "", err
 		}
@@ -220,6 +312,25 @@ func (s *Set) digest() (string, error) {
 		fmt.Fprintf(h, "%s %x\n", f, sum)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// digest is of both sets.
+func (a *Active) digest() (string, error) {
+	d, err := a.Current.digest()
+	if err != nil || a.Previous == nil {
+		return d + "-none", err
+	}
+	p, err := a.Previous.digest()
+	return d + "-" + p, err
+}
+
+// lines are those of one of a set's records.
+func (s *Set) lines(record string) ([]string, error) {
+	b, err := os.ReadFile(filepath.Join(s.Dir, record)) // #nosec G304 -- as above
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return strings.Fields(string(b)), err
 }
 
 func stringsOf(names []Key) []string {
@@ -262,9 +373,9 @@ type draft struct {
 	files map[string]string
 }
 
-// build writes another <name> under base and returns its directory. previous, when
-// there is one, is copied as it is.
-func build(base string, current *draft, currentAsIs, previous *Set) (dir string, err error) {
+// build writes another <name> under base and returns its directory. from is the digest
+// of what it was made from. previous, when there is one, is copied as it is.
+func build(base, from string, current *draft, previous *Set) (dir string, err error) {
 	name := make([]byte, 8)
 	if _, err := rand.Read(name); err != nil {
 		return "", err
@@ -278,12 +389,10 @@ func build(base string, current *draft, currentAsIs, previous *Set) (dir string,
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return "", err
 	}
-	to := filepath.Join(dir, "current")
-	if currentAsIs != nil {
-		err = copyTree(currentAsIs.Dir, to)
-	} else {
-		err = current.write(to)
+	if err := writeFile(filepath.Join(dir, fromFile), []byte(from+"\n")); err != nil {
+		return dir, err
 	}
+	err = current.write(filepath.Join(dir, "current"))
 	if err == nil && previous != nil {
 		err = copyTree(previous.Dir, filepath.Join(dir, "previous"))
 	}
@@ -296,23 +405,47 @@ func build(base string, current *draft, currentAsIs, previous *Set) (dir string,
 	return dir, err
 }
 
-// syncDir puts a directory's entries on the disk. A variable for the test.
-var syncDir = func(dir string) error {
+// synced is told of each directory whose entries were put on the disk. For the test.
+var synced = func(dir string) {}
+
+func syncDir(dir string) error {
 	d, err := os.Open(dir) // #nosec G304 -- the vault's own key directory
 	if err != nil {
 		return err
 	}
+	synced(dir)
 	return errors.Join(d.Sync(), d.Close())
+}
+
+// walk calls each for everything in dir, by its path there. It is opened through root,
+// so that nothing in it is a way out of it, a link put there meanwhile included.
+func walk(dir string, each func(root *os.Root, rel string, e fs.DirEntry) error) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	err = fs.WalkDir(root.FS(), ".", func(rel string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return each(root, rel, e)
+	})
+	return errors.Join(err, root.Close())
 }
 
 // syncTree makes a new directory survive a power cut before the link names it: its
 // files were synced as they were written, and here every directory's entries are.
 func syncTree(dir string) error {
-	return filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
-		if err != nil || !e.IsDir() {
+	return walk(dir, func(root *os.Root, rel string, e fs.DirEntry) error {
+		if !e.IsDir() {
+			return nil
+		}
+		d, err := root.Open(rel)
+		if err != nil {
 			return err
 		}
-		return syncDir(p)
+		synced(filepath.Join(dir, rel))
+		return errors.Join(d.Sync(), d.Close())
 	})
 }
 
@@ -349,21 +482,14 @@ func writeFile(path string, b []byte) error {
 }
 
 func copyTree(from, to string) error {
-	return filepath.WalkDir(from, func(p string, e fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(from, p)
-		if err != nil {
-			return err
-		}
+	return walk(from, func(root *os.Root, rel string, e fs.DirEntry) error {
 		if e.IsDir() {
 			return os.Mkdir(filepath.Join(to, rel), 0o700)
 		}
 		if !e.Type().IsRegular() {
-			return fmt.Errorf("%s is not a file", p)
+			return fmt.Errorf("%s is not a file", filepath.Join(from, rel))
 		}
-		b, err := os.ReadFile(p) // #nosec G304 G122 -- the vault's own key directory, which its user alone may write
+		b, err := root.ReadFile(rel)
 		if err != nil {
 			return err
 		}
@@ -384,11 +510,8 @@ func own(base, dir string) error {
 	if !ok {
 		return nil
 	}
-	return filepath.WalkDir(dir, func(p string, _ fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		return os.Lchown(p, int(st.Uid), int(st.Gid))
+	return walk(dir, func(root *os.Root, rel string, _ fs.DirEntry) error {
+		return root.Lchown(rel, int(st.Uid), int(st.Gid))
 	})
 }
 
@@ -410,22 +533,57 @@ func flip(base, dir string) error {
 }
 
 // tidy removes the directories the link does not name: what a change that broke off
-// left, and what one that finished replaced.
-func tidy(base string) error {
+// left, and what one that finished replaced. One that was in use and has a version that
+// the vault has no more stays: rows can be under it.
+func tidy(log *slog.Logger, base string) error {
 	inUse, err := os.Readlink(filepath.Join(base, link))
 	if err != nil {
 		return err
 	}
+	cur, err := Load(Current(base))
+	if err != nil {
+		return err
+	}
+	names, err := cur.Names()
+	if err != nil {
+		return err
+	}
+	known, err := cur.lines(removedFile)
+	if err != nil {
+		return err
+	}
+	known = append(known, stringsOf(names)...)
 	entries, err := os.ReadDir(base)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if e.IsDir() && strings.HasPrefix(e.Name(), "set-") && e.Name() != inUse {
-			if err := os.RemoveAll(filepath.Join(base, e.Name())); err != nil {
-				return err
+		dir := filepath.Join(base, e.Name())
+		if !e.IsDir() || e.Name() == inUse || !(strings.HasPrefix(e.Name(), "set-") || strings.HasPrefix(e.Name(), staging)) {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, usedFile)); err == nil {
+			if only := onlyIn(dir, known); only != "" {
+				log.Warn("this earlier key set has a version that the vault's set does not, and stays", "directory", dir, "version", only)
+				continue
 			}
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// onlyIn names a key of an earlier set that is not among known.
+func onlyIn(dir string, known []string) string {
+	for _, side := range []string{"current", "previous"} {
+		entries, _ := os.ReadDir(filepath.Join(dir, side))
+		for _, e := range entries {
+			if keyFile.MatchString(e.Name()) && !slices.Contains(known, e.Name()) {
+				return e.Name()
+			}
+		}
+	}
+	return ""
 }
