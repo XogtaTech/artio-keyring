@@ -220,7 +220,7 @@ func TestTheSealedFormHasOneSpelling(t *testing.T) {
 	if _, _, err := p.Open(context.Background(), "transit/k", good, "x"); err != nil || asked != 1 {
 		t.Fatalf("%v, asked %d times", err, asked)
 	}
-	for _, other := range append(kmstest.Spellings("vault:v1:AQ"), "vault:v1:AR==", "vault:v1:AQ", "vault:v01:AQ==", "vault:v1:AQ==\n", "vault:v1:A\nQ==", "gcp:AQ") {
+	for _, other := range append(kmstest.Spellings("vault:v1:AQ"), "vault:v1:AR==", "vault:v1:AQ", "vault:v01:AQ==", "vault:v0:AQ==", "vault:v1:AQ==\n", "vault:v1:A\nQ==", "gcp:AQ") {
 		if _, _, err := p.Open(context.Background(), "transit/k", other, "x"); err == nil {
 			t.Errorf("opened %q", other)
 		}

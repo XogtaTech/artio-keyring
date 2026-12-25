@@ -114,8 +114,10 @@ func (p *Provider) Create(ctx context.Context, key, aad string) (kms.DataKey, er
 	return kms.DataKey{Key: dk, Sealed: out.Ciphertext, Ref: ref}, nil
 }
 
-// sealedRE is a ciphertext of Transit's: vault:v<key version>:<base64>.
-var sealedRE = regexp.MustCompile(`^vault:v(?:0|[1-9][0-9]*):([^:]+)$`)
+// sealedRE is a ciphertext of Transit's: vault:v<key version>:<base64>. Versions start at
+// 1; Vault opens v0 as v1, which its first releases wrote, and that would be a second
+// spelling.
+var sealedRE = regexp.MustCompile(`^vault:v[1-9][0-9]*:([^:]+)$`)
 
 func checkSealed(s string) error {
 	m := sealedRE.FindStringSubmatch(s)
