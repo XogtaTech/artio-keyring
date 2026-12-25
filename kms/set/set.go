@@ -284,10 +284,10 @@ func (s *Set) Open(ctx context.Context, log *slog.Logger, kinds ...string) (Keys
 			return fail(fmt.Errorf("opening %s: %w", n, err))
 		}
 		keys[n] = key
-		if pins != (wrapped.Pins{}) && pins != k.Pins() {
-			return fail(wrapped.ErrPins)
+		// By kind, as each can have a login, and so a keeper, of its own.
+		if pins, err = wrapped.Join(pins, k.Pins()); err != nil {
+			return fail(err)
 		}
-		pins = k.Pins()
 	}
 	return keys, pins, nil
 }
