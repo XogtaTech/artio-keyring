@@ -32,10 +32,10 @@ PIDS=()
 stop() { [ ${#PIDS[@]} -eq 0 ] || kill "${PIDS[@]}" 2>/dev/null || true; wait 2>/dev/null || true; PIDS=(); }
 die() { echo "FAIL $*" >&2; for f in "$W"/*.log; do echo "-- $f"; tail -n 20 "$f"; done >&2 || true; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
-KMS_KEYS=(keyring-operational keyring-restricted)
+KMS_KEYS=(keyring-operational keyring-restricted keyring-approver)
 KMS_GRANTS=(
   "custodian keyring-operational create" "custodian keyring-restricted create"
-  "custodian keyring-operational open" # to wrap again
+  "approver keyring-approver create" "approver keyring-approver open"
   "primary keyring-operational open" "primary keyring-restricted open"
   "standby keyring-operational open"
 )
@@ -62,25 +62,20 @@ export ARTIO_KEYRING_API_TOKEN_FILE="$W/token" ARTIO_KEYRING_RESTRICTED_CAPABILI
 export ARTIO_KEYRING_URI="http://127.0.0.1:$API" ARTIO_ALLOW_LOOPBACK_HTTP=1
 
 DEV=(-dev-allow-plaintext -dev-allow-unprotected-memory)
-CUSTODY=(-kek-custody "$KMS_NAME" -kms-key "$KMS_OP")
-RESTRICTED=(-kms-key-restricted "$KMS_RES")
-OP="$W/kek1" RES="$W/restricted1" # the files served from
-PRIOR=()
-AS=primary # whose KMS identity the primary uses
-as() { cat "$W/$1.env"; } # the environment of a KMS identity, for env
-primary() { # primary <version> <flag>...
-  local ver=$1; shift
-  # shellcheck disable=SC2046
-  exec env ${PRIOR[@]+"${PRIOR[@]}"} $(as "$AS") ARTIO_KEYRING_DSN_FILE="$W/dsn" \
-    ARTIO_KEYRING_KEK_FILE="$OP" ARTIO_KEYRING_KEK_RESTRICTED_FILE="$RES" \
-    "$W/artio-keyringd" -addr "127.0.0.1:$API" -kek-version "$ver" "${DEV[@]}" "$@" >"$W/primary.log" 2>&1
+BASE="$W/vault"; mkdir "$BASE"                            # the vault's key directory
+SET=(-kek-set "$BASE/active/current")
+HEX=("ARTIO_KEYRING_KEK_FILE=$W/kek1" "ARTIO_KEYRING_KEK_RESTRICTED_FILE=$W/restricted1")
+identity() { # identity <name>: its environment as the directory a set takes
+  local d="$W/id-$1"; [ -d "$d" ] || { mkdir "$d"; cp "$W/$1.env" "$d/kms.env"; }; echo "$d"; }
+primary() { # primary <flag>...
+  exec env ${ENV[@]+"${ENV[@]}"} ARTIO_KEYRING_DSN_FILE="$W/dsn" \
+    "$W/artio-keyringd" -addr "127.0.0.1:$API" "${DEV[@]}" "$@" >"$W/primary.log" 2>&1
 }
-standby() { # standby <version> <flag>...
-  local ver=$1; shift
-  # shellcheck disable=SC2046
-  exec env $(as standby) ARTIO_KEYRING_DSN_FILE="$W/dsn-standby" ARTIO_KEYRING_KEK_FILE="$OP" \
-    "$W/artio-keyringd" -addr "127.0.0.1:$API_STANDBY" -kek-version "$ver" "${DEV[@]}" "$@" >"$W/standby.log" 2>&1
+standby() { # standby <flag>...
+  exec env ARTIO_KEYRING_DSN_FILE="$W/dsn-standby" \
+    "$W/artio-keyringd" -addr "127.0.0.1:$API_STANDBY" "${DEV[@]}" "$@" >"$W/standby.log" 2>&1
 }
+ENV=()
 ready() {
   for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:$1/readyz" >/dev/null && return; sleep 0.5; done
   die "the daemon on :$1 is not ready"
@@ -101,46 +96,41 @@ status() { curl -s -o "$W/answer" -w '%{http_code}' "http://127.0.0.1:$1$2" -H "
   -H "x-restricted-capability: $(cat "$W/capability")" -H 'content-type: application/json' -d "$3"; }
 seal() { post "$API" /v1/encrypt "{\"dataset\":\"d\",\"subjects\":[\"$1\"],\"values\":[\"$2\"]${3:-}}" | sed -n 's/.*"values":\["\([^"]*\)".*/\1/p'; }
 opens() { post "$1" /v1/decrypt "{\"subjects\":[\"$2\"],\"values\":[\"$3\"]}" | grep -qF "\"$4\"" || die "$2 did not open on :$1"; }
-wrap() { # wrap <kind> <version> <file> <vault id> [-rewrap-kek]
-  # shellcheck disable=SC2046
-  env $(as custodian) "$W/artio-keyringd" -dev-allow-unprotected-memory "${CUSTODY[@]}" "${RESTRICTED[@]}" \
-    "${5:--wrap-kek}" "$1" -kek-version "$2" -vault-id "$4" < "$3" 2>>"$W/wrap.log"
-}
+key_set() { # key_set <command> <flag>...
+  env ${ENV[@]+"${ENV[@]}"} ARTIO_KEYRING_DSN_FILE="$W/dsn" "$W/artio-keyringd" key-set "$@" 2>>"$W/key-set.log"; }
+change() { # change <command> <flag>...: prepare, activate, tidy
+  local d; d=$(key_set "$1" -base "$BASE" -dev-allow-unprotected-memory "${@:2}") && key_set activate -base "$BASE" -dev-allow-unprotected-memory -prepared "$d" &&
+    key_set tidy -base "$BASE" -dev-allow-unprotected-memory; }
+target() { printf '%s\n' -kms "$KMS_NAME" -kms-key "operational=$KMS_OP" -kms-key "restricted=$KMS_RES" \
+  -identity "$(identity primary)" -custodian "$(identity custodian)" -approver "$APPROVER"; }
+derive() { rm -rf "${W:?}/site"; key_set derive -base "$BASE" -dev-allow-unprotected-memory -kind operational -identity "$(identity standby)" -out "$W/site"; }
 
 ARTIO_KEYRING_DSN_FILE="$W/dsn" "$W/artio-keyringd" -migrate >"$W/migrate.log" 2>&1 || die "applying the schema"
 ID=$(sql 'SELECT vault_id FROM vault_state')
 
-matches() { # matches [<wrapped>=<hex>...]: -match-hex-keks of the files served from, or of others
-  # shellcheck disable=SC2046
-  env ${PRIOR[@]+"${PRIOR[@]}"} $(as primary) ARTIO_KEYRING_DSN_FILE="$W/dsn" ARTIO_KEYRING_KEK_FILE="$OP" ARTIO_KEYRING_KEK_RESTRICTED_FILE="$RES" \
-    ARTIO_KEYRING_KEK_HEX_FILE="$W/kek1" ARTIO_KEYRING_KEK_RESTRICTED_HEX_FILE="$W/restricted1" \
-    "$W/artio-keyringd" -match-hex-keks "${DEV[@]}" "${CUSTODY[@]}" "${RESTRICTED[@]}" 2>"$W/match.log"
+matches() { # matches [<hex file for the operational KEK>]: the set, and the hex files it was made from
+  env "ARTIO_KEYRING_KEK_FILE=${1:-$W/kek1}" "${HEX[1]}" ARTIO_KEYRING_DSN_FILE="$W/dsn" \
+    "$W/artio-keyringd" -match-hex-keks "${DEV[@]}" "${SET[@]}" 2>"$W/match.log"
 }
 
 say "a vault with hex KEK files, moved to the KMS"
-(primary 1) & PIDS+=($!); ready "$API"
+ENV=("${HEX[@]}"); (primary) & PIDS+=($!); ready "$API"
 A=$(seal customer:1 "before the move" ',"retention_class":"aml"')
 before=$(sql "SELECT md5(string_agg(dek_ct::text, ',' ORDER BY subject_id)) FROM (SELECT subject_id, dek_ct FROM subject UNION ALL SELECT 'r'||subject_id, dek_ct FROM retained_copy) x")
 [ "$(sql 'SELECT count(*) FROM retained_copy')" = 1 ] || die "no retained copy to check the restricted KEK by"
 stop
-wrap operational 1 "$W/kek1" "$ID" > "$W/op1.wrapped"
-wrap restricted 1 "$W/restricted1" "$ID" > "$W/res1.wrapped"
-OP="$W/op1.wrapped" RES="$W/res1.wrapped"
-(primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
-(standby 1 "${CUSTODY[@]}") & PIDS+=($!); ready "$API_STANDBY"
-matches | sed 's/^/   /' || die "the wrapped KEKs were not matched with the hex ones"
-check_keks() { # check_keks <identity>: whether a start now, as it, would have its keys
-  # shellcheck disable=SC2046
-  env $(as "$1") ARTIO_KEYRING_DSN_FILE="$W/dsn" ARTIO_KEYRING_KEK_FILE="$OP" ARTIO_KEYRING_KEK_RESTRICTED_FILE="$RES" \
-    "$W/artio-keyringd" -check-keks "${DEV[@]}" "${CUSTODY[@]}" "${RESTRICTED[@]}" 2>"$W/check.log"
-}
-check_keks primary | sed 's/^/   /' || die "the vault's own identity does not open its KEKs"
-check_keks standby >/dev/null && die "an identity without the restricted KEK passed"
-# The daemon goes on; the files are no longer what it started with.
-wrap operational 1 "$W/other" "$ID" > "$W/changed"; OP="$W/changed"; matches >/dev/null && die "matched another KEK"
-OP="$W/op1.wrapped" RES="$W/gone"; matches >/dev/null && die "matched a file that is gone"
-echo junk > "$W/junk"; chmod 600 "$W/junk"; RES="$W/junk"; matches >/dev/null && die "matched junk"
-RES="$W/res1.wrapped"
+APPROVER=$(key_set approver-new -kms "$KMS_NAME" -kms-key "$(kms_name keyring-approver)" -identity "$(identity approver)" -approver-key "$W/approver.key") || die "no approver"
+TARGET=(); while IFS= read -r x; do TARGET+=("$x"); done < <(target)
+change init "${TARGET[@]}" || die "making the key set"
+ENV=()
+(primary "${SET[@]}") & PIDS+=($!); ready "$API"
+derive || die "a set for the standby"
+(standby -kek-set "$W/site") & PIDS+=($!); ready "$API_STANDBY"
+matches | sed 's/^/   /' || die "the KEKs in the set were not matched with the hex ones"
+matches "$W/other" >/dev/null && die "matched another KEK"
+check_keks() { ARTIO_KEYRING_DSN_FILE="$W/dsn" "$W/artio-keyringd" -check-keks "${DEV[@]}" -kek-set "$1" 2>"$W/check.log"; }
+check_keks "$BASE/active/current" | sed 's/^/   /' || die "the vault's own identity does not open its KEKs"
+check_keks "$W/site" >/dev/null && die "a set without the restricted KEK passed for the primary"
 opens "$API" customer:1 "$A" "before the move"
 opens "$API_STANDBY" customer:1 "$A" "before the move"
 B=$(seal customer:2 "after the move")
@@ -169,10 +159,10 @@ opens "$API_STANDBY" customer:1 "$A" "before the move"
 grep -q "did not answer" "$W/primary.log" "$W/standby.log" && die "a daemon tried the KMS"
 echo "   the primary resolves, mints, retains, erases and investigates, and the standby resolves; neither asks the KMS for anything"
 stop
-refuses "opening the operational KEK version 1" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
+refuses "opening operational.1" primary "${SET[@]}"
 supervised() { # as systemd runs it: Restart=on-failure, RestartSec=5s
   trap 'kill "$child" 2>/dev/null; exit' TERM
-  while :; do date +%s >> "$W/starts"; (primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}") & child=$!; wait "$child" && return; sleep 5; done
+  while :; do date +%s >> "$W/starts"; (primary "${SET[@]}") & child=$!; wait "$child" && return; sleep 5; done
 }
 supervised & PIDS+=($!)
 sleep 3 # it is asking the KMS; a failover elsewhere now signals it
@@ -187,44 +177,38 @@ echo "   a daemon started during it tries for 45 seconds, exits, and is started 
 stop; pkill -f "$W/artio-keyringd" || true
 
 say "wrong files"
-OP="$W/other" RES="$W/restricted1"; refuses "is not the KEK that wrapped them" primary 1 # hex files are checked as well
-OP="$W/op1.wrapped" RES="$W/res1.wrapped"
-OP="$W/kek1"; refuses "not a wrapped key" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
-OP="$W/op1.wrapped"; refuses "holds a wrapped KEK, and -kek-custody is file" primary 1
-OP="$W/res1.wrapped"; refuses "wrapped for something else" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
+ENV=("ARTIO_KEYRING_KEK_FILE=$W/other" "${HEX[1]}"); refuses "is not the KEK that wrapped them" primary # hex files are checked as well
+ENV=("${HEX[@]}"); refuses "come from one or the other" primary "${SET[@]}"
+ENV=()
+other() { rm -rf "${W:?}/wrong"; cp -R "$BASE/active/current" "$W/wrong"; chmod -R u+w "$W/wrong"; cd "$W/wrong"; }
+(other; cp restricted.1 operational.1); refuses "wrapped for something else" primary -kek-set "$W/wrong"
 # Relabelled, so that only the cryptography can tell.
-sed 's/\.restricted\./.operational./' "$W/res1.wrapped" > "$W/swapped"
-OP="$W/swapped"; refuses "opening the operational KEK version 1" primary 1 -kek-custody "$KMS_NAME" -kms-key "$KMS_RES" "${RESTRICTED[@]}"
-wrap operational 1 "$W/kek1" 11111111-2222-3333-4444-555555555555 | sed "s/11111111-2222-3333-4444-555555555555/$ID/" > "$W/othervault"
-OP="$W/othervault"; refuses "opening the operational KEK version 1" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
-wrap operational 1 "$W/other" "$ID" > "$W/other.wrapped"
-OP="$W/other.wrapped"; refuses "is not the KEK that wrapped them" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
-wrap restricted 1 "$W/other" "$ID" > "$W/other-res.wrapped"
-OP="$W/op1.wrapped" RES="$W/other-res.wrapped"; refuses "is not the KEK that wrapped them" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
-RES="$W/res1.wrapped"
+(other; sed 's/\.restricted\./.operational./' restricted.1 > operational.1); refuses "opening operational.1" primary -kek-set "$W/wrong"
+(other; echo junk > operational.1); refuses "not a wrapped key" primary -kek-set "$W/wrong"
+(other; rm restricted.1); refuses "no restricted KEK" primary -kek-set "$W/wrong"
+(other; sed -i.bak "s/$ID/11111111-2222-3333-4444-555555555555/" set.json); refuses "wrapped for something else" primary -kek-set "$W/wrong"
+# Another KEK, well wrapped for this vault: the rows tell.
+(BASE="$W/vault2"; mkdir "$BASE"; ENV=("ARTIO_KEYRING_KEK_FILE=$W/other" "${HEX[1]}"); change init "${TARGET[@]}") || die "a set of another KEK"
+refuses "is not the KEK that wrapped them" primary -kek-set "$W/vault2/active/current"
 # The read-only vault's KMS identity cannot open the restricted KEK.
-AS=standby; refuses "$KMS_DENIED" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"; AS=primary
+(other; cp "$(identity standby)/kms.env" identity/kms.env); refuses "$KMS_DENIED" primary -kek-set "$W/wrong"
 
 say "the KMS key rolls over"
 kms_rollover keyring-operational
-(primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
+(primary "${SET[@]}") & PIDS+=($!); ready "$API"
 stop
-wrap operational 1 "$W/op1.wrapped" "$ID" -rewrap-kek > "$W/op1.again"
-cmp -s "$W/op1.wrapped" "$W/op1.again" && die "wrapping again changed nothing"
-OP="$W/op1.again"
-(primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
+cp "$BASE/active/current/operational.1" "$W/op1.before"
+change rewrap -custodian "$(identity custodian)" || die "wrapping again"
+cmp -s "$W/op1.before" "$BASE/active/current/operational.1" && die "wrapping again changed nothing"
+(primary "${SET[@]}") & PIDS+=($!); ready "$API"
 opens "$API" customer:1 "$A" "before the move"
 stop
 echo "   the KEK opens as wrapped before the roll-over, and wrapped again after it"
 
 say "a KEK rotation whose new KEKs never touch a disk in the clear"
-wrap operational 2 <(openssl rand -hex 32) "$ID" > "$W/op2.wrapped"
-wrap restricted 2 <(openssl rand -hex 32) "$ID" > "$W/res2.wrapped"
-echo "1:$(cat "$W/op1.again")" > "$W/op.prior"
-echo "1:$(cat "$W/res1.wrapped")" > "$W/res.prior"
-OP="$W/op2.wrapped" RES="$W/res2.wrapped"
-PRIOR=(ARTIO_KEYRING_KEK_PRIOR_FILE="$W/op.prior" ARTIO_KEYRING_KEK_RESTRICTED_PRIOR_FILE="$W/res.prior")
-(primary 2 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
+cp -R "$BASE/active/current" "$W/before-rotation"
+change add -kind operational -kind restricted -custodian "$(identity custodian)" || die "making the new KEKs"
+(primary "${SET[@]}") & PIDS+=($!); ready "$API"
 cat > "$W/approval.json" <<JSON
 {"Request":{"From":1,"To":2},"Repository":"example/keyring-ops","PullRequest":1,"Requester":"alice",
  "Merged":true,"MergeCommit":"9f3ac40b9f3ac40b9f3ac40b9f3ac40b9f3ac40b",
@@ -233,17 +217,17 @@ cat > "$W/approval.json" <<JSON
 JSON
 "$W/artio-keyring" rotate -from 1 -authorization "$W/approval.json" | sed 's/^/   /'
 stop
-PRIOR=(ARTIO_KEYRING_KEK_RESTRICTED_PRIOR_FILE="$W/res.prior") # the retained copy is still under it
-(primary 2 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
+change remove -key operational.1 || die "removing the old KEK" # not the restricted one: the retained copy is still under it
+(primary "${SET[@]}") & PIDS+=($!); ready "$API"
 opens "$API" customer:1 "$A" "before the move"
 opens "$API" customer:3 "$C" "while the KMS is down"
 echo "   everything opens with the operational KEK version 1 gone"
 
-
 say "a failover while the KMS is down"
 stop
-(primary 2 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
-(standby 2 "${CUSTODY[@]}") & PIDS+=($!); ready "$API_STANDBY"
+derive || die "the standby's set after the rotation"
+(primary "${SET[@]}") & PIDS+=($!); ready "$API"
+(standby -kek-set "$W/site") & PIDS+=($!); ready "$API_STANDBY"
 kms_pause
 docker stop -t 5 "$PRIMARY" >/dev/null
 docker exec "$STANDBY" psql -U postgres -Atc 'SELECT pg_promote()' | grep -qx t || die "the standby was not promoted"
@@ -261,20 +245,18 @@ opens "$API" customer:3 "$C" "while the KMS is down"
 [ "$(status "$API" /v1/encrypt "$new")/$(grep -c standby "$W/answer")" = 503/1 ] || die "minting with no standby: $(cat "$W/answer")"
 echo "   the primary's follows to the promoted database on SIGHUP and resolves; new keys wait for a standby, as after any failover, and not for the KMS"
 stop
-refuses "opening the operational KEK version 2" primary 2 "${CUSTODY[@]}" "${RESTRICTED[@]}"
+refuses "opening operational.2" primary "${SET[@]}"
 kms_resume
-refuses "ARTIO_KEYRING_KEK_RESTRICTED" standby 2 "${CUSTODY[@]}"
-AS=standby; refuses "$KMS_DENIED" primary 2 "${CUSTODY[@]}" "${RESTRICTED[@]}"; AS=primary
-(primary 2 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
+refuses "no restricted KEK" standby -kek-set "$W/site"
+(primary "${SET[@]}") & PIDS+=($!); ready "$API"
 opens "$API" customer:1 "$A" "before the move"
 opens "$API" customer:3 "$C" "while the KMS is down"
 [ "$(grep -c '"msg":"kek check: opens rows' "$W/primary.log")" = 2 ] || die "the promoted vault did not check both KEKs it has rows for"
 echo "   on the promoted database a primary starts with the primary's KEKs and identity, and not with the standby's"
 
 stop
-# Its KEKs from before the rotation: rows are under version 2.
-OP="$W/op1.again" RES="$W/res1.wrapped" PRIOR=()
-refuses "above this vault's current version 1" primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}"
+# Its set from before the rotation: rows are under version 2.
+refuses "above this vault's current version 1" primary -kek-set "$W/before-rotation"
 
 if grep -qF -e "$(cat "$W/kek1")" -e "$(cat "$W/restricted1")" "$W"/*.log; then
   die "a log holds a secret"

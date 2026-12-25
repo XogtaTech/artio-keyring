@@ -99,6 +99,9 @@ func TestContainerCredentials(t *testing.T) {
 		t.Errorf("err = %v: AWS throttles with a 400, which is not a refusal", err)
 	}
 	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://credentials.example/")
+	if p, err = New(kmstest.Secrets(nil)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := p.Create(context.Background(), arn, "x"); err == nil || !strings.Contains(err.Error(), "plain http") {
 		t.Errorf("err = %v, want a refusal of a plain http credential endpoint elsewhere", err)
 	}
@@ -115,5 +118,28 @@ func TestAnAliasIsRefused(t *testing.T) {
 		if _, err := p.Create(context.Background(), bad, "x"); err == nil || !strings.Contains(err.Error(), "not a key ARN") {
 			t.Errorf("%s: err = %v", bad, err)
 		}
+	}
+}
+
+// Two regions or accounts are two places, and only the ARN tells.
+func TestWhereIsInTheKey(t *testing.T) {
+	kmstest.ClearEnv(t)
+	p, err := New(kmstest.Secrets(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, arn := range []string{
+		"arn:aws:kms:eu-west-1:111122223333:key/a", "arn:aws:kms:eu-west-2:111122223333:key/a",
+		"arn:aws:kms:eu-west-1:444455556666:key/a", "arn:aws-us-gov:kms:eu-west-1:111122223333:key/a",
+	} {
+		w, err := p.Where(arn)
+		if err != nil || seen[w.Address] {
+			t.Errorf("%s: %+v, %v", arn, w, err)
+		}
+		seen[w.Address] = true
+	}
+	if _, err := p.Where("alias/a"); err == nil {
+		t.Error("an alias is a place")
 	}
 }

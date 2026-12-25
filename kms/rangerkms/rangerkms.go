@@ -41,6 +41,7 @@ import (
 // own seal is what finds that.
 type Provider struct {
 	client *http.Client
+	where  kms.Where
 	base   *url.URL
 
 	simpleUser string
@@ -52,10 +53,10 @@ type Provider struct {
 	leaving     sync.WaitGroup // logins that were not waited for
 }
 
-// New reads the environment. There is no credential to read through secret: a
+// New reads the settings. There is no credential among them to read as one: a
 // keytab is a file already.
-func New(func(name string) (string, error)) (*Provider, error) {
-	raw := strings.TrimRight(strings.TrimSpace(os.Getenv("RANGER_KMS_URL")), "/")
+func New(settings kms.Settings) (*Provider, error) {
+	raw := strings.TrimRight(strings.TrimSpace(settings.Get("RANGER_KMS_URL")), "/")
 	if raw == "" {
 		return nil, errors.New("RANGER_KMS_URL is required, for example https://kms.example:9494/kms")
 	}
@@ -66,11 +67,11 @@ func New(func(name string) (string, error)) (*Provider, error) {
 	if err != nil {
 		return nil, errors.New("RANGER_KMS_URL is not a URL")
 	}
-	p := &Provider{base: base, simpleUser: os.Getenv("RANGER_KMS_SIMPLE_USER")}
-	if p.client, err = link.Client(os.Getenv("RANGER_KMS_CACERT")); err != nil {
+	p := &Provider{base: base, where: kms.Where{Address: raw, CAFile: settings.Get("RANGER_KMS_CACERT")}, simpleUser: settings.Get("RANGER_KMS_SIMPLE_USER")}
+	if p.client, err = link.Client(settings.Get("ARTIO_TLS_MIN"), settings.Get("RANGER_KMS_CACERT")); err != nil {
 		return nil, err
 	}
-	principal, path := os.Getenv("RANGER_KMS_PRINCIPAL"), os.Getenv("RANGER_KMS_KEYTAB")
+	principal, path := settings.Get("RANGER_KMS_PRINCIPAL"), settings.Get("RANGER_KMS_KEYTAB")
 	if p.simpleUser != "" {
 		if principal != "" || path != "" {
 			return nil, errors.New("RANGER_KMS_SIMPLE_USER and a Kerberos principal are one or the other")
@@ -87,7 +88,7 @@ func New(func(name string) (string, error)) (*Provider, error) {
 	if p.keytab, err = readKeytab(path); err != nil {
 		return nil, err
 	}
-	conf := os.Getenv("KRB5_CONFIG")
+	conf := settings.Get("KRB5_CONFIG")
 	if conf == "" {
 		conf = "/etc/krb5.conf"
 	}
@@ -100,6 +101,9 @@ func New(func(name string) (string, error)) (*Provider, error) {
 	}
 	return p, nil
 }
+
+// Where implements kms.Provider.
+func (p *Provider) Where(string) (kms.Where, error) { return p.where, nil }
 
 func readKeytab(path string) (*keytab.Keytab, error) {
 	fi, err := os.Stat(path) // #nosec G304 G703 -- the operator's RANGER_KMS_KEYTAB

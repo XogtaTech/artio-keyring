@@ -323,7 +323,11 @@ func ClearEnv(t *testing.T) {
 	t.Setenv("ARTIO_TLS_MIN", "")
 }
 
-// Secrets is a secret reader over a map.
-func Secrets(m map[string]string) func(string) (string, error) {
-	return func(name string) (string, error) { return m[name], nil }
-}
+// Secrets are kms.Settings for a test: the environment, with these credentials.
+type Secrets map[string]string
+
+// Get implements kms.Settings.
+func (Secrets) Get(name string) string { return os.Getenv(name) }
+
+// Secret implements kms.Settings.
+func (s Secrets) Secret(name string) (string, error) { return s[name], nil }

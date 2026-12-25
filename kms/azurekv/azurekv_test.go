@@ -458,3 +458,27 @@ func TestAWrapThatIsRefusedTellsNothing(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestWhere(t *testing.T) {
+	kmstest.ClearEnv(t)
+	seen := map[string]bool{}
+	for _, vault := range []string{"https://a.vault.azure.net", "https://b.vault.azure.net", "https://a.managedhsm.azure.net", "https://a.vault.azure.cn"} {
+		p := newAt(t, vault, "", supplied("tok"), "AZURE_AUTHORITY_HOST", "")
+		w, err := p.Where("k")
+		if err != nil || seen[w.Address] || w.Address != vault {
+			t.Errorf("%s: %+v, %v", vault, w, err)
+		}
+		seen[w.Address] = true
+		for _, bad := range []string{"k/0123", "K"} {
+			if _, err := p.Where(bad); err == nil {
+				t.Errorf("%s is a key", bad)
+			}
+		}
+	}
+	// One vault, however it is written, is one place.
+	for _, same := range []string{"https://A.Vault.azure.net/", "https://a.vault.azure.net:443"} {
+		if w, err := newAt(t, same, "", supplied("tok"), "AZURE_AUTHORITY_HOST", "").Where("k"); err != nil || w.Address != "https://a.vault.azure.net" {
+			t.Errorf("%s: %+v, %v", same, w, err)
+		}
+	}
+}

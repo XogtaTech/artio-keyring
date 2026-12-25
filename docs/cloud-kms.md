@@ -16,17 +16,47 @@ How a KEK is wrapped, checked, moved and rotated is the same for every KMS: see
 the [README](../README.md#keks-in-a-kms). This page has what differs: the
 settings, the identities and the rights.
 
-Two identities, kept apart, for each of the two keys:
+Four identities, kept apart, and three keys. The names of the KMS and its keys are
+what `artio-keyringd key-set` takes as `-kms` and `-kms-key`:
 
-| Identity | Operational key | Restricted key |
-|---|---|---|
-| Custodian, who runs `-wrap-kek` | wrap | wrap, by the restricted custodians |
-| The primary vault | open | open |
-| A read-only vault | open | nothing |
+| Identity | Operational key | Restricted key | The approver's key |
+|---|---|---|---|
+| Custodian (`-custodian`) | wrap | wrap | nothing |
+| The primary vault (`-identity`) | open | open | nothing |
+| A read-only vault | open | nothing | nothing |
+| The approver, on their own machine | nothing | nothing | wrap and open |
 
-The custodian's right to read the key's settings is for the warnings
-`-wrap-kek` prints. `-rewrap-kek` opens and wraps, so whoever runs it needs both
-rights for that time.
+Below, "Vault" is whoever opens and "Custodian" whoever wraps; the approver has both
+rights, on the third key alone. The custodian's right to read a key's settings is for the
+warnings `key-set` prints.
+
+Each identity is a directory with a `kms.env`: the variables below, one `NAME=value` to
+a line, where `@file` is a file beside it. For example, the vault's in Google Cloud from
+a host elsewhere:
+
+```sh
+GOOGLE_KMS_KEY_RING=projects/my-project/locations/europe-west3/keyRings/keyring
+GOOGLE_APPLICATION_CREDENTIALS=@vault.json
+```
+
+**`kms.env` is all there is.** A variable of the process's own environment is not read,
+because a move has two KMSs in one process. The exceptions are what a platform, and no
+operator, sets for the machine or the pod: `AWS_CONTAINER_*` (ECS, EKS Pod Identity),
+`IDENTITY_ENDPOINT` and `IDENTITY_HEADER` (Azure App Service), the four variables of AKS
+workload identity, which are taken together and only when `kms.env` names no Azure
+identity, and `ARTIO_TLS_MIN`.
+
+**The platform's identity is one for the machine, whichever `kms.env` asks for it.** So:
+
+- A custodian's directory without a credential of its own is the vault's identity once it
+  is on the vault host, and nothing is kept apart. Give the custodian and the approver a
+  credential each.
+- In a move between two accounts, projects or tenants of one cloud, both sides that name
+  no credential log in as the same identity. That is right when the other side's key
+  grants it (a role of another account in AWS, a service account of another project in
+  Google Cloud). If it does not, the move is refused before anything changes. An Azure
+  managed identity belongs to one tenant and cannot open a key in another: name an
+  application there.
 
 In each case the providers speak HTTPS with the certificate verified, TLS 1.3
 (`ARTIO_TLS_MIN=1.2` lowers it), under the estate's proxy rule, and follow no
@@ -37,11 +67,11 @@ are never proxied.
 
 ## Google Cloud KMS
 
-`-kek-custody gcp-kms`. A key is named by its name in the key ring.
+`-kms gcp-kms`. A key is named by its name in the key ring.
 
 | Variable | What it is |
 |---|---|
-| `GOOGLE_KMS_KEY_RING` | `projects/<project>/locations/<location>/keyRings/<ring>`, required. Both keys are in it. Name the project by its id: an answer that names it by the number, or the other way round, is accepted, but the two cannot be compared |
+| `GOOGLE_KMS_KEY_RING` | `projects/<project>/locations/<location>/keyRings/<ring>`, required. The project is named by its id and not its number, so that one place has one name |
 | `GOOGLE_KMS_ENDPOINT` | A regional or Private Service Connect endpoint in place of `https://cloudkms.googleapis.com` |
 | `GOOGLE_KMS_CACERT` | A CA to verify it, and the token endpoint, with, in place of the system's |
 | `GOOGLE_APPLICATION_CREDENTIALS` | A credential file; see below |
@@ -62,7 +92,7 @@ Set-up:
 
 ```sh
 gcloud kms keyrings create keyring --location=europe-west3
-for k in keyring-operational keyring-restricted; do
+for k in keyring-operational keyring-restricted keyring-approver; do
   gcloud kms keys create $k --keyring=keyring --location=europe-west3 \
     --purpose=encryption --protection-level=hsm
 done
@@ -80,7 +110,7 @@ done
   match is discarded and asked for again.
 - **When the key rotates** nothing has to be done. A ciphertext names its
   version itself and opens for as long as that version is enabled. Before one is
-  destroyed, `-rewrap-kek`.
+  destroyed, `key-set rewrap`.
 - **Warned about:** a purpose other than encryption, no primary version, a
   primary version that is disabled, scheduled for destruction or destroyed,
   software protection. Older versions are not looked at.
@@ -90,12 +120,12 @@ done
 
 ## Azure Key Vault and Managed HSM
 
-`-kek-custody azure-keyvault`. A key is named by its name in the vault, without
-a version.
+`-kms azure-keyvault`. A key is named by its name in the vault, in
+lower case and without a version.
 
 | Variable | What it is |
 |---|---|
-| `AZURE_KMS_VAULT_URL` | `https://<name>.vault.azure.net` or `https://<name>.managedhsm.azure.net`, or the same in Azure Government or Azure China, required. Both keys are in it |
+| `AZURE_KMS_VAULT_URL` | `https://<name>.vault.azure.net` or `https://<name>.managedhsm.azure.net`, or the same in Azure Government or Azure China, required. All the keys are in it |
 | `AZURE_KMS_CACERT` | A CA to verify it, and the token endpoint, with, in place of the system's |
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` | An application. `AZURE_CLIENT_ID` alone is a managed identity assigned to the machine |
 | `AZURE_FEDERATED_TOKEN_FILE` | The application's token file (workload identity) |
@@ -118,7 +148,7 @@ Set-up of a Premium vault with HSM keys:
 ```sh
 az keyvault create --name my-vault --resource-group rg --sku premium \
   --enable-rbac-authorization true --enable-purge-protection true
-for k in keyring-operational keyring-restricted; do
+for k in keyring-operational keyring-restricted keyring-approver; do
   az keyvault key create --vault-name my-vault --name $k --kty RSA-HSM --size 3072 --ops wrapKey unwrapKey
 done
 ```
@@ -142,7 +172,7 @@ open the restricted KEK. Use role-based access.
 - **The exact version is stored.** Wrapping reads the key to find the current
   version, which is why the custodian reads it; opening uses the version in the
   stored form. After a rotation, a KEK opens for as long as the version that
-  wrapped it is enabled. Before one is disabled, `-rewrap-kek`.
+  wrapped it is enabled. Before one is disabled, `key-set rewrap`.
 - **Neither algorithm takes additional data.** What a KEK is for is held by our
   own seal, as with Ranger KMS.
 - **An RSA key's public half is not a secret**, and anyone who may read the key
@@ -161,7 +191,7 @@ open the restricted KEK. Use role-based access.
 
 ## AWS KMS
 
-`-kek-custody aws-kms`. A key is named by its ARN, never an alias.
+`-kms aws-kms`. A key is named by its ARN, never an alias.
 
 | Variable | What it is |
 |---|---|
@@ -175,7 +205,7 @@ access key, temporary if it can be. IAM roles for service accounts on EKS
 (`AWS_WEB_IDENTITY_TOKEN_FILE`) are not taken, and a start that finds one is
 refused rather than made as the node.
 
-Set-up: `aws kms create-key` twice, with the default type (`SYMMETRIC_DEFAULT`,
+Set-up: `aws kms create-key` three times, with the default type (`SYMMETRIC_DEFAULT`,
 `ENCRYPT_DECRYPT`), and `aws kms enable-key-rotation` on each.
 
 | Identity | Actions, in the key's policy, for that one key |
@@ -185,7 +215,8 @@ Set-up: `aws kms create-key` twice, with the default type (`SYMMETRIC_DEFAULT`,
 
 - What a KEK is for goes along as the encryption context, in the entry
   `artio-context`, and CloudTrail logs it. A key policy can hold an identity to
-  one vault with the condition `kms:EncryptionContext:artio-context`.
+  one vault with `StringLike` on `kms:EncryptionContext:artio-context`, as
+  `*vault=<vault id> *`.
 - **When the key rotates** nothing has to be done: AWS KMS keeps all of a key's
   material for as long as the key exists.
 - **Warned about:** any state but enabled, a scheduled deletion with its date,
@@ -210,9 +241,9 @@ vault opens and may not wrap, that a damaged data key is refused, and that a key
 with something wrong with it is warned about.
 
 ```sh
-make live-kms KMS=gcp-kms        KEY=keyring-live WARN_KEY=keyring-software CUSTODIAN=c.env VAULT=v.env
-make live-kms KMS=azure-keyvault KEY=keyring-live WARN_KEY=keyring-software CUSTODIAN=c.env VAULT=v.env
-make live-kms KMS=aws-kms        KEY=arn:aws:kms:… WARN_KEY=arn:aws:kms:…   CUSTODIAN=c.env VAULT=v.env
+make live-kms KMS=gcp-kms        KEY=keyring-live WARN_KEY=keyring-software CUSTODIAN=./custodian VAULT=./vault
+make live-kms KMS=azure-keyvault KEY=keyring-live WARN_KEY=keyring-software CUSTODIAN=./custodian VAULT=./vault
+make live-kms KMS=aws-kms        KEY=arn:aws:kms:… WARN_KEY=arn:aws:kms:…   CUSTODIAN=./custodian VAULT=./vault
 ```
 
 What the documentation does not settle, for that check to answer:
@@ -221,7 +252,7 @@ What the documentation does not settle, for that check to answer:
 |---|---|---|
 | AWS: the status of `AccessDeniedException` | 400, where the documentation has 403 | Nothing: either is final |
 | AWS: the name of a VPC endpoint of KMS | `vpce-….kms.<region>.vpce.amazonaws.com`; the documentation's example has `ec2` for `kms`, and both are taken | It is refused at start |
-| Google: a key ring by its project's number | The answer has the number or the id | Wrapping is refused |
+| Google: the project in an answer | Its id, as it was asked, or its number | Wrapping is refused |
 | Google: the answer for a version that is disabled or destroyed | 400, `FAILED_PRECONDITION` | Nothing, unless it is a 5xx, which is tried again |
 | Azure: whom a token for a Managed HSM is for | `https://managedhsm.azure.net`, from Microsoft's own libraries | Every request is a 401 |
 | Azure: the version of the keys API | `2025-07-01`, in every cloud and in Managed HSM | Every request is a 400 |
@@ -229,7 +260,6 @@ What the documentation does not settle, for that check to answer:
 | Azure: `x-ms-client-request-id` | It is the log's `correlationId` | The request is found by identity and time |
 | TLS 1.3 at each endpoint, Microsoft Entra ID above all | Offered | A start says to set `ARTIO_TLS_MIN=1.2` |
 
-`c.env` and `v.env` are the two identities, each a file of the variables above,
-one `NAME=value` to a line, secrets in their `_FILE` form. `WARN_KEY` is a second
+`./custodian` and `./vault` are the two identities, each a directory as above. `WARN_KEY` is a second
 key that the custodian may read: one protected by software in Google Cloud or
 Azure, a disabled one in AWS. It is never used to wrap or open.

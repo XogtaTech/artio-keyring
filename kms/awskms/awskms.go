@@ -32,6 +32,7 @@ import (
 
 // Provider is a kms.Provider. A key is named by its ARN.
 type Provider struct {
+	caFile   string
 	client   *http.Client
 	endpoint string
 	region   string // the endpoint's, when one is named; "" for a loopback address
@@ -40,25 +41,42 @@ type Provider struct {
 	// Where the credential agent of an ECS task and the instance's metadata
 	// service are: fixed addresses, but in a test.
 	task, instance string
+	container      container
 }
+
+// container is what the platform tells a container about its credential agent.
+type container struct{ relative, full, tokenFile, token string }
 
 type credentials struct{ id, secret, session string }
 
-// New reads the environment. secret reads a credential.
-func New(secret func(name string) (string, error)) (*Provider, error) {
+// New reads the settings, all of them here and once: a provider is not changed by
+// its settings after it is made.
+func New(settings kms.Settings) (*Provider, error) {
+	secret := settings.Secret
 	p := &Provider{
-		endpoint: strings.TrimRight(strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL_KMS")), "/"),
+		endpoint: strings.TrimSpace(settings.Get("AWS_ENDPOINT_URL_KMS")),
+		caFile:   settings.Get("AWS_CA_BUNDLE"),
 		task:     "http://169.254.170.2", instance: "http://169.254.169.254",
+		container: container{
+			relative:  settings.Get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"),
+			full:      settings.Get("AWS_CONTAINER_CREDENTIALS_FULL_URI"),
+			tokenFile: settings.Get("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"),
+			token:     settings.Get("AWS_CONTAINER_AUTHORIZATION_TOKEN"),
+		},
 	}
 	if p.endpoint != "" {
 		if err := secrets.CheckArtioEndpoint("AWS_ENDPOINT_URL_KMS", p.endpoint); err != nil {
 			return nil, err
 		}
+		var err error
+		if p.endpoint, err = link.Origin("AWS_ENDPOINT_URL_KMS", p.endpoint); err != nil {
+			return nil, err
+		}
 		u, err := url.Parse(p.endpoint)
 		if err != nil {
-			return nil, errors.New("AWS_ENDPOINT_URL_KMS is not a URL")
+			return nil, err
 		}
-		if m := endpointRE.FindStringSubmatch(strings.ToLower(u.Hostname())); m != nil {
+		if m := endpointRE.FindStringSubmatch(u.Hostname()); m != nil {
 			p.region = m[1] + m[2]
 		} else if !link.Loopback(u.Hostname()) {
 			return nil, fmt.Errorf("AWS_ENDPOINT_URL_KMS is %s, which is not an endpoint of AWS KMS (kms.<region>.amazonaws.com, kms-fips..., "+
@@ -66,10 +84,10 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 		}
 	}
 	var err error
-	if p.client, err = link.Client(os.Getenv("AWS_CA_BUNDLE")); err != nil {
+	if p.client, err = link.Client(settings.Get("ARTIO_TLS_MIN"), p.caFile); err != nil {
 		return nil, err
 	}
-	p.creds.id = os.Getenv("AWS_ACCESS_KEY_ID")
+	p.creds.id = settings.Get("AWS_ACCESS_KEY_ID")
 	if p.creds.secret, err = secret("AWS_SECRET_ACCESS_KEY"); err != nil {
 		return nil, err
 	}
@@ -79,8 +97,8 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 	if (p.creds.id == "") != (p.creds.secret == "") {
 		return nil, errors.New("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY_FILE go together; set both, or neither to use the task's or instance's role")
 	}
-	if p.creds.id == "" && os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != "" &&
-		os.Getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") == "" && os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI") == "" {
+	if p.creds.id == "" && settings.Get("AWS_WEB_IDENTITY_TOKEN_FILE") != "" &&
+		p.container.relative == "" && p.container.full == "" {
 		return nil, errors.New("AWS_WEB_IDENTITY_TOKEN_FILE (IAM roles for service accounts) is not taken here, " +
 			"and the node's role would have been used in its place: use EKS Pod Identity, or AWS_ACCESS_KEY_ID with AWS_SECRET_ACCESS_KEY_FILE")
 	}
@@ -100,7 +118,37 @@ var endpointRE = regexp.MustCompile(`^(?:kms(?:-fips)?\.(` + regionShape + `)\.(
 const regionShape = `[a-z]{2}(?:-[a-z]+)+-[0-9]+` // eu-west-1, us-gov-west-1
 
 // A key ARN and not an alias: an alias can be pointed at another key.
-var keyRE = regexp.MustCompile(`^arn:(aws|aws-us-gov|aws-cn):kms:([a-z0-9-]+):[0-9]{12}:key/[A-Za-z0-9-]+$`)
+var keyRE = regexp.MustCompile(`^arn:(aws|aws-us-gov|aws-cn):kms:([a-z0-9-]+):[0-9]{12}:key/[a-z0-9-]+$`)
+
+// Where implements kms.Provider. The partition, region and account are in the key's
+// ARN and nowhere else. The endpoint is said whether it was configured or not, so that
+// writing AWS's own down changes nothing.
+func (p *Provider) Where(key string) (kms.Where, error) {
+	partition, region, endpoint, err := p.place(key)
+	if err != nil {
+		return kms.Where{}, err
+	}
+	return kms.Where{Address: fmt.Sprintf("%s, region %s, account %s, at %s", partition, region, strings.Split(key, ":")[4], endpoint),
+		CAFile: p.caFile}, nil
+}
+
+// place reads a key's ARN, and holds a configured endpoint to its region.
+func (p *Provider) place(key string) (partition, region, endpoint string, err error) {
+	m := keyRE.FindStringSubmatch(key)
+	if m == nil {
+		return "", "", "", fmt.Errorf("the AWS KMS key %q is not a key ARN (arn:aws:kms:<region>:<account>:key/<id>; an alias is refused, because it can be pointed at another key)", key)
+	}
+	if p.region != "" && p.region != m[2] {
+		return "", "", "", fmt.Errorf("the AWS KMS key %s is in %s, and AWS_ENDPOINT_URL_KMS is an endpoint in %s", key, m[2], p.region)
+	}
+	if endpoint = p.endpoint; endpoint == "" {
+		endpoint = "https://kms." + m[2] + ".amazonaws.com"
+		if m[1] == "aws-cn" {
+			endpoint += ".cn"
+		}
+	}
+	return m[1], m[2], endpoint, nil
+}
 
 // contextKey is the one entry of the encryption context, which CloudTrail logs
 // and a key policy can condition on.
@@ -209,24 +257,13 @@ func (p *Provider) Warnings(ctx context.Context, key string) []string {
 func (p *Provider) Close(context.Context) error { return nil }
 
 func (p *Provider) call(ctx context.Context, op, key string, in, out any) (ref string, err error) {
-	m := keyRE.FindStringSubmatch(key)
-	if m == nil {
-		return "", fmt.Errorf("the AWS KMS key %q is not a key ARN (arn:aws:kms:<region>:<account>:key/<id>; an alias is refused, because it can be pointed at another key)", key)
-	}
-	partition, region := m[1], m[2]
-	if p.region != "" && p.region != region {
-		return "", fmt.Errorf("the AWS KMS key %s is in %s, and AWS_ENDPOINT_URL_KMS is an endpoint in %s", key, region, p.region)
+	_, region, endpoint, err := p.place(key)
+	if err != nil {
+		return "", err
 	}
 	creds, err := p.credentials(ctx)
 	if err != nil {
 		return "", fmt.Errorf("AWS credentials: %w", err)
-	}
-	endpoint := p.endpoint
-	if endpoint == "" {
-		endpoint = "https://kms." + region + ".amazonaws.com"
-		if partition == "aws-cn" {
-			endpoint += ".cn"
-		}
 	}
 	body, err := json.Marshal(in)
 	if err != nil {
@@ -269,19 +306,19 @@ func (p *Provider) credentials(ctx context.Context) (credentials, error) {
 	if p.creds.id != "" {
 		return p.creds, nil
 	}
-	if rel := os.Getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"); rel != "" {
+	if rel := p.container.relative; rel != "" {
 		return p.roleCredentials(ctx, p.task+rel, nil)
 	}
-	if full := os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI"); full != "" {
+	if full := p.container.full; full != "" {
 		// Written by the platform (EKS Pod Identity), not by the operator.
 		hdr := http.Header{}
-		if f := os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"); f != "" {
+		if f := p.container.tokenFile; f != "" {
 			tok, err := os.ReadFile(f) // #nosec G304 G703 -- the path the platform's credential agent sets
 			if err != nil {
 				return credentials{}, err
 			}
 			hdr.Set("Authorization", strings.TrimSpace(string(tok)))
-		} else if tok := os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN"); tok != "" {
+		} else if tok := p.container.token; tok != "" {
 			hdr.Set("Authorization", tok)
 		}
 		return p.roleCredentials(ctx, full, hdr)

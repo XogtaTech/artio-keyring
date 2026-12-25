@@ -68,10 +68,14 @@ func TestServe(t *testing.T) {
 		}
 	case "aws":
 		w := NewAWS(t)
-		w.Audit, rotate, secrets = audit, func(key string) { w.Rotate("arn:aws:kms:us-west-2:111122223333:key/" + key) }, w.Secrets
-		addKey = func(key string) { w.AddKeyAt("arn:aws:kms:us-west-2:111122223333:key/" + key) }
+		w.Region = os.Getenv("CLOUDFAKE_REGION")
+		arn := func(key string) string {
+			return "arn:aws:kms:" + w.Region + ":" + os.Getenv("CLOUDFAKE_ACCOUNT") + ":key/" + key
+		}
+		w.Audit, rotate, secrets = audit, func(key string) { w.Rotate(arn(key)) }, w.Secrets
+		addKey = func(key string) { w.AddKeyAt(arn(key)) }
 		allow = func(who, key, right string) {
-			w.Allow(who, "arn:aws:kms:us-west-2:111122223333:key/"+key, map[string]string{"create": "kms:GenerateDataKey", "open": "kms:Decrypt"}[right])
+			w.Allow(who, arn(key), map[string]string{"create": "kms:GenerateDataKey", "open": "kms:Decrypt"}[right])
 		}
 		env = func(who string) []string {
 			id, secret := w.User(who)

@@ -1,9 +1,10 @@
 # shellcheck shell=bash disable=SC2034
 # A cloud's KMS, simulated on this machine (kms/kmstest/cloudfake), for a script
-# that tests a service with one; vault.sh says what each name is. CLOUD=<name>
-# picks which. It is a server written from the vendor's documentation: a run
+# that tests a service with one; vault.sh says what each name is. A file of each
+# cloud's name beside this one sets CLOUD and reads it. It is a server written from the vendor's documentation: a run
 # shows what the service does with it, and nothing of the cloud itself.
-KMS_NAME=${CLOUD:?CLOUD is gcp-kms, azure-keyvault or aws-kms}
+KMS_NAME=$CLOUD
+FAKE_REGION=${FAKE_REGION:-us-west-2} FAKE_ACCOUNT=${FAKE_ACCOUNT:-111122223333}
 case $CLOUD in
   gcp-kms) FAKE_KMS=google KMS_DENIED="cloudkms.cryptoKeyVersions.useToDecrypt' denied" ;;
   azure-keyvault) FAKE_KMS=azure KMS_DENIED=ForbiddenByRbac ;;
@@ -13,7 +14,7 @@ esac
 FAKE=$W/fake
 
 kms_name() {
-  case $CLOUD in aws-kms) echo "arn:aws:kms:us-west-2:111122223333:key/$1" ;; *) echo "$1" ;; esac
+  case $CLOUD in aws-kms) echo "arn:aws:kms:$FAKE_REGION:$FAKE_ACCOUNT:key/$1" ;; *) echo "$1" ;; esac
 }
 
 kms_start() {
@@ -25,7 +26,7 @@ kms_start() {
   done
   (cd kms && go test -c -o "$FAKE/server" ./kmstest/cloudfake)
   # Not a child of the script's own, which waits for all of those.
-  ( (CLOUDFAKE_DIR="$FAKE" CLOUDFAKE_KMS="$FAKE_KMS" "$FAKE/server" -test.run '^TestServe$' -test.timeout 0 \
+  ( (CLOUDFAKE_DIR="$FAKE" CLOUDFAKE_KMS="$FAKE_KMS" CLOUDFAKE_REGION="$FAKE_REGION" CLOUDFAKE_ACCOUNT="$FAKE_ACCOUNT" "$FAKE/server" -test.run '^TestServe$' -test.timeout 0 \
     >"$W/fake.log" 2>&1; echo $? > "$FAKE/status") &)
   for _ in $(seq 1 100); do [ -e "$FAKE/ready" ] && break; sleep 0.1; done
   [ -e "$FAKE/ready" ] || die "the simulated KMS is not up"

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -17,8 +18,8 @@ import (
 // TestRealService is `make live-kms`: a KMS as it really is, with a key that is
 // there already. It makes and deletes nothing at the service. The two
 // identities are the two a vault has, a custodian's that may wrap and the
-// vault's own that may open, each in a file of VAR=value lines; each is also the
-// one without the other's right.
+// vault's own that may open, each a directory as `key-set` takes one; each is also
+// the one without the other's right.
 func TestRealService(t *testing.T) {
 	name := os.Getenv("KMS_LIVE")
 	if name == "" {
@@ -36,7 +37,7 @@ func TestRealService(t *testing.T) {
 func TestTheLiveCheck(t *testing.T) {
 	kmstest.ClearEnv(t)
 	env := func(lines ...string) string {
-		return cloudfake.File(t, "identity.env", "# an identity\n"+strings.Join(lines, "\n")+"\n")
+		return filepath.Dir(cloudfake.File(t, "kms.env", "# an identity\n"+strings.Join(lines, "\n")+"\n"))
 	}
 	t.Run("gcp-kms", func(t *testing.T) {
 		g := cloudfake.NewGoogle(t)
@@ -81,32 +82,45 @@ func TestTheLiveCheck(t *testing.T) {
 	})
 }
 
-func liveCheck(t *testing.T, name, key, warnKey, custodianEnv, vaultEnv string) {
-	as := func(file string) kms.Provider {
+// identity is a KMS identity as a vault's key set has it: a directory with kms.env,
+// where a value that starts with @ is a file beside it.
+type identity map[string]string
+
+func readIdentity(t *testing.T, dir string) identity {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "kms.env")) // #nosec G304 -- the identity named for the check
+	if err != nil {
+		t.Fatalf("an identity: %v", err)
+	}
+	id := identity{}
+	for line := range strings.Lines(string(raw)) {
+		n, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || strings.HasPrefix(n, "#") {
+			continue
+		}
+		if file, ok := strings.CutPrefix(v, "@"); ok {
+			v = filepath.Join(dir, filepath.Base(file))
+		}
+		id[n] = v
+	}
+	return id
+}
+
+func (id identity) Get(name string) string { return id[name] }
+
+func (id identity) Secret(name string) (string, error) {
+	if id[name+"_FILE"] == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(id[name+"_FILE"])
+	return strings.TrimSpace(string(b)), err
+}
+
+func liveCheck(t *testing.T, name, key, warnKey, custodianDir, vaultDir string) {
+	as := func(dir string) kms.Provider {
 		t.Helper()
 		kmstest.ClearEnv(t)
-		raw, err := os.ReadFile(file) // #nosec G304 -- the identity file named for the check
-		if err != nil {
-			t.Fatalf("an identity's file: %v", err)
-		}
-		files := map[string]string{}
-		for line := range strings.Lines(string(raw)) {
-			n, v, ok := strings.Cut(strings.TrimSpace(line), "=")
-			if !ok || strings.HasPrefix(n, "#") {
-				continue
-			}
-			if secret, isFile := strings.CutSuffix(n, "_FILE"); isFile {
-				files[secret] = v
-			}
-			t.Setenv(n, v)
-		}
-		p, err := New(name, func(n string) (string, error) {
-			if files[n] == "" {
-				return "", nil
-			}
-			b, err := os.ReadFile(files[n])
-			return strings.TrimSpace(string(b)), err
-		})
+		p, err := New(name, readIdentity(t, dir))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -121,7 +135,7 @@ func liveCheck(t *testing.T, name, key, warnKey, custodianEnv, vaultEnv string) 
 		t.Logf("refused, as it should be: %s: %v", what, err)
 	}
 	b := wrapped.Binding{VaultID: "3f0f6a0e-1111-4222-8333-444455556666", Kind: "live", Version: 1}
-	custodian := as(custodianEnv)
+	custodian := as(custodianDir)
 	dk, err := custodian.Create(t.Context(), key, b.String())
 	if err != nil {
 		t.Fatalf("the custodian could not create: %v", err)
@@ -140,7 +154,7 @@ func liveCheck(t *testing.T, name, key, warnKey, custodianEnv, vaultEnv string) 
 		t.Logf("warnings about %s: %q", warnKey, said)
 	}
 
-	vault := as(vaultEnv)
+	vault := as(vaultDir)
 	got, ref, err := vault.Open(t.Context(), key, dk.Sealed, b.String())
 	if err != nil || !bytes.Equal(got, dk.Key) {
 		t.Fatalf("the vault could not open: %v", err)

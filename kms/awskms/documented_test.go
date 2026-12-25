@@ -92,23 +92,26 @@ func TestTheRolesCredentialsAreRenewed(t *testing.T) {
 // Every way of being someone that is taken here, and what is asked for it.
 func TestIdentities(t *testing.T) {
 	for name, c := range map[string]struct {
-		set  func(a *cloudfake.AWS, p *Provider)
+		set  func(a *cloudfake.AWS) kmstest.Secrets
 		want []string // before each request of the KMS
 	}{
-		"temporary credentials": {set: func(a *cloudfake.AWS, p *Provider) {
-			p.creds.id, p.creds.secret, p.creds.session = a.Temporary("custodian")
+		"temporary credentials": {set: func(a *cloudfake.AWS) kmstest.Secrets {
+			id, secret, session := a.Temporary("custodian")
+			t.Setenv("AWS_ACCESS_KEY_ID", id)
+			return kmstest.Secrets{"AWS_SECRET_ACCESS_KEY": secret, "AWS_SESSION_TOKEN": session}
 		}},
-		"an ECS task": {func(a *cloudfake.AWS, _ *Provider) {
+		"an ECS task": {func(*cloudfake.AWS) kmstest.Secrets {
 			t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", cloudfake.AWSTaskPath)
+			return nil
 		}, []string{"GET " + cloudfake.AWSTaskPath}},
-		"an instance": {func(*cloudfake.AWS, *Provider) {}, []string{"PUT /latest/api/token",
+		"an instance": {func(*cloudfake.AWS) kmstest.Secrets { return nil }, []string{"PUT /latest/api/token",
 			"GET /latest/meta-data/iam/security-credentials/", "GET /latest/meta-data/iam/security-credentials/" + cloudfake.AWSInstanceRole}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, one, _ := fake(t)
+			t.Setenv("AWS_ACCESS_KEY_ID", "")
 			t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
-			p := onInstance(t, a)
-			c.set(a, p)
+			p := onInstance(t, a, c.set(a))
 			dk, err := p.Create(t.Context(), one, "x")
 			if err != nil {
 				t.Fatal(err)
@@ -127,12 +130,12 @@ func TestIdentities(t *testing.T) {
 	}
 }
 
-// onInstance is a provider with no credential, on an instance of a.
-func onInstance(t *testing.T, a *cloudfake.AWS) *Provider {
+// onInstance is a provider on an instance of a.
+func onInstance(t *testing.T, a *cloudfake.AWS, secrets kmstest.Secrets) *Provider {
 	t.Helper()
 	t.Setenv("AWS_ENDPOINT_URL_KMS", a.URL)
 	t.Setenv("AWS_CA_BUNDLE", a.CAFile)
-	p, err := New(kmstest.Secrets(nil))
+	p, err := New(secrets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +147,7 @@ func onInstance(t *testing.T, a *cloudfake.AWS) *Provider {
 // again: .../instancedata-data-retrieval.html, "Considerations".
 func TestInstanceMetadataErrors(t *testing.T) {
 	a, one, _ := fake(t)
-	p := onInstance(t, a)
+	p := onInstance(t, a, nil)
 	for _, c := range []struct {
 		wrong string
 		again bool
@@ -216,6 +219,9 @@ func TestTheEndpointIsInTheKeysRegion(t *testing.T) {
 		}
 		p.instance = a.URL
 		a.Requests()
+		if _, err := p.Where(arn); err == nil {
+			t.Error("a place in two regions")
+		}
 		_, err = p.Create(t.Context(), arn, "x") // in eu-west-1
 		_, _, err2 := p.Open(t.Context(), arn, "AAAA", "x")
 		for _, err := range []error{err, err2} {
@@ -319,5 +325,80 @@ func TestKeyStates(t *testing.T) {
 			t.Errorf("%s: err = %v; want it to open: %v, and a refusal otherwise", c.want, err, c.opens)
 		}
 		*k = was
+	}
+}
+
+// Two providers in one process, made from two environments, stay two: with keys of
+// their own, and with the credential agents of two containers.
+func TestSettingsAreReadOnce(t *testing.T) {
+	for name, set := range map[string]func(*cloudfake.AWS) kmstest.Secrets{
+		"access keys": func(a *cloudfake.AWS) kmstest.Secrets {
+			id, secret := a.User("custodian")
+			t.Setenv("AWS_ACCESS_KEY_ID", id)
+			return kmstest.Secrets{"AWS_SECRET_ACCESS_KEY": secret}
+		},
+		"container credentials": func(a *cloudfake.AWS) kmstest.Secrets {
+			t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", a.URL+"/credentials")
+			t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", cloudfake.AWSContainerToken)
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			type side struct {
+				a   *cloudfake.AWS
+				p   *Provider
+				key string
+			}
+			var sides []side
+			for range 2 {
+				a, key, _ := fake(t)
+				t.Setenv("AWS_ENDPOINT_URL_KMS", a.URL)
+				t.Setenv("AWS_CA_BUNDLE", a.CAFile)
+				p, err := New(set(a))
+				if err != nil {
+					t.Fatal(err)
+				}
+				sides = append(sides, side{a, p, key})
+			}
+			kmstest.ClearEnv(t)
+			t.Setenv("HOME", t.TempDir())
+			for i, s := range sides {
+				other := sides[1-i].a
+				other.Requests()
+				if _, err := s.p.Create(t.Context(), s.key, "x"); err != nil {
+					t.Fatal(err)
+				}
+				if got := other.Requests(); len(got) != 0 {
+					t.Errorf("the other KMS was asked %q", got)
+				}
+			}
+		})
+	}
+}
+
+// The endpoint AWS has for the region is the same place written down or not.
+func TestWhereIsOnePlaceHoweverItIsWritten(t *testing.T) {
+	kmstest.ClearEnv(t)
+	where := func(endpoint string) string {
+		t.Helper()
+		t.Setenv("AWS_ENDPOINT_URL_KMS", endpoint)
+		p, err := New(kmstest.Secrets(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := p.Where(arn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w.Address
+	}
+	const want = "aws, region eu-west-1, account 111122223333, at https://kms.eu-west-1.amazonaws.com"
+	for _, same := range []string{"", "https://kms.eu-west-1.amazonaws.com", "https://KMS.eu-west-1.amazonaws.com:443/"} {
+		if got := where(same); got != want {
+			t.Errorf("%q: %s", same, got)
+		}
+	}
+	if where("https://kms-fips.eu-west-1.amazonaws.com") == want {
+		t.Error("another endpoint is the same place")
 	}
 }

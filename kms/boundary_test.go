@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -54,6 +55,15 @@ func TestFetchingAndUsingStayApart(t *testing.T) {
 			case isProvider(to) && pkg != module+"/kms/open":
 				t.Errorf("%s: imports the provider %s; only kms/open may", file, to)
 			}
+		}
+		if isProvider(pkg) {
+			// Two providers in one process have two sets of settings (kms.Settings).
+			ast.Inspect(f, func(n ast.Node) bool {
+				if s, ok := n.(*ast.SelectorExpr); ok && slices.Contains([]string{"Getenv", "LookupEnv", "Environ", "UserHomeDir"}, s.Sel.Name) {
+					t.Errorf("%s: a provider reads the environment itself (%s)", file, s.Sel.Name)
+				}
+				return true
+			})
 		}
 		if pkg != module+"/kms/open" {
 			ast.Inspect(f, func(n ast.Node) bool {

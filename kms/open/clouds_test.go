@@ -2,6 +2,7 @@ package open
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -125,6 +126,18 @@ func TestOneKMSDoesNotOpenAnothers(t *testing.T) {
 	}
 }
 
+// spy keeps the data key that was made, to look for it.
+type spy struct {
+	kms.Provider
+	made []byte
+}
+
+func (s *spy) Create(ctx context.Context, key, aad string) (kms.DataKey, error) {
+	dk, err := s.Provider.Create(ctx, key, aad)
+	s.made = bytes.Clone(dk.Key)
+	return dk, err
+}
+
 // A key goes through each cloud's KMS and comes back; nothing that was altered
 // does; and no log line or error holds the key, a token or a credential.
 func TestWrappedByEachCloud(t *testing.T) {
@@ -133,14 +146,15 @@ func TestWrappedByEachCloud(t *testing.T) {
 	for name, p := range clouds(t) {
 		t.Run(name, func(t *testing.T) {
 			var log bytes.Buffer
-			k := &wrapped.Keeper{Provider: p.Provider, Name: name, Keys: map[string]string{b.Kind: p.key},
+			spy := &spy{Provider: p.Provider}
+			k := &wrapped.Keeper{Provider: spy, Name: name, Keys: map[string]string{b.Kind: p.key},
 				Log: slog.New(slog.NewJSONHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug}))}
 			said := func(err error) {
 				if err != nil {
 					log.WriteString(err.Error() + "\n")
 				}
 			}
-			form, err := k.Wrap(t.Context(), b, secret)
+			form, err := k.Wrap(t.Context(), b, wrapped.Pins{Approver: base64.RawURLEncoding.EncodeToString(make([]byte, 32))}, secret)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -149,10 +163,6 @@ func TestWrappedByEachCloud(t *testing.T) {
 			}
 			if got, err := k.Open(t.Context(), b, form); err != nil || !bytes.Equal(got, secret) {
 				t.Fatalf("open: %v", err)
-			}
-			dk, _, err := p.Open(t.Context(), p.key, strings.SplitN(form, ".", 6)[5], b.String())
-			if err != nil {
-				t.Fatal(err)
 			}
 			// Each part altered, and the form cut short at several places.
 			for i := strings.LastIndex(form, b.VaultID) + len(b.VaultID) + 1; i < len(form); i += 7 {
@@ -176,7 +186,7 @@ func TestWrappedByEachCloud(t *testing.T) {
 				}
 			}
 			k.Close(t.Context())
-			for _, s := range append(p.secrets(), string(secret), string(dk)) {
+			for _, s := range append(p.secrets(), string(secret), string(spy.made)) {
 				for _, f := range []string{s, base64.StdEncoding.EncodeToString([]byte(s)), base64.RawURLEncoding.EncodeToString([]byte(s))} {
 					if strings.Contains(log.String(), f) {
 						t.Errorf("the log or an error holds a secret (%d bytes)", len(s))

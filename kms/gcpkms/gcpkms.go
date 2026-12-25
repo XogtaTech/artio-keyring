@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"hash/crc32"
 	"net/http"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -39,6 +38,7 @@ type Provider struct {
 	endpoint, ring string
 	identity       identity
 	login          link.Bearer
+	caFile         string
 }
 
 var (
@@ -46,13 +46,12 @@ var (
 	keyRE  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,63}$`)
 )
 
-// New reads the environment. secret reads a credential.
-func New(secret func(name string) (string, error)) (*Provider, error) {
-	// Every setting is read here and once: a provider is not changed by the
-	// environment after it is made.
+// New reads the settings, all of them here and once: a provider is not changed by
+// its settings after it is made.
+func New(settings kms.Settings) (*Provider, error) {
 	p := &Provider{
-		ring:     strings.TrimSpace(os.Getenv("GOOGLE_KMS_KEY_RING")),
-		endpoint: strings.TrimRight(strings.TrimSpace(os.Getenv("GOOGLE_KMS_ENDPOINT")), "/"),
+		ring:     strings.TrimSpace(settings.Get("GOOGLE_KMS_KEY_RING")),
+		endpoint: strings.TrimSpace(settings.Get("GOOGLE_KMS_ENDPOINT")),
 	}
 	if !ringRE.MatchString(p.ring) {
 		return nil, fmt.Errorf("GOOGLE_KMS_KEY_RING is %q and has to be projects/<project>/locations/<location>/keyRings/<ring>", p.ring)
@@ -62,19 +61,42 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 	} else if err := link.CheckCloudURL("GOOGLE_KMS_ENDPOINT", p.endpoint, googleHosts); err != nil {
 		return nil, err
 	}
+	if number(strings.Split(p.ring, "/")[1]) {
+		return nil, errors.New("GOOGLE_KMS_KEY_RING names its project by the number: name it by the id, so that one place has one name")
+	}
+	p.caFile = settings.Get("GOOGLE_KMS_CACERT")
 	var err error
-	if p.client, err = link.Client(os.Getenv("GOOGLE_KMS_CACERT")); err != nil {
+	if p.endpoint, err = link.Origin("GOOGLE_KMS_ENDPOINT", p.endpoint); err != nil {
 		return nil, err
 	}
-	token, err := secret("GOOGLE_KMS_ACCESS_TOKEN")
+	if p.client, err = link.Client(settings.Get("ARTIO_TLS_MIN"), p.caFile); err != nil {
+		return nil, err
+	}
+	token, err := settings.Secret("GOOGLE_KMS_ACCESS_TOKEN")
 	if err != nil {
 		return nil, err
 	}
-	if p.identity, err = newIdentity(p.client, token, os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")); err != nil {
+	if p.identity, err = newIdentity(p.client, token, settings.Get("GOOGLE_APPLICATION_CREDENTIALS")); err != nil {
 		return nil, err
 	}
 	p.login.Login = p.identity.token
 	return p, nil
+}
+
+// Where implements kms.Provider: the endpoint with the project, by its id, the
+// location and the ring.
+func (p *Provider) Where(key string) (kms.Where, error) {
+	if err := p.checkKey(key); err != nil {
+		return kms.Where{}, err
+	}
+	return kms.Where{Address: p.endpoint + "/v1/" + p.ring, CAFile: p.caFile}, nil
+}
+
+func (p *Provider) checkKey(key string) error {
+	if !keyRE.MatchString(key) {
+		return fmt.Errorf("the Cloud KMS key %q is not the name of a key in %s (letters, digits, - and _)", key, p.ring)
+	}
+	return nil
 }
 
 // sealedPrefix marks a sealed data key as this provider's. The ciphertext after
@@ -130,11 +152,13 @@ func (p *Provider) Create(ctx context.Context, key, aad string) (kms.DataKey, er
 	return kms.DataKey{Key: dk, Sealed: sealedPrefix + b64.EncodeToString(out.Ciphertext)}, nil
 }
 
-// isVersionOf is whether name is a version of the key. A project has an id and a
-// number, and Google's APIs are to answer with the one they were asked with
-// (https://google.aip.dev/cloud/2510). If this one gives the other, the two
-// cannot be compared, and all the rest of the name still has to be the same. Two
-// ids that differ, or two numbers, are two projects.
+// number is whether a project is named by its number and not its id.
+func number(project string) bool { return strings.Trim(project, "0123456789") == "" }
+
+// isVersionOf is whether name is a version of the key. A project has an id, which it
+// is named by here, and a number, and Google's APIs are to answer with the one they
+// were asked with (https://google.aip.dev/cloud/2510). If this one gives the number,
+// the two cannot be compared, and all the rest of the name still has to be the same.
 func (p *Provider) isVersionOf(name, key string) bool {
 	project := func(s string) (id, rest string) {
 		s, ok := strings.CutPrefix(s, "projects/")
@@ -144,11 +168,10 @@ func (p *Provider) isVersionOf(name, key string) bool {
 		}
 		return id, rest
 	}
-	number := func(id string) bool { return strings.Trim(id, "0123456789") == "" }
 	want, wantRest := project(p.ring + "/cryptoKeys/" + key + "/cryptoKeyVersions/")
 	got, gotRest := project(name)
 	version, ok := strings.CutPrefix(gotRest, wantRest)
-	return ok && got != "" && version != "" && number(version) && (got == want || number(got) != number(want))
+	return ok && got != "" && version != "" && number(version) && (got == want || number(got))
 }
 
 // Open implements kms.Provider. The key is named without a version: Cloud KMS
@@ -222,8 +245,8 @@ func (p *Provider) Warnings(ctx context.Context, key string) []string {
 
 // call makes one request about a key. verb is ":encrypt", ":decrypt" or "".
 func (p *Provider) call(ctx context.Context, method, key, verb string, in, out any, sent ...[]byte) error {
-	if !keyRE.MatchString(key) {
-		return fmt.Errorf("the Cloud KMS key %q is not the name of a key in %s (letters, digits, - and _)", key, p.ring)
+	if err := p.checkKey(key); err != nil {
+		return err
 	}
 	var body []byte
 	if in != nil {

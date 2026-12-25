@@ -282,6 +282,8 @@ func TestSettings(t *testing.T) {
 	for _, c := range []struct{ name, value, want string }{
 		{"GOOGLE_KMS_KEY_RING", "", "has to be projects/"},
 		{"GOOGLE_KMS_KEY_RING", ring + "/cryptoKeys/k", "has to be projects/"},
+		{"GOOGLE_KMS_KEY_RING", "projects/1234567890123/locations/global/keyRings/r", "by the id"},
+		{"GOOGLE_KMS_ENDPOINT", "https://cloudkms.googleapis.com/v1", "without a path"},
 		{"GOOGLE_KMS_KEY_RING", "projects/p/locations/../keyRings/r", "has to be projects/"},
 		{"GOOGLE_KMS_ENDPOINT", "http://cloudkms.googleapis.com", "https"},
 		{"GOOGLE_KMS_ENDPOINT", "https://cloudkms.googleapis.com.evil.example", "not a host of this cloud"},
@@ -338,15 +340,14 @@ func TestALoginThatIsRefusedTellsNothing(t *testing.T) {
 	}
 }
 
-// A project goes by its id or its number, and an answer may use the other one.
-// Anything else that differs is another key.
+// A project is named by its id here, and an answer may have its number. Anything else
+// that differs is another key.
 func TestAProjectByIDOrNumber(t *testing.T) {
 	for _, c := range []struct {
 		project, answers string
 		right            bool
 	}{
 		{"my-project", "", true}, {"my-project", "1234567890123", true}, {"my-project", "other-project", false},
-		{"1234567890123", "", true}, {"1234567890123", "my-project", true}, {"1234567890123", "3210987654321", false},
 	} {
 		g := fake(t)
 		g.Ring = "projects/" + c.project + "/locations/europe-west3/keyRings/keyring"
@@ -362,13 +363,40 @@ func TestAProjectByIDOrNumber(t *testing.T) {
 			}
 		}
 	}
-	p := &Provider{ring: "projects/123/locations/l/keyRings/r"}
+	p := &Provider{ring: "projects/p/locations/l/keyRings/r"}
 	for _, bad := range []string{"", "projects//locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1", "projects/p/locations/m/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1",
 		"projects/p/locations/l/keyRings/s/cryptoKeys/k/cryptoKeyVersions/1", "projects/p/locations/l/keyRings/r/cryptoKeys/j/cryptoKeyVersions/1",
 		"projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/", "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1/x",
 		"projects/p/locations/l/keyRings/r/cryptoKeys/k"} {
 		if p.isVersionOf(bad, "k") {
 			t.Errorf("%q is taken for a version of k", bad)
+		}
+	}
+}
+
+// Each part that tells one place from another is in what an approver reads.
+func TestWhere(t *testing.T) {
+	seen := map[string]bool{}
+	for _, c := range [][2]string{
+		{"projects/p/locations/l/keyRings/r", ""}, {"projects/q/locations/l/keyRings/r", ""}, {"projects/p/locations/m/keyRings/r", ""},
+		{"projects/p/locations/l/keyRings/s", ""}, {"projects/p/locations/l/keyRings/r", "https://cloudkms.europe-west3.rep.googleapis.com"},
+	} {
+		kmstest.ClearEnv(t)
+		p := newAt(t, c[0], c[1], "", "", "tok")
+		w, err := p.Where("k")
+		if err != nil || seen[w.Address] || !strings.HasSuffix(w.Address, "/v1/"+c[0]) {
+			t.Errorf("%v: %+v, %v", c, w, err)
+		}
+		seen[w.Address] = true
+		if _, err := p.Where("k/cryptoKeyVersions/1"); err == nil {
+			t.Error("a version is a key")
+		}
+	}
+	// One place, however it is written.
+	for _, same := range []string{"https://cloudkms.googleapis.com", "https://CloudKMS.googleapis.com:443/", " https://cloudkms.googleapis.com/ "} {
+		w, err := newAt(t, "projects/p/locations/l/keyRings/r", same, "", "", "tok").Where("k")
+		if err != nil || w.Address != "https://cloudkms.googleapis.com/v1/projects/p/locations/l/keyRings/r" {
+			t.Errorf("%q: %+v, %v", same, w, err)
 		}
 	}
 }

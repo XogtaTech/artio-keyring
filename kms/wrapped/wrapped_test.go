@@ -3,6 +3,7 @@ package wrapped
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"log/slog"
 	"strconv"
@@ -23,7 +24,11 @@ var (
 	key = []byte("0123456789abcdef0123456789abcdef")
 	op1 = Binding{VaultID: vaultA, Kind: "operational", Version: 1}
 	ctx = context.Background()
+
+	pins = Pins{Approver: pin(1), Previous: pin(2), Move: "m1"}
 )
+
+func pin(b byte) string { return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32)) }
 
 func keeper(t *testing.T) (*Keeper, *kmstest.Memory, *bytes.Buffer) {
 	t.Helper()
@@ -37,7 +42,7 @@ func keeper(t *testing.T) (*Keeper, *kmstest.Memory, *bytes.Buffer) {
 
 func wrap(t *testing.T, k *Keeper, b Binding) string {
 	t.Helper()
-	form, err := k.Wrap(ctx, b, key)
+	form, err := k.Wrap(ctx, b, pins, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,8 +52,8 @@ func wrap(t *testing.T, k *Keeper, b Binding) string {
 // relabel gives a stored key the fields in the clear of another binding, as
 // someone swapping two files would.
 func relabel(form string, to Binding) string {
-	f := strings.SplitN(form, ".", 6)
-	return strings.Join([]string{Prefix, to.Kind, strconv.Itoa(to.Version), to.VaultID, f[4], f[5]}, ".")
+	f := strings.SplitN(form, ".", 9)
+	return strings.Join([]string{Prefix, to.Kind, strconv.Itoa(to.Version), to.VaultID, f[4], f[5], f[6], f[7], f[8]}, ".")
 }
 
 func TestRoundTrip(t *testing.T) {
@@ -96,8 +101,8 @@ func TestSwappedKeysAreRefused(t *testing.T) {
 			}
 		}
 		// The sealed key of one file with the data key of another.
-		a, b := strings.SplitN(form, ".", 6), strings.SplitN(wrap(t, k, op1), ".", 6)
-		a[5] = b[5]
+		a, b := strings.SplitN(form, ".", 9), strings.SplitN(wrap(t, k, op1), ".", 9)
+		a[8] = b[8]
 		if _, err := k.Open(ctx, op1, strings.Join(a, ".")); !errors.Is(err, ErrBinding) {
 			t.Errorf("mixed: err = %v, want ErrBinding", err)
 		}
@@ -154,7 +159,7 @@ func TestBindingsAreChecked(t *testing.T) {
 		{VaultID: vaultA, Kind: "", Version: 1},
 		{VaultID: vaultA, Kind: "operational", Version: 0},
 	} {
-		if _, err := k.Wrap(ctx, bad, key); err == nil {
+		if _, err := k.Wrap(ctx, bad, pins, key); err == nil {
 			t.Errorf("wrapped for %+v", bad)
 		}
 	}
@@ -198,7 +203,7 @@ func TestRetries(t *testing.T) {
 	m.Err, m.Failures = down, -1
 	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
-	if _, err := k.Wrap(short, op1, key); err == nil || short.Err() == nil {
+	if _, err := k.Wrap(short, op1, pins, key); err == nil || short.Err() == nil {
 		t.Errorf("err = %v before the deadline", err)
 	}
 }
@@ -215,5 +220,74 @@ func TestRewrapAndClose(t *testing.T) {
 	}
 	if k.Close(ctx); m.Closed != 1 {
 		t.Error("the provider was not closed")
+	}
+}
+
+// The pins say who may move the vault, so they cannot be edited, dropped or mixed,
+// and a key without any is refused.
+func TestPinsAreHeld(t *testing.T) {
+	k, m, _ := keeper(t)
+	m.IgnoresAAD = true // nothing may rest on the KMS
+	form := wrap(t, k, op1)
+	if _, err := k.Open(ctx, op1, form); err != nil || k.Pins() != pins {
+		t.Fatalf("%v, pins %v", err, k.Pins())
+	}
+	edit := func(field int, to string) string {
+		f := strings.SplitN(form, ".", 9)
+		f[field] = to
+		return strings.Join(f, ".")
+	}
+	fresh := func() *Keeper { return &Keeper{Provider: m, Name: "memory", Log: k.Log, Keys: k.Keys} }
+	for what, f := range map[string]string{
+		"another approver": edit(4, pin(9)), "no approver": edit(4, ""), "another previous": edit(5, pin(9)),
+		"the previous dropped": edit(5, ""), "another move": edit(6, "m2"), "the move dropped": edit(6, ""), "the unpinned form": "artio-wrapped-key-v1.operational.1." + vaultA + ".x.y",
+	} {
+		if _, err := fresh().Open(ctx, op1, f); err == nil {
+			t.Errorf("%s: opened", what)
+		}
+	}
+	other := fresh()
+	mixed, err := other.Wrap(ctx, Binding{VaultID: vaultA, Kind: "operational", Version: 2}, Pins{Approver: pin(9)}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Open(ctx, Binding{VaultID: vaultA, Kind: "operational", Version: 2}, mixed); !errors.Is(err, ErrPins) {
+		t.Errorf("a set with two approvers: err = %v", err)
+	}
+	if _, err := k.Wrap(ctx, op1, Pins{Approver: pin(9)}, key); !errors.Is(err, ErrPins) {
+		t.Errorf("wrapped beside keys of another approver: err = %v", err)
+	}
+	if _, err := fresh().Wrap(ctx, op1, Pins{}, key); err == nil {
+		t.Error("wrapped for no approver")
+	}
+	// A key made after the previous KMS was retired does not name it, and may be beside
+	// ones that do, whichever is opened first. Another move's may not.
+	op2 := Binding{VaultID: vaultA, Kind: "operational", Version: 2}
+	later, err := fresh().Wrap(ctx, op2, Pins{Approver: pin(1)}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, order := range [][2]Binding{{op1, op2}, {op2, op1}} {
+		both := fresh()
+		for _, b := range order {
+			if _, err := both.Open(ctx, b, map[Binding]string{op1: form, op2: later}[b]); err != nil {
+				t.Errorf("a set with and without its previous KMS: %v", err)
+			}
+		}
+		if both.Pins() != pins {
+			t.Errorf("its pins are %v", both.Pins())
+		}
+		if _, err := both.Wrap(ctx, op2, Pins{Approver: pin(1), Previous: pin(2), Move: "m2"}, key); !errors.Is(err, ErrPins) {
+			t.Errorf("a key of another move beside them: err = %v", err)
+		}
+	}
+	again, err := k.Rewrap(ctx, op1, form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := fresh(); again == form {
+		t.Error("the same form")
+	} else if _, err := r.Open(ctx, op1, again); err != nil || r.Pins() != pins {
+		t.Errorf("wrapped again: %v, pins %v", err, r.Pins())
 	}
 }

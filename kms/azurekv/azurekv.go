@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -45,6 +44,7 @@ type Provider struct {
 	vault    string
 	identity identity
 	login    link.Bearer
+	caFile   string
 }
 
 // cloud is one of Azure's clouds: where its vaults are and who logs in to them.
@@ -56,20 +56,21 @@ var clouds = []cloud{
 	{"azure.cn", "https://login.partner.microsoftonline.cn"},
 }
 
-var keyRE = regexp.MustCompile(`^[A-Za-z0-9-]{1,127}$`)
+// In lower case: the service takes no notice of case in a name, and one key is to have
+// one name here.
+var keyRE = regexp.MustCompile(`^[a-z0-9-]{1,127}$`)
 
-// New reads the environment. secret reads a credential.
-func New(secret func(name string) (string, error)) (*Provider, error) {
-	// Every setting is read here and once: a provider is not changed by the
-	// environment after it is made.
-	p := &Provider{vault: strings.TrimRight(strings.TrimSpace(os.Getenv("AZURE_KMS_VAULT_URL")), "/")}
+// New reads the settings, all of them here and once: a provider is not changed by
+// its settings after it is made.
+func New(settings kms.Settings) (*Provider, error) {
+	p := &Provider{vault: strings.TrimSpace(settings.Get("AZURE_KMS_VAULT_URL")), caFile: settings.Get("AZURE_KMS_CACERT")}
 	id := identity{
-		tenant:         os.Getenv("AZURE_TENANT_ID"),
-		clientID:       os.Getenv("AZURE_CLIENT_ID"),
-		tokenFile:      os.Getenv("AZURE_FEDERATED_TOKEN_FILE"),
-		authority:      strings.TrimRight(os.Getenv("AZURE_AUTHORITY_HOST"), "/"),
-		endpoint:       os.Getenv("IDENTITY_ENDPOINT"),
-		endpointHeader: os.Getenv("IDENTITY_HEADER"),
+		tenant:         settings.Get("AZURE_TENANT_ID"),
+		clientID:       settings.Get("AZURE_CLIENT_ID"),
+		tokenFile:      settings.Get("AZURE_FEDERATED_TOKEN_FILE"),
+		authority:      strings.TrimRight(settings.Get("AZURE_AUTHORITY_HOST"), "/"),
+		endpoint:       settings.Get("IDENTITY_ENDPOINT"),
+		endpointHeader: settings.Get("IDENTITY_HEADER"),
 		metadata:       metadataServer,
 	}
 	if p.vault == "" {
@@ -83,14 +84,18 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 	if err := link.CheckCloudURL("AZURE_KMS_VAULT_URL", p.vault, domains...); err != nil {
 		return nil, err
 	}
+	var err error
+	if p.vault, err = link.Origin("AZURE_KMS_VAULT_URL", p.vault); err != nil {
+		return nil, err
+	}
 	u, err := url.Parse(p.vault)
-	if err != nil || u.Path != "" {
-		return nil, errors.New("AZURE_KMS_VAULT_URL is the address of the vault alone, without a path: the key is named apart")
+	if err != nil {
+		return nil, err
 	}
 	id.resource = "https://vault.azure.net"
 	login := clouds[0].authority
 	for i, d := range domains {
-		if strings.HasSuffix(strings.ToLower(u.Hostname()), d) {
+		if strings.HasSuffix(u.Hostname(), d) {
 			id.resource, login = "https://"+d[1:], clouds[i/2].authority
 		}
 	}
@@ -99,14 +104,14 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 	} else if err := link.CheckCloudURL("AZURE_AUTHORITY_HOST", id.authority, authorities...); err != nil {
 		return nil, err
 	}
-	if p.client, err = link.Client(os.Getenv("AZURE_KMS_CACERT")); err != nil {
+	if p.client, err = link.Client(settings.Get("ARTIO_TLS_MIN"), p.caFile); err != nil {
 		return nil, err
 	}
 	id.client = p.client
-	if id.supplied, err = secret("AZURE_KMS_ACCESS_TOKEN"); err != nil {
+	if id.supplied, err = settings.Secret("AZURE_KMS_ACCESS_TOKEN"); err != nil {
 		return nil, err
 	}
-	if id.secret, err = secret("AZURE_CLIENT_SECRET"); err != nil {
+	if id.secret, err = settings.Secret("AZURE_CLIENT_SECRET"); err != nil {
 		return nil, err
 	}
 	if err := id.check(); err != nil {
@@ -114,6 +119,21 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 	}
 	p.identity, p.login.Login = id, id.token
 	return p, nil
+}
+
+// Where implements kms.Provider. A vault's name is its own in all of Azure.
+func (p *Provider) Where(key string) (kms.Where, error) {
+	if err := p.checkKey(key); err != nil {
+		return kms.Where{}, err
+	}
+	return kms.Where{Address: p.vault, CAFile: p.caFile}, nil
+}
+
+func (p *Provider) checkKey(key string) error {
+	if !keyRE.MatchString(key) {
+		return fmt.Errorf("the Azure key %q is not the name of a key in %s (lower-case letters, digits and -; Azure takes no notice of case, and the version is chosen when a data key is wrapped)", key, p.vault)
+	}
+	return nil
 }
 
 // The two ways of wrapping there are here. Each is the strongest its kind of
@@ -297,8 +317,8 @@ func sameVersion(kid, key, version string) error {
 // call makes one request about a key. ref is the request's id, which the
 // vault's own log has as its correlation id.
 func (p *Provider) call(ctx context.Context, method, key, version, op string, in, out any, sent ...[]byte) (ref string, err error) {
-	if !keyRE.MatchString(key) {
-		return "", fmt.Errorf("the Azure key %q is not the name of a key in %s (letters, digits and -; no version, which is chosen when a data key is wrapped)", key, p.vault)
+	if err := p.checkKey(key); err != nil {
+		return "", err
 	}
 	var body []byte
 	what, path := "Azure Key Vault, reading "+key, "/keys/"+key

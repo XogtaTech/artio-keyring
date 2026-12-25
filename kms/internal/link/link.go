@@ -22,17 +22,17 @@ import (
 const MaxAnswer = 1 << 20
 
 // Client verifies the KMS against the system's roots or caFile, with TLS 1.3
-// unless ARTIO_TLS_MIN=1.2 (a data key crosses this link, and 1.3 is where Go
+// unless minTLS, the ARTIO_TLS_MIN setting, is 1.2 (a data key crosses this link, and 1.3 is where Go
 // negotiates a hybrid post-quantum exchange), follows the estate's proxy rule,
 // and refuses a redirect to another origin. The caller's context is its
 // timeout.
-func Client(caFile string) (*http.Client, error) {
+func Client(minTLS, caFile string) (*http.Client, error) {
 	tr, err := secrets.ProxyTransport()
 	if err != nil {
 		return nil, err
 	}
 	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
-	if strings.TrimSpace(os.Getenv("ARTIO_TLS_MIN")) == "1.2" {
+	if strings.TrimSpace(minTLS) == "1.2" {
 		tr.TLSClientConfig.MinVersion = tls.VersionTLS12
 	}
 	if caFile != "" {
@@ -84,6 +84,24 @@ func Send(c *http.Client, req *http.Request) ([]byte, *http.Response, error) {
 		return nil, resp, fmt.Errorf("the answer is over %d bytes", MaxAnswer)
 	}
 	return body, resp, nil
+}
+
+// Origin is an address as one place is always written: https://host[:port], in lower
+// case, without the port that https has anyway or a slash at the end. A path is
+// refused.
+func Origin(name, raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "", errors.New(name + " is not a URL")
+	}
+	if strings.Trim(u.Path, "/") != "" {
+		return "", errors.New(name + " is an address alone, without a path")
+	}
+	scheme, host := strings.ToLower(u.Scheme), strings.ToLower(u.Host)
+	if scheme == "https" {
+		host = strings.TrimSuffix(host, ":443")
+	}
+	return scheme + "://" + host, nil
 }
 
 // Refused is the error for an answer with a status that is not success, with
