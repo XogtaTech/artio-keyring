@@ -291,6 +291,11 @@ func TestDRZPrimaryFromAnOlderImage(t *testing.T) {
 	docker("exec", standby, "psql", "-U", "postgres", "-qc", "ALTER SYSTEM SET wal_retrieve_retry_interval = '50ms'")
 	docker("exec", standby, "psql", "-U", "postgres", "-qc", "SELECT pg_reload_conf()")
 	up()
+	// What is cleaned up after the test would wait for this standby for ever.
+	t.Cleanup(func() {
+		docker("exec", primary, "psql", "-U", "postgres", "-qc", "ALTER SYSTEM SET synchronous_standby_names = ''")
+		docker("exec", primary, "psql", "-U", "postgres", "-qc", "SELECT pg_reload_conf()")
+	})
 
 	// The daemon started again with its host. Nothing is confirmed to anybody, whatever
 	// this primary goes on to write.
