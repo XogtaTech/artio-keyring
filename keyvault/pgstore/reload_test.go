@@ -180,3 +180,122 @@ func TestSweepAppliesLinks(t *testing.T) {
 	go func() { _ = b.Listen(ctx, log.New(io.Discard, "", 0)) }()
 	waitFor(t, "b to follow the link", func() bool { return keyOf(t, b, "customer:1").KeyID == master.KeyID })
 }
+
+// endListeners ends the backends that listen, as a server that restarts or a
+// connection that breaks does, and returns how many there were.
+func endListeners(t *testing.T, s *Store, others []int) int {
+	t.Helper()
+	rows, err := s.pool.Query(context.Background(),
+		`SELECT pg_terminate_backend(pid)::int FROM pg_stat_activity WHERE query LIKE 'LISTEN %' AND NOT pid = ANY($1)`, others)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended, err := pgx.CollectRows(rows, pgx.RowTo[int])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(ended)
+}
+
+func listeners(t *testing.T, s *Store) []int {
+	t.Helper()
+	rows, err := s.pool.Query(context.Background(), `SELECT pid FROM pg_stat_activity WHERE query LIKE 'LISTEN %'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pids, err := pgx.CollectRows(rows, pgx.RowTo[int])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pids
+}
+
+// A listener whose connection breaks listens again, more than once, and hears
+// what comes after. One that ended would leave this process handing out the keys
+// of people another process erased.
+func TestListenSurvivesItsConnection(t *testing.T) {
+	a, b := twoStores(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, s := range []string{"customer:0", "customer:1", "customer:2"} {
+		keyOf(t, a, s)
+	}
+	if err := b.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	others := listeners(t, a)
+	ended := make(chan error, 1)
+	go func() { ended <- b.Listen(ctx, log.New(io.Discard, "", 0)) }()
+	for _, s := range []string{"customer:0", "customer:1", "customer:2"} {
+		if s != "customer:0" {
+			waitFor(t, "a listener to end", func() bool { return endListeners(t, a, others) > 0 })
+			time.Sleep(200 * time.Millisecond) // it is gone; the next has to come by itself
+		}
+		waitForLonger(t, "a listener", func() bool {
+			select {
+			case err := <-ended:
+				t.Fatalf("Listen returned %v, and nothing asked it to stop", err)
+			default:
+			}
+			return len(listeners(t, a)) > len(others)
+		})
+		if _, err := a.Shred(ctx, s, "test"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the erasure of "+s, func() bool {
+			_, _, _, gone := b.index.Lookup(s)
+			return gone
+		})
+	}
+	cancel()
+	if err := <-ended; err != nil {
+		t.Errorf("stopped: %v", err)
+	}
+}
+
+func waitForLonger(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for range 100 {
+		if cond() {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// The sweep is all a read-only vault has, and it goes on after its round ended:
+// a failover ends one on purpose.
+func TestSweepSurvivesAFailover(t *testing.T) {
+	a, b := twoStores(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.role, b.restricted, b.propagationSLA = RoleReadOnly, nil, 24*200*time.Millisecond
+	for _, s := range []string{"customer:1", "customer:2"} {
+		keyOf(t, a, s)
+	}
+	if err := b.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = b.Listen(ctx, log.New(io.Discard, "", 0)) }()
+	erased := func(s string) {
+		t.Helper()
+		if _, err := a.Shred(ctx, s, "test"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the sweep to find "+s, func() bool {
+			_, _, _, gone := b.index.Lookup(s)
+			return gone
+		})
+	}
+	time.Sleep(300 * time.Millisecond)
+	erased("customer:1")
+	b.pool.Reset()
+	if err := b.ReloadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.pool.Exec(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend' AND query LIKE '%linked_at%'`); err != nil {
+		t.Fatal(err)
+	}
+	erased("customer:2")
+}

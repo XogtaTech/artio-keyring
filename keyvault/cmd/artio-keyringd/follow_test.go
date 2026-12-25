@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xogtatech/artio-keyring/core/pgschema"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
@@ -67,5 +70,23 @@ func TestFollowRefusesAnotherVault(t *testing.T) {
 	}
 	if err := here.follow(ctx, in("follow_other"), other, pgstore.RolePrimary); err != nil || now() != other {
 		t.Errorf("the pool did not move: %v", err)
+	}
+}
+
+func TestAListenerThatEndsIsLoudAndStartedAgain(t *testing.T) {
+	var log bytes.Buffer
+	was := logger
+	logger = slog.New(slog.NewJSONHandler(&log, nil))
+	defer func() { logger = was }()
+	ctx, cancel := context.WithCancel(context.Background())
+	runs := 0
+	keepListening(ctx, func() error {
+		if runs++; runs == 3 {
+			cancel() // and this end is a shutdown
+		}
+		return nil
+	}, time.Millisecond)
+	if n := strings.Count(log.String(), `"level":"ERROR"`); runs != 3 || n != 2 {
+		t.Errorf("%d runs and %d errors, want 3 and 2: %s", runs, n, log.String())
 	}
 }

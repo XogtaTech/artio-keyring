@@ -122,19 +122,20 @@ func (s *Store) Listen(ctx context.Context, logger *log.Logger) error {
 		logger = log.Default()
 	}
 	defer s.listener.stopped()
+	go s.sweep(ctx, logger)
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
 		}
 		// Of its own, so that a restart ends this round and not the listener.
-		ctx, cancel := s.listener.round(ctx)
+		round, end := s.listener.round(ctx)
 		// From where the index is known to be current, which is the moment it
 		// was loaded — not the moment this listener started. A process can
 		// serve from its index for a while before anything listens for it, and
 		// an erasure in that gap is exactly what must not be missed.
-		caughtUp, err := s.listenOnce(ctx, logger, s.index.SyncedTo())
-		restarted := ctx.Err() != nil
-		cancel()
+		caughtUp, err := s.listenOnce(round, logger, s.index.SyncedTo())
+		restarted := round.Err() != nil
+		end()
 		if !caughtUp.IsZero() {
 			s.index.AdvanceSync(caughtUp)
 		}
@@ -147,6 +148,51 @@ func (s *Store) Listen(ctx context.Context, logger *log.Logger) error {
 			case <-ctx.Done():
 				return nil
 			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+}
+
+// sweep asks the database for changes no notification brought, for as long as the
+// listener runs and whether or not it has a connection.
+//
+// It is what makes the propagation SLA a guarantee rather than a hope.
+// Notifications make an erasure land in milliseconds, but a promise that depends
+// on them is only as good as the transport: a notification dropped by a proxy, a
+// listener wedged on a half-open socket, a payload that never arrives for a reason
+// nobody diagnoses for a week. The sweep asks the database directly, so the
+// promise holds even when nothing is delivered at all.
+//
+// A quarter of the SLA on a primary, so three consecutive sweeps can fail and the
+// commitment still stands.
+//
+// On a read-only vault it is far shorter, because there the sweep is not a safety
+// net — it is the entire mechanism. Notifications cannot cross streaming
+// replication, so a decrypting region learns about an erasure only when it next
+// looks. Sweeping at a twenty-fourth of the SLA keeps that under an hour by
+// default, which matters because the window is the time a cloud vault goes on
+// decrypting data its estate has attested to destroying.
+func (s *Store) sweep(ctx context.Context, logger *log.Logger) {
+	interval := s.propagationSLA / 4
+	if s.role == RoleReadOnly {
+		interval = s.propagationSLA / 24
+	}
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			at, n, err := s.resync(ctx, s.index.SyncedTo())
+			if err != nil {
+				logger.Printf("listener: periodic sweep: %v", err)
+				continue
+			}
+			s.index.AdvanceSync(at)
+			if n > 0 {
+				logger.Printf("listener: periodic sweep applied %d erasure(s) "+
+					"no notification arrived for", n)
 			}
 		}
 	}
@@ -193,54 +239,8 @@ func (s *Store) listenOnce(ctx context.Context, logger *log.Logger, since time.T
 		logger.Printf("listener: caught up on %d erasure(s) missed while disconnected", n)
 	}
 
-	// The sweep is what makes the propagation SLA a guarantee rather than a
-	// hope. Notifications make an erasure land in milliseconds, but a promise
-	// that depends on them is only as good as the transport: a notification
-	// dropped by a proxy, a listener wedged on a half-open socket, a payload
-	// that never arrives for a reason nobody diagnoses for a week. The sweep
-	// asks the database directly, so the promise holds even when nothing is
-	// delivered at all.
-	//
-	// A quarter of the SLA on a primary, so three consecutive sweeps can fail
-	// and the commitment still stands.
-	//
-	// On a read-only vault it is far shorter, because there the sweep is not a
-	// safety net — it is the entire mechanism. Notifications cannot cross
-	// streaming replication, so a decrypting region learns about an erasure
-	// only when it next looks. Sweeping at a twenty-fourth of the SLA keeps
-	// that under an hour by default, which matters because the window is the
-	// time a cloud vault goes on decrypting data its estate has attested to
-	// destroying.
-	interval := s.propagationSLA / 4
-	if s.role == RoleReadOnly {
-		interval = s.propagationSLA / 24
-	}
-	sweep := time.NewTicker(interval)
-	defer sweep.Stop()
-
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-sweep.C:
-				at, n, err := s.resync(ctx, s.index.SyncedTo())
-				if err != nil {
-					logger.Printf("listener: periodic sweep: %v", err)
-					continue
-				}
-				s.index.AdvanceSync(at)
-				if n > 0 {
-					logger.Printf("listener: periodic sweep applied %d erasure(s) "+
-						"no notification arrived for", n)
-				}
-			}
-		}
-	}()
-
 	if !listening {
-		// Nothing to wait for. The sweep goroutine above is the whole
-		// mechanism here; hold the connection until the context ends.
+		// Nothing to wait for. The sweep is the whole mechanism here; hold the connection until the context ends.
 		<-ctx.Done()
 		return caughtUp, nil
 	}
