@@ -522,7 +522,7 @@ func PrepareRewrap(ctx context.Context, log *slog.Logger, base, custodian, previ
 
 // PrepareRemove builds the sets without old versions that no row needs any more, which
 // needed asks the vault's database: it gets the key as well, which it does not keep. The newest of a kind stays.
-func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed func(context.Context, Key, []byte) (bool, error)) (dir string, err error) {
+func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed Needed) (dir string, err error) {
 	return prepareKeys(ctx, log, base, "", "", "nothing was removed", func(have Keys) (wrap, all Keys, err error) {
 		all = maps.Clone(have)
 		for _, n := range remove {
@@ -854,12 +854,18 @@ func follows(now, next *Set, base string) (closes bool, err error) {
 	return true, nil
 }
 
-// Tidy removes what changes left behind that were stopped or are done.
-func Tidy(log *slog.Logger, base string) error {
+// Needed asks a vault's database whether a row still needs a key. It gets the key as well,
+// which it does not keep.
+type Needed func(ctx context.Context, n Key, key []byte) (bool, error)
+
+// Tidy removes what changes left behind that were stopped or are done. The last copy of a
+// version that was removed goes only when the database says once more that no row needs it:
+// a vault that was not restarted since goes on writing rows under it.
+func Tidy(ctx context.Context, log *slog.Logger, base string, needed Needed) error {
 	unlock, err := lock(base)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	return tidy(log, base)
+	return tidy(ctx, log, base, needed)
 }

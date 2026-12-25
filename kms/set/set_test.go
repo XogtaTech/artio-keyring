@@ -144,7 +144,7 @@ func (w *world) must(dir string, err error) {
 	if err := Activate(w.base, dir); err != nil {
 		w.t.Fatal(err)
 	}
-	if err := Tidy(log, w.base); err != nil {
+	if err := Tidy(ctx, log, w.base, nil); err != nil {
 		w.t.Fatal(err)
 	}
 }
@@ -482,7 +482,7 @@ func TestActivateTakesOnlyWhatComesFromTheSetInUse(t *testing.T) {
 	if err := Activate(w.base, dir); err == nil {
 		t.Error("a set of another KMS without an approval was taken")
 	}
-	if err := Tidy(log, w.base); err != nil {
+	if err := Tidy(ctx, log, w.base, nil); err != nil {
 		t.Fatal(err)
 	}
 	if left, _ := filepath.Glob(filepath.Join(w.base, "set-*")); len(left) != 1 {
@@ -576,6 +576,46 @@ func TestRewrapAndRemoveUnderBoth(t *testing.T) {
 	}
 	w.must(PrepareBack(ctx, log, w.base))
 	w.opens(left)
+}
+
+// A vault that was not restarted since a version was removed goes on writing rows under it.
+// The last copy of that version is in an earlier set, and stays while it is so.
+func TestTidyAsksBeforeTheLastCopyOfARemovedVersionGoes(t *testing.T) {
+	w, a, _ := installed(t)
+	w.must2(PrepareAdd(ctx, log, w.base, Keys{{"op", 3}: key(4)}, a.target.Custodian, ""))
+	w.must2(PrepareRemove(ctx, log, w.base, []Key{{"op", 2}}, unused))
+	copies := func() int {
+		has, _ := filepath.Glob(filepath.Join(w.base, "set-*", "current", "op.2"))
+		return len(has)
+	}
+	if copies() == 0 {
+		t.Fatal("there is no earlier copy to lose")
+	}
+	for what, needed := range map[string]Needed{
+		"rows written since":              func(context.Context, Key, []byte) (bool, error) { return true, nil },
+		"a database that cannot be asked": func(context.Context, Key, []byte) (bool, error) { return false, errors.New("down") },
+		"nobody to ask it":                nil,
+	} {
+		if err := Tidy(ctx, log, w.base, needed); err != nil {
+			t.Fatal(err)
+		}
+		if copies() == 0 {
+			t.Fatalf("%s: tidy removed the last copy of op.2", what)
+		}
+	}
+	asked := ""
+	if err := Tidy(ctx, log, w.base, func(_ context.Context, n Key, k []byte) (bool, error) {
+		if !bytes.Equal(k, plain()[n]) {
+			t.Errorf("asked with another key than %s", n)
+		}
+		asked += n.String()
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if copies() != 0 || !strings.HasPrefix(asked, "op.2") {
+		t.Errorf("%d copies are left, asked about %q", copies(), asked)
+	}
 }
 
 // Every directory of a new set is on the disk before the link names it, or a power cut
@@ -820,7 +860,7 @@ func TestAnOlderChangeDoesNotUndoANewerOne(t *testing.T) {
 			}
 		}
 	}
-	if err := Tidy(log, w.base); err != nil {
+	if err := Tidy(ctx, log, w.base, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(w.base, in, "current", "op.3")); err != nil {
@@ -834,7 +874,7 @@ func TestTheLeftoversOfAKilledRotationGo(t *testing.T) {
 	if err := os.Mkdir(d, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := Tidy(log, w.base); err != nil {
+	if err := Tidy(ctx, log, w.base, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(d); err == nil {

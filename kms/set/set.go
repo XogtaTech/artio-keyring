@@ -538,7 +538,7 @@ func flip(base, dir string) error {
 // tidy removes the directories the link does not name: what a change that broke off
 // left, and what one that finished replaced. One that was in use and has a version that
 // the vault has no more stays: rows can be under it.
-func tidy(log *slog.Logger, base string) error {
+func tidy(ctx context.Context, log *slog.Logger, base string, needed Needed) error {
 	inUse, err := os.Readlink(filepath.Join(base, link))
 	if err != nil {
 		return err
@@ -551,11 +551,11 @@ func tidy(log *slog.Logger, base string) error {
 	if err != nil {
 		return err
 	}
-	known, err := cur.lines(removedFile)
+	removed, err := cur.lines(removedFile)
 	if err != nil {
 		return err
 	}
-	known = append(known, stringsOf(names)...)
+	known := stringsOf(names)
 	entries, err := os.ReadDir(base)
 	if err != nil {
 		return err
@@ -566,7 +566,16 @@ func tidy(log *slog.Logger, base string) error {
 			continue
 		}
 		if _, err := os.Stat(filepath.Join(dir, usedFile)); err == nil {
-			if only := onlyIn(dir, known); only != "" {
+			only := onlyIn(dir, known)
+			for only != "" && slices.Contains(removed, only) {
+				if err := unneeded(ctx, log, dir, only, needed); err != nil {
+					log.Warn("an earlier key set has the last copy of a version that was removed, and stays", "directory", dir, "version", only, "reason", err)
+					break
+				}
+				known = append(known, only)
+				only = onlyIn(dir, known)
+			}
+			if only != "" {
 				log.Warn("this earlier key set has a version that the vault's set does not, and stays", "directory", dir, "version", only)
 				continue
 			}
@@ -576,6 +585,35 @@ func tidy(log *slog.Logger, base string) error {
 		}
 	}
 	return nil
+}
+
+// unneeded is nil when the database says that no row needs that key of an earlier set.
+func unneeded(ctx context.Context, log *slog.Logger, dir, name string, needed Needed) error {
+	if needed == nil {
+		return errors.New("nobody can ask the vault's database")
+	}
+	for _, side := range []string{"current", "previous"} {
+		s, err := Load(filepath.Join(dir, side))
+		if err != nil {
+			continue
+		}
+		keys, _, err := s.Open(ctx, log)
+		if err != nil {
+			continue
+		}
+		defer keys.Clear()
+		for n, key := range keys {
+			if n.String() != name {
+				continue
+			}
+			in, err := needed(ctx, n, key)
+			if err == nil && in {
+				err = errors.New("rows of the vault are under it. Restart the vault if it was not since the version was removed; the rows need that version back")
+			}
+			return err
+		}
+	}
+	return errors.New("its KMS does not open it, so the vault's database cannot be asked")
 }
 
 // onlyIn names a key of an earlier set that is not among known.

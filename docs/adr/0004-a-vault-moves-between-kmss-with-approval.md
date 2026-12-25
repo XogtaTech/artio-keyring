@@ -128,7 +128,7 @@ vault's own identity and compares it. `activate` is where a change happens.
 | `remove` | versions | the database: no row is under one. The newest stays | it wraps nothing |
 | `identity` | a credential, for either KMS | its place against the one in the keys; it has to open them | the same KMS, by another credential |
 | `activate` | a prepared directory | that it was made from the state there is now; and again the approval, its expiry and the open request, or that the previous KMS is not retired | a directory kept from before, or from a copy, is of another state |
-| `tidy` | nothing | that no earlier set in use has a version the vault lacks | it removes files only |
+| `tidy` | nothing | that no earlier set in use has a version the vault lacks; for one that was removed, that the database says once more that no row needs it | it removes files only. A vault that was not restarted since `remove` goes on writing rows under that version, so restart it first |
 | `check`, `status`, `digest` | nothing | | they change nothing |
 
 There is no command from a KMS to hex files.
