@@ -213,7 +213,7 @@ func keySetCommand(ctx context.Context, args []string) error {
 			_, err := rand.Read(k)
 			return k, err
 		},
-		Needed: func(ctx context.Context, n set.Key) (bool, error) {
+		Needed: func(ctx context.Context, n set.Key, _ []byte) (bool, error) {
 			db, err := vaultDatabase(ctx)
 			if err != nil {
 				return true, err

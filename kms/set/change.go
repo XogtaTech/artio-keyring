@@ -521,20 +521,20 @@ func PrepareRewrap(ctx context.Context, log *slog.Logger, base, custodian, previ
 }
 
 // PrepareRemove builds the sets without old versions that no row needs any more, which
-// needed asks the vault's database. The newest of a kind stays.
-func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed func(context.Context, Key) (bool, error)) (dir string, err error) {
+// needed asks the vault's database: it gets the key as well, which it does not keep. The newest of a kind stays.
+func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed func(context.Context, Key, []byte) (bool, error)) (dir string, err error) {
 	return prepareKeys(ctx, log, base, "", "", "nothing was removed", func(have Keys) (wrap, all Keys, err error) {
 		all = maps.Clone(have)
 		for _, n := range remove {
-			if in, err := needed(ctx, n); err != nil || in {
-				return nil, nil, errors.Join(fmt.Errorf("%s is needed by the vault's rows, or they could not be asked", n), err)
-			}
 			newer := false
 			for o := range have {
 				newer = newer || (o.Kind == n.Kind && o.Version > n.Version)
 			}
 			if have[n] == nil || !newer {
 				return nil, nil, fmt.Errorf("%s is not an older version that the vault has", n)
+			}
+			if in, err := needed(ctx, n, have[n]); err != nil || in {
+				return nil, nil, errors.Join(fmt.Errorf("%s is needed by the vault's rows, or they could not be asked", n), err)
 			}
 			delete(all, n)
 		}

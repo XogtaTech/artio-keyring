@@ -31,7 +31,7 @@ type Command struct {
 	// New makes a key of a kind.
 	New func(kind string) ([]byte, error)
 	// Needed asks the vault's database whether a row still needs a key.
-	Needed func(ctx context.Context, n Key) (bool, error)
+	Needed func(ctx context.Context, n Key, key []byte) (bool, error)
 	// Flags adds the program's own, and Before runs once they are read.
 	Flags  func(*flag.FlagSet)
 	Before func() error

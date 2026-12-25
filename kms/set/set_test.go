@@ -537,7 +537,7 @@ func TestWordsAreText(t *testing.T) {
 	}
 }
 
-func unused(context.Context, Key) (bool, error) { return false, nil }
+func unused(context.Context, Key, []byte) (bool, error) { return false, nil }
 
 func TestRewrapAndRemoveUnderBoth(t *testing.T) {
 	w, a, b := installed(t)
@@ -560,9 +560,9 @@ func TestRewrapAndRemoveUnderBoth(t *testing.T) {
 		_, err := PrepareRemove(ctx, log, w.base, []Key{n}, unused)
 		w.refused("removing "+n.String(), "not an older version", err, before)
 	}
-	for what, needed := range map[string]func(context.Context, Key) (bool, error){
-		"a version rows are under":        func(context.Context, Key) (bool, error) { return true, nil },
-		"a database that cannot be asked": func(context.Context, Key) (bool, error) { return false, errors.New("down") },
+	for what, needed := range map[string]func(context.Context, Key, []byte) (bool, error){
+		"a version rows are under":        func(context.Context, Key, []byte) (bool, error) { return true, nil },
+		"a database that cannot be asked": func(context.Context, Key, []byte) (bool, error) { return false, errors.New("down") },
 	} {
 		_, err := PrepareRemove(ctx, log, w.base, []Key{{"op", 1}}, needed)
 		w.refused(what, "needed by the vault's rows", err, before)
