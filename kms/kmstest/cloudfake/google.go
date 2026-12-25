@@ -102,11 +102,11 @@ func (g *Google) ServiceAccountFile(email string) string {
 	g.mu.Lock()
 	g.accounts[email] = &key.PublicKey
 	g.mu.Unlock()
-	raw, _ := json.Marshal(m{ // #nosec G101 -- a key made for this test
+	raw, _ := json.Marshal(m{
 		"type": "service_account", "project_id": "my-project", "private_key_id": "370ab79b4513eb9bad7c9bd16a95cb76b5b2a56a",
 		"private_key":  string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
 		"client_email": email, "client_id": "113475438248934895348",
-		"auth_uri": "https://accounts.google.com/o/oauth2/auth", "token_uri": g.URL + "/token",
+		"auth_uri": "https://accounts.google.com/o/oauth2/auth", "token_uri": g.URL + "/token", // #nosec G101 -- addresses, of a key made for this test
 		"universe_domain": "googleapis.com",
 	})
 	return File(g.t, "service-account.json", string(raw))
