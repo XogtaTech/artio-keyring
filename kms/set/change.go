@@ -533,8 +533,10 @@ func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []
 			if have[n] == nil || !newer {
 				return nil, nil, fmt.Errorf("%s is not an older version that the vault has", n)
 			}
-			if in, err := needed(ctx, n, have[n]); err != nil || in {
-				return nil, nil, errors.Join(fmt.Errorf("%s is needed by the vault's rows, or they could not be asked", n), err)
+			if in, err := needed(ctx, n, have[n]); err != nil {
+				return nil, nil, fmt.Errorf("nothing was removed: the vault's database did not say whether %s is needed: %w", n, err)
+			} else if in {
+				return nil, nil, fmt.Errorf("nothing was removed: rows of the vault still need %s", n)
 			}
 			delete(all, n)
 		}

@@ -565,7 +565,7 @@ func TestRewrapAndRemoveUnderBoth(t *testing.T) {
 		"a database that cannot be asked": func(context.Context, Key, []byte) (bool, error) { return false, errors.New("down") },
 	} {
 		_, err := PrepareRemove(ctx, log, w.base, []Key{{"op", 1}}, needed)
-		w.refused(what, "needed by the vault's rows", err, before)
+		w.refused(what, map[bool]string{true: "still need", false: "did not say"}[strings.HasPrefix(what, "a version")], err, before)
 	}
 	w.must(PrepareRemove(ctx, log, w.base, []Key{{"op", 1}}, unused))
 	left := plain()

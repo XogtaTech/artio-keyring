@@ -217,6 +217,7 @@ cat > "$W/approval.json" <<JSON
               {"Reviewer":"carol","Commit":"9f3ac40b9f3ac40b9f3ac40b9f3ac40b9f3ac40b"}]}
 JSON
 change remove -key operational.1 && die "removed a KEK that rows are under"
+grep -q "rows of the vault still need operational.1" "$W/key-set.log" || die "refused to remove it for another reason"
 "$W/artio-keyring" rotate -from 1 -authorization "$W/approval.json" | sed 's/^/   /'
 stop
 change remove -key operational.1 || die "removing the old KEK" # not the restricted one: the retained copy is still under it
