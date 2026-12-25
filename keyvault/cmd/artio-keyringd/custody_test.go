@@ -137,3 +137,18 @@ func TestTheHexFilesAreStillHere(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// A KEK that rows need and that is not here is an error for whoever asks, with what it is.
+func TestAMissingKEKIsNamed(t *testing.T) {
+	missing := []pgstore.MissingKEK{{Kind: restricted, Version: 1, Rows: 13}, {Kind: operational, Version: 2}}
+	err := reportMissingKEKs(missing, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "13 rows under the restricted KEK version 1") || !strings.Contains(err.Error(), "rows under the operational KEK version 2") {
+		t.Errorf("err = %v", err)
+	}
+	if err := reportMissingKEKs(nil, []string{restricted}, true); err == nil {
+		t.Error("what could not be read passes for nothing missing")
+	}
+	if err := reportMissingKEKs(nil, nil, true); err != nil {
+		t.Error(err)
+	}
+}

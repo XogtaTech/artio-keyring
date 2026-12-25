@@ -34,8 +34,14 @@ type readiness struct {
 	// — but each one is time an erasure can be undone by restoring a database
 	// from before the rotation that made it retirable, so they are reported
 	// rather than left to accumulate silently. See ADR 0002.
-	Retirable []int    `json:"retirable_kek_versions,omitempty"`
-	Reasons   []string `json:"not_ready_because,omitempty"`
+	//
+	// They are of the operational KEK. The restricted one, under which copies are retained
+	// past an erasure, has versions of its own; a number is named here only when nothing of
+	// either kind is under it, as whoever reads it may hold both KEKs by that number.
+	Retirable           []int    `json:"retirable_kek_versions,omitempty"`
+	RetirableRestricted []int    `json:"retirable_restricted_kek_versions,omitempty"`
+	Warnings            []string `json:"warnings,omitempty"`
+	Reasons             []string `json:"not_ready_because,omitempty"`
 }
 
 // ready reports whether this vault should be sent work.
@@ -66,7 +72,16 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 	} else if coverage, cerr := s.store.CachedCoverage(r.Context()); cerr != nil {
 		out.Reasons = append(out.Reasons, "the KEK coverage could not be read")
 	} else {
-		out.Retirable = s.store.RetirableFrom(coverage)
+		for _, v := range s.store.RetirableFrom(coverage) {
+			if !coverage.Retained[v] {
+				out.Retirable = append(out.Retirable, v)
+			}
+		}
+		out.RetirableRestricted = s.store.RetirableRestrictedFrom(coverage)
+		// The vault serves all it can, so this does not make it unready.
+		if len(s.store.UnopenableRestrictedFrom(coverage)) > 0 {
+			out.Warnings = append(out.Warnings, "retained copies exist under a restricted KEK that this vault was not given")
+		}
 		held := map[int]bool{}
 		for _, version := range s.store.UnwrappableVersions() {
 			held[version] = true

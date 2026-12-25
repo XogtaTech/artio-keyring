@@ -1,0 +1,189 @@
+package pgstore
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
+)
+
+// heldAndErased are three people under a hold, of whom one is erased since: only the
+// retained copy has that one's key.
+func heldAndErased(t *testing.T, s *Store) []string {
+	t.Helper()
+	ctx := context.Background()
+	who := []string{"customer:held-1", "customer:held-2", "customer:erased"}
+	s.classes = Classes{"aml": 1825}
+	if _, err := s.KeysWithRetention(ctx, "d", "aml", who); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Keys(ctx, "d", []string{"customer:free"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Shred(ctx, "customer:erased", "ticket-1"); err != nil {
+		t.Fatal(err)
+	}
+	return who
+}
+
+func TestTheRowsUnderARestrictedKEKAreTheRetainedCopies(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	heldAndErased(t, s)
+	under := func(kind string, version int) bool {
+		t.Helper()
+		in, err := RowsUnderKEK(ctx, pool, kind, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in
+	}
+	grow(t, s, 2)
+	if _, err := s.Rotate(ctx, 1, approved(1, 2), 100, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if under("operational", 1) {
+		t.Error("operational v1: rows, after a rotation")
+	}
+	if !under("restricted", 1) {
+		t.Error("restricted v1: no rows, and every retained copy is under it")
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM retained_copy WHERE subject_id <> 'customer:erased'`); err != nil {
+		t.Fatal(err)
+	}
+	if !under("restricted", 1) {
+		t.Error("restricted v1: no rows, and the copy of an erased person is under it")
+	}
+}
+
+func growRestricted(t *testing.T, s *Store, version int) {
+	t.Helper()
+	keks := []*subjectkey.KEK{randomKEK(t, "restricted", version)}
+	for _, v := range s.restricted.Versions() {
+		keks = append(keks, s.restricted.KEK(v))
+	}
+	grown, err := subjectkey.NewSet(keks...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.restricted = grown
+}
+
+// A rotation of the operational KEK leaves every retained copy where it was, and says
+// nothing of the restricted one. That one has a rotation of its own, with an approval of its
+// own; after it every copy still opens to the key it was made of, an erased person's too.
+func TestRetainedCopiesRotateByThemselves(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	who := heldAndErased(t, s)
+	// One whose copy is of another name's key: linked before the hold.
+	if _, err := s.Link(ctx, "customer:other-name", "customer:held-1", "master", "ticket-2"); err != nil {
+		t.Fatal(err)
+	}
+	who = append(who, "customer:other-name")
+	if _, err := s.KeysWithRetention(ctx, "d", "aml", []string{"customer:held-1"}); err != nil {
+		t.Fatal(err)
+	}
+	type copied struct{ dek, keyID, class, expires string }
+	read := func() map[string]copied {
+		t.Helper()
+		out := map[string]copied{}
+		for _, id := range who {
+			inv, err := s.Investigate(ctx, id, "FIU", "case-1")
+			if err != nil {
+				t.Fatalf("%s: %v", id, err)
+			}
+			out[id] = copied{string(inv.DEK), inv.KeyID, inv.Class, inv.ExpiresAt.String()}
+		}
+		return out
+	}
+	before := read()
+
+	grow(t, s, 2)
+	growRestricted(t, s, 2)
+	if _, err := s.Rotate(ctx, 1, approved(1, 2), 100, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.RetirableOf(ctx, KindRestricted); err != nil || len(got) != 0 {
+		t.Errorf("after the operational rotation the restricted versions %v can go, %v", got, err)
+	}
+	if c, err := s.CoverageOf(ctx, KindRestricted); err != nil || c.ByVersion[1] != len(who) {
+		t.Errorf("%d copies are under version 1, %v; want %d", c.ByVersion[1], err, len(who))
+	}
+
+	// The approval of the one is none of the other.
+	if p, err := s.RotateKind(ctx, KindRestricted, 1, approved(1, 2), 100, 0, nil); err == nil || p.Rewrapped != 0 {
+		t.Errorf("the operational KEK's approval moved %d copies, %v", p.Rewrapped, err)
+	}
+	auth := approved(1, 2)
+	auth.Request.Vault = s.RotationScope(KindRestricted)
+	p, err := s.RotateKind(ctx, KindRestricted, 1, auth, 2, 0, nil)
+	if err != nil || p.Rewrapped != len(who) || p.Remaining != 0 {
+		t.Fatalf("moved %d, left %d, %v; want %d", p.Rewrapped, p.Remaining, err, len(who))
+	}
+	if got, err := s.RetirableOf(ctx, KindRestricted); err != nil || !slices.Equal(got, []int{1}) {
+		t.Errorf("the restricted versions %v can go, %v; want 1", got, err)
+	}
+	// Without the old KEK, as after it was destroyed.
+	if s.restricted, err = subjectkey.NewSet(s.restricted.KEK(2)); err != nil {
+		t.Fatal(err)
+	}
+	if after := read(); !maps.Equal(before, after) {
+		t.Error("a copy is not what it was: its key, its class, its expiry or whose it is")
+	}
+	var repository string
+	if err := pool.QueryRow(ctx, `SELECT repository FROM rotation_event ORDER BY id DESC LIMIT 1`).Scan(&repository); err != nil ||
+		!strings.Contains(repository, "restricted") {
+		t.Errorf("the record of it says %q, %v", repository, err)
+	}
+	if _, err := s.RotateKind(ctx, "other", 1, auth, 2, 0, nil); err == nil {
+		t.Error("a kind that there is not was rotated")
+	}
+}
+
+// The loss that a rotation of one KEK, taken for both, comes to.
+func TestAKEKThatIsNotHereAndRowsUnderIt(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	heldAndErased(t, s)
+	look := func() string {
+		t.Helper()
+		missing, unknown, err := s.MissingKEKs(ctx, time.Minute)
+		if err != nil || len(unknown) > 0 {
+			t.Fatal(unknown, err)
+		}
+		return fmt.Sprint(missing)
+	}
+	if got := look(); got != "[]" {
+		t.Errorf("a vault with all its KEKs lacks %s", got)
+	}
+	var err error
+	if s.restricted, err = subjectkey.NewSet(randomKEK(t, "restricted", 2)); err != nil {
+		t.Fatal(err)
+	}
+	if got := look(); got != "[{restricted 1 3}]" {
+		t.Errorf("without the restricted version 1 it lacks %s", got)
+	}
+	if err := s.RefreshCoverage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := s.CachedCoverage(ctx); !slices.Equal(s.UnopenableRestrictedFrom(c), []int{1}) || len(s.RetirableRestrictedFrom(c)) != 0 {
+		t.Errorf("the snapshot says %v", c)
+	}
+	if s.op, err = subjectkey.NewSet(randomKEK(t, "operational", 3)); err != nil {
+		t.Fatal(err)
+	}
+	if got := look(); got != "[{operational 1 3} {restricted 1 3}]" {
+		t.Errorf("without either it lacks %s", got)
+	}
+	s.restricted = nil // a vault on a standby
+	if got := look(); got != "[{operational 1 3}]" {
+		t.Errorf("without the right to know of copies it lacks %s", got)
+	}
+	_ = pool
+}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"time"
 
@@ -128,6 +130,69 @@ func (s *Store) CheckKEKsWithin(ctx context.Context, limit time.Duration) ([]KEK
 	return out, nil
 }
 
+// MissingKEK is a KEK that rows are recorded under and that this vault does not have.
+type MissingKEK struct {
+	Kind    string
+	Version int
+	Rows    int // zero when they could not be counted in time
+}
+
+// MissingKEKs looks for rows under a version that this vault was not given. They cannot be
+// opened here: a subject's values, or a copy that an investigation will need. unknown names a
+// kind that could not be read within limit. A vault without the restricted KEK, which
+// serves a standby, is not asked about it.
+func (s *Store) MissingKEKs(ctx context.Context, limit time.Duration) (missing []MissingKEK, unknown []string, err error) {
+	// Which versions there are takes a few probes of an index; how many rows, a read of them.
+	live, err := s.coverageVersions(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, version := range slices.Sorted(maps.Keys(live)) {
+		if slices.Contains(s.op.Versions(), version) {
+			continue
+		}
+		m := MissingKEK{Kind: KindOperational, Version: version}
+		timedOut, err := s.bounded(ctx, limit, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT count(*) FROM subject WHERE dek_version = $1 AND dek_ct IS NOT NULL AND shredded_at IS NULL`,
+				version).Scan(&m.Rows)
+		})
+		if err != nil {
+			return missing, unknown, fmt.Errorf("pgstore: counting the keys under the operational KEK version %d: %w", version, err)
+		}
+		if timedOut {
+			m.Rows = 0
+		}
+		missing = append(missing, m)
+	}
+	if s.restricted == nil {
+		return missing, unknown, nil
+	}
+	var copies []MissingKEK
+	timedOut, err := s.bounded(ctx, limit, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT dek_version, count(*) FROM retained_copy WHERE dek_version <> ALL($1) GROUP BY 1 ORDER BY 1`,
+			s.restricted.Versions())
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			m := MissingKEK{Kind: KindRestricted}
+			if err := rows.Scan(&m.Version, &m.Rows); err != nil {
+				return err
+			}
+			copies = append(copies, m)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return missing, unknown, fmt.Errorf("pgstore: looking for retained copies under a KEK that is not here: %w", err)
+	}
+	if timedOut {
+		return missing, append(unknown, KindRestricted), nil
+	}
+	return append(missing, copies...), unknown, nil
+}
+
 // bounded runs f in a transaction whose statements the server ends after
 // limit, waiting for a lock included, and says whether it did.
 func (s *Store) bounded(ctx context.Context, limit time.Duration, f func(pgx.Tx) error) (timedOut bool, err error) {
@@ -198,7 +263,7 @@ func (s *Store) checkKEK(ctx context.Context, limit time.Duration, set *subjectk
 // that KEK is the only thing that opens it.
 func RowsUnderKEK(ctx context.Context, pool *pgxpool.Pool, kind string, version int) (bool, error) {
 	q := `SELECT EXISTS (SELECT 1 FROM subject WHERE dek_version = $1 AND dek_ct IS NOT NULL)`
-	if kind == "restricted" {
+	if kind == KindRestricted {
 		q = `SELECT EXISTS (SELECT 1 FROM retained_copy WHERE dek_version = $1)`
 	}
 	var any bool

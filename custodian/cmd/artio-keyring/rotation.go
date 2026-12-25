@@ -34,6 +34,27 @@ func cmdRotation(c *client, args []string) int {
 		return 1
 	}
 
+	problems := printCoverage("operational", "keys", body)
+	// A vault of an earlier release does not say it, which is not the same as having none.
+	if restricted, said := body["restricted"].(map[string]any); said {
+		problems += printCoverage("restricted", "retained copies", restricted)
+	} else {
+		fmt.Println("restricted KEK: this vault does not say what is under it; keep every version of it")
+	}
+	if problems > 0 {
+		// Not an error: the operator asked what the state is, and this is the
+		// state. It is a non-zero exit so a check running this notices.
+		fmt.Fprintln(os.Stderr,
+			"\nkeys exist under a version this vault cannot open; supply it in ARTIO_KEYRING_KEK_PRIOR, "+
+				"or in ARTIO_KEYRING_KEK_RESTRICTED_PRIOR for the restricted KEK")
+		return 1
+	}
+	return 0
+}
+
+// printCoverage prints what is under each version of one KEK, and returns how many of them
+// the vault cannot open.
+func printCoverage(kind, rows string, body map[string]any) (problems int) {
 	current := int(numberOf(body["current_version"]))
 	held := map[int]bool{}
 	for _, version := range listOf(body["unwrappable_versions"]) {
@@ -50,12 +71,10 @@ func cmdRotation(c *client, args []string) int {
 	}
 	sort.Ints(versions)
 
-	fmt.Printf("current KEK version: %d\n", current)
+	fmt.Printf("current %s KEK version: %d\n", kind, current)
 	if len(versions) == 0 {
-		fmt.Println("no keys yet")
-		return 0
+		fmt.Printf("  no %s\n", rows)
 	}
-	problems := 0
 	for _, version := range versions {
 		note := ""
 		switch {
@@ -67,16 +86,9 @@ func cmdRotation(c *client, args []string) int {
 		default:
 			note = "  (awaiting rotation)"
 		}
-		fmt.Printf("  version %-3d %10.0f keys%s\n", version, numberOf(byVersion[strconv.Itoa(version)]), note)
+		fmt.Printf("  version %-3d %10.0f %s%s\n", version, numberOf(byVersion[strconv.Itoa(version)]), rows, note)
 	}
-	if problems > 0 {
-		// Not an error: the operator asked what the state is, and this is the
-		// state. It is a non-zero exit so a check running this notices.
-		fmt.Fprintln(os.Stderr,
-			"\nkeys exist under a version this vault cannot open; supply it in ARTIO_KEYRING_KEK_PRIOR")
-		return 1
-	}
-	return 0
+	return problems
 }
 
 // cmdRotate moves keys off one version onto the current one.
@@ -86,12 +98,18 @@ func cmdRotation(c *client, args []string) int {
 // handing over the thing the forge produced rather than retyping its contents.
 func cmdRotate(c *client, args []string) int {
 	fs := flag.NewFlagSet("rotate", flag.ExitOnError)
+	kind := fs.String("kind", operational, "the KEK to rotate: operational, which wraps the subjects' keys, or "+
+		"restricted, which wraps the copies retained past an erasure. Each needs an authorization of its own")
 	from := fs.Int("from", 0, "KEK version to move keys off")
 	batch := fs.Int("batch", 1000, "keys per transaction")
 	authPath := fs.String("authorization", "",
 		"path to the approved rotation authorization, as JSON")
 	_ = fs.Parse(args)
 
+	if *kind != operational && *kind != restricted {
+		fmt.Fprintf(os.Stderr, "there is no %q KEK; -kind is operational or restricted\n", *kind)
+		return 2
+	}
 	if *from <= 0 {
 		fmt.Fprintln(os.Stderr, "rotate needs -from, the version to move keys off")
 		return 2
@@ -127,9 +145,11 @@ func cmdRotate(c *client, args []string) int {
 	// and running it again tomorrow loses nothing.
 	total := 0
 	for pass := 1; ; pass++ {
-		body, code, err := c.do(http.MethodPost, "/v1/rotate", map[string]any{
-			"from": *from, "batch": *batch, "authorization": authorization,
-		}, true)
+		ask := map[string]any{"from": *from, "batch": *batch, "authorization": authorization}
+		if *kind != operational { // a vault of an earlier release knows one kind, and refuses the field
+			ask["kind"] = *kind
+		}
+		body, code, err := c.do(http.MethodPost, "/v1/rotate", ask, true)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
@@ -151,9 +171,7 @@ func cmdRotate(c *client, args []string) int {
 		fmt.Printf("pass %d: %d keys (%d total), %d still on version %.0f\n",
 			pass, moved, total, remaining, numberOf(body["from"]))
 		if remaining == 0 {
-			fmt.Printf("nothing records version %.0f any more; its key can be retired\n",
-				numberOf(body["from"]))
-			return 0
+			return finished(c, *kind, *from)
 		}
 		if moved == 0 {
 			// Nothing moved and something remains: rows are locked by another
@@ -165,6 +183,36 @@ func cmdRotate(c *client, args []string) int {
 			return 1
 		}
 	}
+}
+
+const (
+	operational = "operational"
+	restricted  = "restricted"
+)
+
+// finished says what a rotation that is through has left. Both KEKs can have the number, and
+// whoever reads this may be about to destroy both, so it says what is under the other one.
+func finished(c *client, kind string, from int) int {
+	fmt.Printf("no row is under the %s KEK version %d any more; that KEK can be retired\n", kind, from)
+	body, code, err := c.do(http.MethodGet, "/v1/rotation", nil, true)
+	other, rows := restricted, "retained copies"
+	coverage, said := body[restricted].(map[string]any)
+	if kind == restricted {
+		other, rows, coverage, said = operational, "keys", body, true
+	}
+	if err != nil || code != http.StatusOK || !said {
+		fmt.Printf("KEEP every version of the %s KEK: the vault does not say what is under it\n", other)
+		return 0
+	}
+	byVersion, _ := coverage["keys_by_version"].(map[string]any)
+	current := int(numberOf(coverage["current_version"]))
+	for name, n := range byVersion {
+		if version, err := strconv.Atoi(name); err == nil && version != current && numberOf(n) > 0 {
+			fmt.Printf("KEEP the %s KEK version %d: %.0f %s are under it. \"artio-keyring rotate -kind %s -from %d\" moves them, "+
+				"with an authorization of its own\n", other, version, numberOf(n), rows, other, version)
+		}
+	}
+	return 0
 }
 
 func numberOf(value any) float64 {

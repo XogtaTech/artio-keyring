@@ -9,7 +9,15 @@ import (
 	"github.com/xogtatech/artio-keyring/core/rotation"
 )
 
-// Coverage is how many key-holding rows sit under each KEK version.
+// The two kinds of KEK. Each wraps rows of its own and rotates by itself: the operational
+// one the subjects' keys, the restricted one the copies retained past an erasure. Their
+// versions have nothing to do with each other.
+const (
+	KindOperational = "operational"
+	KindRestricted  = "restricted"
+)
+
+// Coverage is how many key-holding rows of one kind sit under each KEK version.
 //
 // The number a rotation is finished by: when nothing records the old version,
 // the key for it can be retired, and not before.
@@ -18,14 +26,24 @@ type Coverage struct {
 	Total     int
 }
 
-// Coverage counts the live keys under each version.
+// Coverage counts the live keys under each version of the operational KEK.
 func (s *Store) Coverage(ctx context.Context) (Coverage, error) {
+	return s.CoverageOf(ctx, KindOperational)
+}
+
+// CoverageOf counts the rows under each version of one kind of KEK. The copies of erased
+// people count: such a copy is the only thing left that has their key.
+func (s *Store) CoverageOf(ctx context.Context, kind string) (Coverage, error) {
 	out := Coverage{ByVersion: map[int]int{}}
-	rows, err := s.pool.Query(ctx, `
+	q := `
 		SELECT COALESCE(dek_version, 0), count(*)
 		  FROM subject
 		 WHERE dek_ct IS NOT NULL AND shredded_at IS NULL
-		 GROUP BY 1`)
+		 GROUP BY 1`
+	if kind == KindRestricted {
+		q = `SELECT dek_version, count(*) FROM retained_copy GROUP BY 1`
+	}
+	rows, err := s.pool.Query(ctx, q)
 	if err != nil {
 		return out, fmt.Errorf("pgstore: counting coverage: %w", err)
 	}
@@ -43,6 +61,7 @@ func (s *Store) Coverage(ctx context.Context) (Coverage, error) {
 
 // RotationProgress is what one pass moved.
 type RotationProgress struct {
+	Kind      string
 	From      int
 	To        int
 	Rewrapped int
@@ -79,17 +98,50 @@ type RotationProgress struct {
 // timeout, and the caller that started it cannot report progress while it
 // waits. A bounded call returns what it moved and what is left, and the caller
 // decides whether to go again.
+//
+// It moves the subjects' keys. RotateKind says which.
 func (s *Store) Rotate(
 	ctx context.Context, from int, auth rotation.Authorization,
 	batch, max int, report func(RotationProgress),
 ) (RotationProgress, error) {
-	started := time.Now()
-	progress := RotationProgress{From: from, To: s.op.Version(), Started: started}
+	return s.RotateKind(ctx, KindOperational, from, auth, batch, max, report)
+}
 
-	if err := s.refuseWrite("rotating keys"); err != nil {
-		return progress, err
+// RotationScope is what an authorization has to name as its vault for a rotation of a kind.
+// The restricted KEK has custodians of its own, so an approval to rotate the operational
+// one does not move what it wraps.
+func (s *Store) RotationScope(kind string) string {
+	if kind == KindRestricted {
+		return s.vaultName + "/" + KindRestricted
 	}
-	if from == s.op.Version() {
+	return s.vaultName
+}
+
+// RotateKind is Rotate for one kind of KEK: the subjects' keys, or the retained copies. A
+// copy keeps its class, its expiry and its owner; only its envelope is new, and nothing is
+// read out, so no investigation is recorded.
+func (s *Store) RotateKind(
+	ctx context.Context, kind string, from int, auth rotation.Authorization,
+	batch, max int, report func(RotationProgress),
+) (RotationProgress, error) {
+	started := time.Now()
+	progress := RotationProgress{Kind: kind, From: from, Started: started}
+	set, rotateBatch := s.op, s.rotateBatch
+	switch kind {
+	case KindOperational:
+		if err := s.refuseWrite("rotating keys"); err != nil {
+			return progress, err
+		}
+	case KindRestricted:
+		if err := s.needRestricted("rotating retained copies"); err != nil {
+			return progress, err
+		}
+		set, rotateBatch = s.restricted, s.rotateRetainedBatch
+	default:
+		return progress, fmt.Errorf("pgstore: there is no %q KEK; it is %s or %s", kind, KindOperational, KindRestricted)
+	}
+	progress.To = set.Version()
+	if from == set.Version() {
 		return progress, fmt.Errorf(
 			"pgstore: version %d is already current; there is nothing to rotate to", from)
 	}
@@ -97,7 +149,7 @@ func (s *Store) Rotate(
 	// What is actually about to happen, assembled from this vault rather than
 	// from the document asking for it. An authorization that described itself
 	// would authorise whatever it liked.
-	attempting := rotation.Request{Vault: s.vaultName, From: from, To: s.op.Version()}
+	attempting := rotation.Request{Vault: s.RotationScope(kind), From: from, To: set.Version()}
 	if err := s.rotationPolicy.Verify(auth, attempting); err != nil {
 		return progress, err
 	}
@@ -106,7 +158,7 @@ func (s *Store) Rotate(
 	}
 
 	for {
-		moved, err := s.rotateBatch(ctx, from, batch)
+		moved, err := rotateBatch(ctx, from, batch)
 		if err != nil {
 			return progress, err
 		}
@@ -126,7 +178,7 @@ func (s *Store) Rotate(
 		}
 	}
 
-	coverage, err := s.Coverage(ctx)
+	coverage, err := s.CoverageOf(ctx, kind)
 	if err != nil {
 		return progress, err
 	}
@@ -151,13 +203,18 @@ func (s *Store) recordRotation(
 	for _, approval := range auth.Approvals {
 		approvers = append(approvers, approval.Reviewer)
 	}
+	// Which kind it was stands with the repository: the table has no column for it.
+	repository := auth.Repository
+	if progress.Kind == KindRestricted {
+		repository += " [" + s.RotationScope(progress.Kind) + "]"
+	}
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO rotation_event
 			(from_version, to_version, rewrapped, remaining,
 			 repository, pull_request, merge_commit, requester, approvers)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 		progress.From, progress.To, progress.Rewrapped, progress.Remaining,
-		auth.Repository, auth.PullRequest, auth.MergeCommit, auth.Requester, approvers)
+		repository, auth.PullRequest, auth.MergeCommit, auth.Requester, approvers)
 	if err != nil {
 		return fmt.Errorf("pgstore: recording the rotation: %w", err)
 	}
@@ -251,6 +308,73 @@ func (s *Store) rotateBatch(ctx context.Context, from, batch int) (int, error) {
 	return len(ids), nil
 }
 
+// rotateRetainedBatch is rotateBatch for retained copies. A copy is sealed for the
+// identifier whose key it was, which can be another name of the same person, and stays so.
+func (s *Store) rotateRetainedBatch(ctx context.Context, from, batch int) (int, error) {
+	s.awaitStandbys(ctx)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("pgstore: begin rotation batch: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		SELECT subject_id, dek_ct FROM retained_copy
+		 WHERE dek_version = $1 LIMIT $2 FOR UPDATE SKIP LOCKED`, from, batch)
+	if err != nil {
+		return 0, fmt.Errorf("pgstore: selecting retained copies to rotate: %w", err)
+	}
+	var ids []string
+	var cts [][]byte
+	for rows.Next() {
+		var id string
+		var ct []byte
+		if err := rows.Scan(&id, &ct); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("pgstore: scanning a retained copy to rotate: %w", err)
+		}
+		ids, cts = append(ids, id), append(cts, ct)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	// As in rotateBatch: once this is done the old KEK may be destroyed.
+	if _, err := s.durabilityGate(ctx, tx); err != nil {
+		return 0, err
+	}
+	for i, id := range ids {
+		people, err := reachable(ctx, tx, []string{id})
+		if err != nil {
+			return 0, err
+		}
+		dek, owner, err := s.openRetained(people, id, from, cts[i])
+		if err != nil {
+			return 0, fmt.Errorf("pgstore: opening the retained copy for %s under version %d: %w", id, from, err)
+		}
+		cts[i], _, err = s.restricted.Wrap(owner, dek)
+		zeroBytes(dek)
+		if err != nil {
+			return 0, fmt.Errorf("pgstore: re-wrapping the retained copy for %s: %w", id, err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE retained_copy AS r
+		   SET dek_ct = u.ct, dek_version = $3
+		  FROM unnest($1::text[], $2::bytea[]) AS u(sid, ct)
+		 WHERE r.subject_id = u.sid AND r.dek_version = $4`,
+		ids, cts, s.restricted.Version(), from); err != nil {
+		return 0, fmt.Errorf("pgstore: writing re-wrapped retained copies: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("pgstore: committing rotation batch: %w", err)
+	}
+	return len(ids), nil
+}
+
 func zeroBytes(b []byte) {
 	for i := range b {
 		b[i] = 0
@@ -259,6 +383,15 @@ func zeroBytes(b []byte) {
 
 // CurrentKEKVersion is the version everything new is wrapped under.
 func (s *Store) CurrentKEKVersion() int { return s.op.Version() }
+
+// RestrictedKEKVersions is the current version of the restricted KEK and all of them. Zero
+// and none for a vault that does not hold it.
+func (s *Store) RestrictedKEKVersions() (current int, all []int) {
+	if s.restricted == nil {
+		return 0, nil
+	}
+	return s.restricted.Version(), s.restricted.Versions()
+}
 
 // UnwrappableVersions is every version this vault can still open, oldest
 // first. A version with keys still under it and no entry here is a version
@@ -283,14 +416,28 @@ func (s *Store) UnwrappableVersions() []int { return s.op.Versions() }
 // The current version is never retirable, and neither is one still covering
 // rows — a rotation that has not finished needs its predecessor, which is what
 // ARTIO_KEYRING_KEK_PRIOR is for.
+//
+// These are versions of the operational KEK. RetirableOf says it of either.
 func (s *Store) RetirableKEKVersions(ctx context.Context) ([]int, error) {
-	coverage, err := s.Coverage(ctx)
+	return s.RetirableOf(ctx, KindOperational)
+}
+
+// RetirableOf is RetirableKEKVersions for one kind. A restricted KEK is finished with when no
+// retained copy is under it, whoever's: until then it is all that opens those.
+func (s *Store) RetirableOf(ctx context.Context, kind string) ([]int, error) {
+	set := s.op
+	if kind == KindRestricted {
+		if set = s.restricted; set == nil {
+			return nil, nil
+		}
+	}
+	coverage, err := s.CoverageOf(ctx, kind)
 	if err != nil {
 		return nil, err
 	}
-	current := s.CurrentKEKVersion()
+	current := set.Version()
 	var out []int
-	for _, version := range s.UnwrappableVersions() {
+	for _, version := range set.Versions() {
 		if version == current {
 			continue
 		}

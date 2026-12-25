@@ -44,6 +44,9 @@ func TestCoverageReportsWhereTheEstateSits(t *testing.T) {
 	if byVersion["1"] != float64(2) {
 		t.Errorf("keys_by_version = %v, want both under version 1", byVersion)
 	}
+	if copies, ok := body["restricted"].(map[string]any); !ok || copies["current_version"] != float64(1) || copies["keys_total"] != float64(0) {
+		t.Errorf("restricted = %v, want no copy, under a KEK at version 1", body["restricted"])
+	}
 }
 
 // An unapproved rotation is refused with 403 and moves nothing. It is not 400:

@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/xogtatech/artio-keyring/core/rotation"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 
 // The rotation control surface: what is where, and move it.
@@ -28,6 +29,9 @@ type coverageResponse struct {
 	Versions  []int          `json:"unwrappable_versions"`
 	ByVersion map[string]int `json:"keys_by_version"`
 	Total     int            `json:"keys_total"`
+	// Restricted is the same of the restricted KEK and the copies retained under it, which
+	// rotate by themselves. Absent when this vault does not hold it.
+	Restricted *coverageResponse `json:"restricted,omitempty"`
 }
 
 // coverage reports how many live keys sit under each KEK version.
@@ -36,23 +40,34 @@ type coverageResponse struct {
 // its key can be retired, and not before. An interface showing progress is
 // showing this.
 func (s *server) coverage(w http.ResponseWriter, r *http.Request) {
-	got, err := s.store.Coverage(r.Context())
+	read := func(kind string, current int, versions []int) (*coverageResponse, error) {
+		got, err := s.store.CoverageOf(r.Context(), kind)
+		if err != nil {
+			return nil, err
+		}
+		out := &coverageResponse{Current: current, Versions: versions, ByVersion: map[string]int{}, Total: got.Total}
+		for version, n := range got.ByVersion {
+			out.ByVersion[itoa(version)] = n
+		}
+		return out, nil
+	}
+	out, err := read(pgstore.KindOperational, s.store.CurrentKEKVersion(), s.store.UnwrappableVersions())
+	if err == nil {
+		if current, versions := s.store.RestrictedKEKVersions(); current != 0 {
+			out.Restricted, err = read(pgstore.KindRestricted, current, versions)
+		}
+	}
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "coverage failed", "error", err)
 		writeErr(w, http.StatusInternalServerError, "could not read key coverage")
 		return
 	}
-	out := coverageResponse{
-		Current: s.store.CurrentKEKVersion(), Versions: s.store.UnwrappableVersions(),
-		ByVersion: map[string]int{}, Total: got.Total,
-	}
-	for version, n := range got.ByVersion {
-		out.ByVersion[itoa(version)] = n
-	}
 	writeJSON(w, http.StatusOK, out)
 }
 
 type rotateRequest struct {
+	// Kind is the KEK to rotate, operational or restricted; operational when it is not said.
+	Kind          string                 `json:"kind,omitempty"`
 	From          int                    `json:"from"`
 	Batch         int                    `json:"batch,omitempty"`
 	Max           int                    `json:"max,omitempty"`
@@ -60,6 +75,7 @@ type rotateRequest struct {
 }
 
 type rotateResponse struct {
+	Kind      string `json:"kind"`
 	From      int    `json:"from"`
 	To        int    `json:"to"`
 	Rewrapped int    `json:"rewrapped"`
@@ -92,11 +108,14 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 	if max <= 0 || max > maxRowsPerCall {
 		max = maxRowsPerCall
 	}
-	progress, err := s.store.Rotate(r.Context(), req.From, req.Authorization, req.Batch, max, nil) // nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable -- Rotate returns the partial progress with its error by design (each batch commits), and the error branch reports only how many were rewrapped
+	if req.Kind == "" {
+		req.Kind = pgstore.KindOperational
+	}
+	progress, err := s.store.RotateKind(r.Context(), req.Kind, req.From, req.Authorization, req.Batch, max, nil) // nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable -- Rotate returns the partial progress with its error by design (each batch commits), and the error branch reports only how many were rewrapped
 	if s.writeReplicationPaused(w, err, "rotation is",
 		"batches already committed stand; retry once a standby is in sync to move the rest",
 		map[string]any{"rewrapped": progress.Rewrapped}) {
-		s.log.WarnContext(r.Context(), "rotation paused", "from", req.From,
+		s.log.WarnContext(r.Context(), "rotation paused", "kind", req.Kind, "from", req.From,
 			"rewrapped", progress.Rewrapped, "error", err)
 		return
 	}
@@ -104,7 +123,7 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 		// A refusal here is nearly always an approval that does not carry, and
 		// the message says which rule failed. Reported as 403 rather than 400:
 		// the request was well formed and was not permitted.
-		s.log.WarnContext(r.Context(), "rotation refused", "from", req.From, "error", err)
+		s.log.WarnContext(r.Context(), "rotation refused", "kind", req.Kind, "from", req.From, "error", err)
 		s.m.refused.With("rotation").Inc()
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error":     err.Error(),
@@ -113,11 +132,11 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.InfoContext(r.Context(), "rotated",
-		"rewrapped", progress.Rewrapped, "from", progress.From, "to", progress.To,
+		"kind", progress.Kind, "rewrapped", progress.Rewrapped, "from", progress.From, "to", progress.To,
 		"remaining", progress.Remaining, "elapsed", progress.Elapsed)
 	s.m.rewrapped.With().Add(float64(progress.Rewrapped))
 	writeJSON(w, http.StatusOK, rotateResponse{
-		From: progress.From, To: progress.To,
+		Kind: progress.Kind, From: progress.From, To: progress.To,
 		Rewrapped: progress.Rewrapped, Remaining: progress.Remaining,
 		Elapsed: progress.Elapsed.Round(1e6).String(),
 	})

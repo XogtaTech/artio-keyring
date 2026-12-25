@@ -56,6 +56,21 @@ The operational commitment: a retirable version is removed from
 restore older than thirty days past the rotation that followed it, because the
 ciphertext that comes back has no loadable key.
 
+## Since: the restricted KEK is not the operational one
+
+All of this is about the **operational** KEK. Copies retained past an erasure are under the
+restricted KEK, and the statement that "nothing records version N any more" was made of the
+operational one alone, without saying so. Whoever then destroyed both KEKs by that number lost
+every retained copy. So:
+
+- What can be retired is said of each kind. `retirable_kek_versions` leaves out a number under
+  which there is a retained copy, and `retirable_restricted_kek_versions` is the restricted
+  KEK's own.
+- Retained copies have a rotation of their own (`rotate -kind restricted`), or a restricted KEK
+  could not go while a hold exists. A copy keeps its class, expiry and owner.
+- Dropping an old restricted KEK does nothing for erasure in a restored database: what a
+  retained copy keeps is kept on purpose, until it is purged.
+
 ## Consequences
 
 Erasure durability is a property of key lifetime, not of database retention,

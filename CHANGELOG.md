@@ -4,6 +4,20 @@ Earlier releases are described on the GitHub releases page.
 
 ## v1.7.0 (unreleased)
 
+### Fixed
+- **`rotate` said that a KEK could be retired while retained copies were under it.** It moved and
+  counted the subjects' keys, which are under the operational KEK, and never looked at the copies
+  retained past an erasure, which are under the restricted one. Whoever destroyed both old KEKs
+  on that word could open no retained copy again. **If you rotated both KEKs with an earlier
+  release, keep every version of the restricted one until `artio-keyring rotation` shows no
+  retained copy under it.** `rotate` and `rotation` now speak of each KEK by itself, and
+  `rotate -kind restricted` moves the copies, with an approval of its own.
+- The health answer's `retirable_kek_versions` names no version under which there is a retained
+  copy. `retirable_restricted_kek_versions` is new.
+- A vault that lacks a KEK which rows are under says so at every start, in its health answer and
+  as a metric, and `-check-keks` ends with an error. Until now only a KEK newer than the current
+  one was missed.
+
 ### Added
 - KEKs can be kept in a KMS: HashiCorp Vault Transit, Ranger KMS (with Kerberos) or AWS
   KMS. The vault then runs on a key set, `-kek-set`, a directory of ciphertext that needs
