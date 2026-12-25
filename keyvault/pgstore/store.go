@@ -52,6 +52,7 @@ type Store struct {
 	skipReplicationGate bool
 	skipReason          string
 	skipUntil           time.Time
+	standbys            standbyProofs // see standby.go
 
 	// Keys this vault actually created, against keys a caller asked for that
 	// already existed. Without the split, a mint benchmark and a resolve
@@ -418,6 +419,10 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 		s.dbSighting.Inc()
 	default:
 		s.dbRetention.Inc()
+	}
+	if (days > 0 || len(ask) > 0) && s.role != RoleReadOnly {
+		// It may mint or hold. Subjects that the index knows never wait for a standby.
+		s.awaitStandbys(ctx)
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

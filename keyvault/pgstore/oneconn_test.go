@@ -53,6 +53,14 @@ func assign(dest, vals []any) error {
 			*p = vals[i].(string)
 		case *bool:
 			*p = vals[i].(bool)
+		case *int:
+			*p = vals[i].(int)
+		case *int32:
+			*p = vals[i].(int32)
+		case *int64:
+			*p = vals[i].(int64)
+		case *time.Time:
+			*p = vals[i].(time.Time)
 		default:
 			return fmt.Errorf("scan: unsupported %T", d)
 		}
@@ -95,14 +103,21 @@ func (q *recorder) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, err
 
 func (q *recorder) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	q.seen = append(q.seen, "queryrow:settings")
-	return fakeRow{vals: []any{q.commit, q.names, false}}
+	return fakeRow{vals: []any{q.commit, q.names, false, 170000}}
+}
+
+// standby is its line of pg_stat_replication, on a primary that has flushed to 100.
+func standby(state string, replay int64) []any {
+	return []any{"kr-sb", state, int32(7), time.Unix(1, 0), int64(100), replay, int64(100)}
 }
 
 func TestReplicationGateUsesOnlyTheGivenQuerier(t *testing.T) {
 	ctx := context.Background()
 	s := &Store{} // no pool: any use of s.pool panics
+	s.standbys.judge([]standbyNow{{name: "kr-sb", conn: connection{pid: 7, since: time.Unix(1, 0)}, flush: 90, replay: 90}}, 90)
+	s.standbys.asked(s.standbys.unasked(), 100)
 
-	q := &recorder{commit: "on", names: "kr-sb", standbys: [][]any{{"kr-sb", "sync"}}}
+	q := &recorder{commit: "on", names: "kr-sb", standbys: [][]any{standby("sync", 100)}}
 	enforcing, err := s.replicationGate(ctx, q)
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +132,7 @@ func TestReplicationGateUsesOnlyTheGivenQuerier(t *testing.T) {
 
 	// Refused, still without touching the pool, and without engaging the
 	// ratchet.
-	q = &recorder{commit: "on", names: "kr-sb", standbys: [][]any{{"kr-sb", "async"}}}
+	q = &recorder{commit: "on", names: "kr-sb", standbys: [][]any{standby("async", 100)}}
 	if _, err := s.replicationGate(ctx, q); !errors.Is(err, ErrReplicationNotEnforced) {
 		t.Errorf("err = %v, want ErrReplicationNotEnforced", err)
 	}
@@ -125,6 +140,18 @@ func TestReplicationGateUsesOnlyTheGivenQuerier(t *testing.T) {
 		if strings.HasPrefix(st, "exec:") {
 			t.Errorf("ratchet engaged on a refused gate: %v", q.seen)
 		}
+	}
+
+	// Nobody waits here, with a transaction open: one that has not shown that it follows is
+	// a refusal, and another goroutine asks it (which has no pool to ask with, here).
+	s = &Store{}
+	s.standbys.asking = make(chan struct{})
+	q = &recorder{commit: "on", names: "kr-sb", standbys: [][]any{standby("sync", 100)}}
+	if _, err := s.replicationGate(ctx, q); !errors.Is(err, ErrReplicationNotEnforced) {
+		t.Errorf("err = %v, want ErrReplicationNotEnforced", err)
+	}
+	if len(q.seen) != 2 {
+		t.Errorf("statements on the querier: %v", q.seen)
 	}
 
 	// A skip still reads the status (to mark keys honestly), on the querier.

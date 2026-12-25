@@ -304,7 +304,11 @@ func drStore(t *testing.T) (*Store, *pgxpool.Pool, func(names string)) {
 				st.Enforcing() == (names == "standby1")
 		})
 	}
-	t.Cleanup(func() { standbyNames("standby1") })
+	t.Cleanup(func() {
+		if !strings.HasPrefix(t.Name(), "TestAPrimaryFromAnOlderImage") { // which leaves no pair to wait for
+			standbyNames("standby1")
+		}
+	})
 	standbyNames("standby1")
 	return s, pool, standbyNames
 }
