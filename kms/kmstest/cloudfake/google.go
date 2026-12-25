@@ -115,7 +115,7 @@ func (g *Google) ServiceAccountFile(email string) string {
 // Federate makes a token of another identity provider that this pool takes for
 // who, as text or, with jsonField, in that field.
 func (g *Google) Federate(who, jsonField string) (path string) {
-	subject := "eyJhbGciOiJSUzI1NiJ9." + random(20) + ".c2ln"
+	subject := foreignJWT()
 	g.mu.Lock()
 	g.subjects[subject] = who
 	g.secrets = append(g.secrets, subject)

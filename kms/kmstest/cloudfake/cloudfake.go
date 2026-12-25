@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -161,6 +162,11 @@ func randomBytes(n int) []byte {
 		panic(err)
 	}
 	return b
+}
+
+// foreignJWT looks like a token of another identity provider.
+func foreignJWT() string {
+	return base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + random(20) + "." + random(20)
 }
 
 // wrapAES and unwrapAES are the AES key wrap of RFC 3394.

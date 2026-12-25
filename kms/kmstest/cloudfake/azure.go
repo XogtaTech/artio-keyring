@@ -102,7 +102,7 @@ func (a *Azure) Application(clientID string, federated bool) string {
 	// With characters that a form escapes.
 	credential := "A1b~C2+d/" + random(12)
 	if federated {
-		credential = "eyJhbGciOiJSUzI1NiJ9." + random(20) + ".c2ln"
+		credential = foreignJWT()
 	}
 	a.applications[clientID] = credential
 	a.secrets = append(a.secrets, credential)
