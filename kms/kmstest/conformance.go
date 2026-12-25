@@ -5,13 +5,12 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -198,17 +197,8 @@ func Run(t *testing.T, f Fixture) {
 			}
 		}
 	}
-	server := func(t *testing.T, h http.HandlerFunc) (*httptest.Server, string) {
-		srv := httptest.NewTLSServer(h)
-		t.Cleanup(srv.Close)
-		ca := filepath.Join(t.TempDir(), "ca.pem")
-		if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return srv, ca
-	}
 	t.Run("unreachable", func(t *testing.T) {
-		srv, ca := server(t, nil)
+		srv, ca := serve(t, nil)
 		url := srv.URL
 		srv.Close()
 		both(t, f.At(t, url, ca), ctx, unavailable(t))
@@ -216,7 +206,7 @@ func Run(t *testing.T, f Fixture) {
 	t.Run("slow", func(t *testing.T) {
 		done := make(chan struct{})
 		defer close(done)
-		srv, ca := server(t, func(_ http.ResponseWriter, r *http.Request) {
+		srv, ca := serve(t, func(_ http.ResponseWriter, r *http.Request) {
 			select {
 			case <-done:
 			case <-r.Context().Done():
@@ -233,7 +223,7 @@ func Run(t *testing.T, f Fixture) {
 	})
 	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			srv, ca := server(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+			srv, ca := serve(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
 			both(t, f.At(t, srv.URL, ca), ctx, unavailable(t))
 		})
 	}
@@ -257,13 +247,31 @@ func Run(t *testing.T, f Fixture) {
 		"wrong type": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.Copy(w, strings.NewReader(`[{"data":7}]`)) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv, ca := server(t, h)
+			srv, ca := serve(t, h)
 			both(t, f.At(t, srv.URL, ca), ctx, final(t))
 		})
 	}
+	t.Run("creating refused, repeating the data key", func(t *testing.T) {
+		// A provider that makes the data key itself sends it to be encrypted.
+		var sent []string
+		srv, ca := serve(t, func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			for _, m := range dataKeyRE.FindAllStringSubmatch(string(body), -1) {
+				sent = append(sent, m[1])
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.Copy(w, strings.NewReader(echo(strings.Join(sent, " "))))
+		})
+		_, err := f.At(t, srv.URL, ca).Create(ctx, f.Key, aad)
+		for _, s := range sent {
+			if err == nil || strings.Contains(err.Error(), s[:20]) {
+				t.Error("an error holds the data key")
+			}
+		}
+	})
 	t.Run("a certificate that does not verify", func(t *testing.T) {
 		asked := false
-		srv, _ := server(t, func(http.ResponseWriter, *http.Request) { asked = true })
+		srv, _ := serve(t, func(http.ResponseWriter, *http.Request) { asked = true })
 		both(t, f.At(t, srv.URL, ""), ctx, final(t))
 		if asked {
 			t.Error("a request was sent to it")
@@ -282,8 +290,8 @@ func Run(t *testing.T, f Fixture) {
 	})
 	t.Run("a redirect elsewhere", func(t *testing.T) {
 		asked := false
-		elsewhere, _ := server(t, func(http.ResponseWriter, *http.Request) { asked = true })
-		srv, ca := server(t, http.RedirectHandler(elsewhere.URL, http.StatusTemporaryRedirect).ServeHTTP)
+		elsewhere, _ := serve(t, func(http.ResponseWriter, *http.Request) { asked = true })
+		srv, ca := serve(t, http.RedirectHandler(elsewhere.URL, http.StatusTemporaryRedirect).ServeHTTP)
 		both(t, f.At(t, srv.URL, ca), ctx, final(t))
 		if asked {
 			t.Error("it was followed")
@@ -291,10 +299,13 @@ func Run(t *testing.T, f Fixture) {
 	})
 }
 
+// dataKeyRE is 32 bytes in JSON, in either alphabet of base64.
+var dataKeyRE = regexp.MustCompile(`"([A-Za-z0-9+/_-]{43})=?"`)
+
 // echo puts text where each KMS's error message goes.
 func echo(said string) string {
 	q := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", " ", "\n", " ").Replace(said)
-	return `{"errors":["` + q + `"],"__type":"AccessDeniedException","message":"` + q + `","RemoteException":{"message":"` + q + `","exception":"AccessControlException"}}`
+	return `{"error":{"code":"Forbidden","status":"PERMISSION_DENIED","message":"` + q + `"},"error_description":"` + q + `","errors":["` + q + `"],"__type":"AccessDeniedException","message":"` + q + `","RemoteException":{"message":"` + q + `","exception":"AccessControlException"}}`
 }
 
 // ClearEnv keeps the developer's own KMS settings out of a test.
@@ -302,7 +313,7 @@ func ClearEnv(t *testing.T) {
 	t.Helper()
 	for _, e := range os.Environ() {
 		n, _, _ := strings.Cut(e, "=")
-		for _, p := range []string{"VAULT_", "AWS_", "RANGER_KMS_"} {
+		for _, p := range []string{"VAULT_", "AWS_", "RANGER_KMS_", "GOOGLE_", "AZURE_", "IDENTITY_"} {
 			if strings.HasPrefix(n, p) {
 				t.Setenv(n, "")
 			}

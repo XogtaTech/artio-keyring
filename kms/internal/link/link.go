@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -93,12 +94,12 @@ func Refused(status int, said string, sent ...[]byte) error {
 		if len(s) == 0 {
 			continue
 		}
-		for _, form := range []string{string(s), base64.StdEncoding.EncodeToString(s), base64.RawURLEncoding.EncodeToString(s)} {
+		for _, form := range []string{string(s), base64.RawStdEncoding.EncodeToString(s), base64.RawURLEncoding.EncodeToString(s), url.QueryEscape(string(s))} {
 			said = strings.ReplaceAll(said, form, "[removed]")
 		}
 	}
 	err := fmt.Errorf("status %d: %.300s", status, strings.Join(strings.Fields(said), " "))
-	if status == http.StatusTooManyRequests || status >= 500 {
+	if status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500 {
 		return kms.Unavailable(err)
 	}
 	return err

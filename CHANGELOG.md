@@ -25,6 +25,14 @@ Earlier releases are described on the GitHub releases page.
   again after the KMS key has rolled over.
 - `-kek-custody ranger-kms`: the KEKs in Ranger KMS, the key server of a Cloudera
   estate, with Kerberos.
+- `-kek-custody gcp-kms` and `azure-keyvault`: the KEKs in Google Cloud KMS, or in
+  Azure Key Vault or Managed HSM, with the platform's own identity, workload
+  identity federation, or a credential file. The settings and the exact rights of
+  each identity are in [docs/cloud-kms.md](docs/cloud-kms.md). Google Cloud KMS,
+  Azure Key Vault and AWS KMS are tested against simulated servers and not yet
+  against the real services. `make live-kms` is the check to run against those.
+- `-wrap-kek` warns about an AWS KMS key that is not enabled, is scheduled for
+  deletion, is of the wrong type, or has imported key material.
 - `SIGHUP` makes `artio-keyringd` read its DSN file again and move to the
   database it names, once that one shows this vault's id and, for a primary, is
   promoted. A failover then needs no restart, and so nothing that holds the KEKs.
@@ -42,6 +50,10 @@ The default is unchanged: hex KEKs in owner-only files.
 - A vault on hex KEK files makes the same checks at start: it refuses to serve
   when a KEK opens none of a sample of the rows recorded under its version, or
   when a row is recorded under a version above `-kek-version`.
+
+- AWS KMS: an answer that names another key than the one asked for is refused; a
+  408 is tried again; and a pod with IAM roles for service accounts is refused at
+  start, where it would have used the node's role.
 
 ### Fixed
 - A link made while a vault process was not listening for it was not noticed: a

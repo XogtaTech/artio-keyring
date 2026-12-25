@@ -61,6 +61,11 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 	if (p.creds.id == "") != (p.creds.secret == "") {
 		return nil, errors.New("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY_FILE go together; set both, or neither to use the task's or instance's role")
 	}
+	if p.creds.id == "" && os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE") != "" &&
+		os.Getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") == "" && os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI") == "" {
+		return nil, errors.New("AWS_WEB_IDENTITY_TOKEN_FILE (IAM roles for service accounts) is not taken here, " +
+			"and the node's role would have been used in its place: use EKS Pod Identity, or AWS_ACCESS_KEY_ID with AWS_SECRET_ACCESS_KEY_FILE")
+	}
 	return p, nil
 }
 
@@ -73,7 +78,10 @@ const contextKey = "artio-context"
 
 // Create implements kms.Provider with GenerateDataKey.
 func (p *Provider) Create(ctx context.Context, key, aad string) (kms.DataKey, error) {
-	var out struct{ Plaintext, CiphertextBlob []byte }
+	var out struct {
+		KeyID                     string `json:"KeyId"`
+		Plaintext, CiphertextBlob []byte
+	}
 	ref, err := p.call(ctx, "GenerateDataKey", key, map[string]any{
 		"KeyId": key, "KeySpec": "AES_256", "EncryptionContext": map[string]string{contextKey: aad},
 	}, &out)
@@ -82,6 +90,9 @@ func (p *Provider) Create(ctx context.Context, key, aad string) (kms.DataKey, er
 	}
 	if err == nil && len(out.CiphertextBlob) == 0 {
 		err = errors.New("AWS KMS GenerateDataKey: the answer holds no ciphertext")
+	}
+	if err == nil {
+		err = sameKey("GenerateDataKey", key, out.KeyID)
 	}
 	if err != nil {
 		clear(out.Plaintext)
@@ -96,18 +107,72 @@ func (p *Provider) Open(ctx context.Context, key, sealed, aad string) ([]byte, s
 	if err != nil {
 		return nil, "", errors.New("the sealed data key is damaged: it is not base64url")
 	}
-	var out struct{ Plaintext []byte }
+	var out struct {
+		KeyID     string `json:"KeyId"`
+		Plaintext []byte
+	}
 	ref, err := p.call(ctx, "Decrypt", key, map[string]any{
 		"KeyId": key, "CiphertextBlob": ct, "EncryptionContext": map[string]string{contextKey: aad},
 	}, &out)
 	if err == nil {
 		err = link.CheckDataKey(out.Plaintext)
 	}
+	if err == nil {
+		err = sameKey("Decrypt", key, out.KeyID)
+	}
 	if err != nil {
 		clear(out.Plaintext)
 		return nil, ref, err
 	}
 	return out.Plaintext, ref, nil
+}
+
+// sameKey checks the key that the answer says was used.
+func sameKey(op, key, used string) error {
+	if used == key {
+		return nil
+	}
+	return fmt.Errorf("AWS KMS %s: it used %.200q and not the key %s", op, used, key)
+}
+
+// Warnings reads the key and says what is wrong with it. An identity without
+// kms:DescribeKey learns nothing. That a key is in software cannot be: AWS KMS
+// keeps them all in HSMs.
+func (p *Provider) Warnings(ctx context.Context, key string) []string {
+	var out struct {
+		KeyMetadata struct {
+			KeyState, KeyUsage, KeySpec, Origin string
+			DeletionDate, ValidTo               any // seconds since 1970, and text in the documentation's example
+		}
+	}
+	if _, err := p.call(ctx, "DescribeKey", key, map[string]any{"KeyId": key}, &out); err != nil || out.KeyMetadata.KeyState == "" {
+		return nil
+	}
+	k := out.KeyMetadata
+	date := func(v any) string {
+		if unix, ok := v.(float64); ok {
+			return time.Unix(int64(unix), 0).UTC().Format(time.RFC3339)
+		}
+		return fmt.Sprintf("%.40v", v)
+	}
+	var said []string
+	switch k.KeyState {
+	case "Enabled":
+	case "PendingDeletion":
+		said = append(said, "it is scheduled for deletion at "+date(k.DeletionDate)+", and what it wrapped never opens again after that: cancel the deletion")
+	default:
+		said = append(said, fmt.Sprintf("its state is %.40s and not Enabled: it neither wraps nor opens", k.KeyState))
+	}
+	if k.KeyUsage != "ENCRYPT_DECRYPT" || k.KeySpec != "SYMMETRIC_DEFAULT" {
+		said = append(said, fmt.Sprintf("it is a %.40s key for %.40s, and only a SYMMETRIC_DEFAULT key for ENCRYPT_DECRYPT makes data keys", k.KeySpec, k.KeyUsage))
+	}
+	if k.Origin == "EXTERNAL" {
+		said = append(said, "its key material was imported, so a copy of it was made outside AWS KMS: whoever has that copy opens what it wrapped without AWS KMS")
+	}
+	if k.ValidTo != nil {
+		said = append(said, "its imported key material expires at "+date(k.ValidTo)+", and what it wrapped does not open after that until the same material is imported again")
+	}
+	return said
 }
 
 // Close implements kms.Provider. There is nothing to give back.
@@ -284,3 +349,5 @@ func hmacSHA256(key []byte, msg string) []byte {
 	m.Write([]byte(msg))
 	return m.Sum(nil)
 }
+
+var _ kms.Inspector = (*Provider)(nil)

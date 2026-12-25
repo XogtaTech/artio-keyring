@@ -4,7 +4,7 @@ PG      ?= artio-keyring-test-pg
 PGPORT  ?= 5455
 TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=disable
 
-.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms test-ranger clean
+.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms test-ranger live-kms clean
 
 all: fmt vet test
 
@@ -74,5 +74,14 @@ test-kms:
 # 650 MB download). RANGER_DIR=<dir> uses one that `ranger.sh up <dir>` started.
 test-ranger:
 	@KMS=ranger-kms deploy/testenv/kms.sh
+
+# One check of a real cloud KMS, with a key that exists. It creates and deletes
+# nothing there. docs/cloud-kms.md has what each variable is:
+#   make live-kms KMS=gcp-kms KEY=... WARN_KEY=... CUSTODIAN=c.env VAULT=v.env
+live-kms:
+	@test -n "$(KMS)" || { echo "KMS=gcp-kms, azure-keyvault or aws-kms is needed" >&2; exit 2; }
+	@cd kms && KMS_LIVE="$(KMS)" KMS_LIVE_KEY="$(KEY)" KMS_LIVE_WARN_KEY="$(WARN_KEY)" \
+		KMS_LIVE_CUSTODIAN="$(abspath $(CUSTODIAN))" KMS_LIVE_VAULT="$(abspath $(VAULT))" \
+		go test ./open -run '^TestRealService$$' -v -count=1
 
 clean: test-db-down dr-down
