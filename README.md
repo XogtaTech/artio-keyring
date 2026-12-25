@@ -159,7 +159,8 @@ Operational flags worth knowing:
 - **Minting needs a synchronous standby.** Without one, new subjects get a
   retryable 503 and known subjects are still served. A standby counts once it has
   replayed something written after it connected, so one that is far behind, or
-  whose replay is paused when the vault starts, has to catch up first. `make dr-up` builds a
+  whose replay is paused when the vault starts, has to catch up first.
+  One 503 right after a standby reconnects is normal; send the request again. `make dr-up` builds a
   primary with a standby. `-skip-replication-gate` exists, is time-boxed, and
   is refused for ever once the vault has minted under replication.
 - **So does every write a failover must not lose.** An erasure, a purge of

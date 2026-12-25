@@ -52,18 +52,27 @@ func TestAStandbyCountsOnceItHasFollowed(t *testing.T) {
 				t.Errorf("%s: %s: %v, want %s", name, s.what, got, s.want)
 			}
 			if s.message != 0 {
-				p.asked(s.message)
+				p.asked(p.unasked(), s.message)
 			}
 		}
 	}
 	var p standbyProofs
 	p.judge([]standbyNow{{conn: conn(1), flush: 100, replay: 100}}, 100)
-	p.asked(110)
+	p.asked(p.unasked(), 110)
 	if c, _, _ := p.judge([]standbyNow{{conn: conn(1), flush: 110, replay: 110}}, 110); len(c) != 1 {
 		t.Fatal("not proved")
 	}
 	if c, _, _ := p.judge([]standbyNow{{conn: connection{pid: 1, since: at.Add(time.Minute)}, flush: 120, replay: 120}}, 120); len(c) != 0 {
 		t.Error("another connection with that process id inherited the proof")
+	}
+	// One that connects while the message is written has not been asked by it.
+	p = standbyProofs{}
+	p.judge([]standbyNow{{conn: conn(1), flush: 100, replay: 100}}, 100)
+	proofs := p.unasked()
+	p.judge([]standbyNow{{conn: conn(1), flush: 100, replay: 100}, {conn: conn(2), flush: 110, replay: 110}}, 110)
+	p.asked(proofs, 110)
+	if c, _, u := p.judge([]standbyNow{{conn: conn(1), flush: 110, replay: 110}, {conn: conn(2), flush: 110, replay: 110}}, 110); len(c) != 1 || len(u) != 1 {
+		t.Errorf("counts %v, unproved %v: it counts for a message written before it connected", c, u)
 	}
 	base := ReplicationStatus{SynchronousCommit: "on", SynchronousStandbyNames: "ANY 1 (a, b)", SyncStandbys: []string{"b"}}
 	for want, st := range map[string]ReplicationStatus{

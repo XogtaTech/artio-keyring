@@ -115,7 +115,7 @@ func TestReplicationGateUsesOnlyTheGivenQuerier(t *testing.T) {
 	ctx := context.Background()
 	s := &Store{} // no pool: any use of s.pool panics
 	s.standbys.judge([]standbyNow{{name: "kr-sb", conn: connection{pid: 7, since: time.Unix(1, 0)}, flush: 90, replay: 90}}, 90)
-	s.standbys.asked(100)
+	s.standbys.asked(s.standbys.unasked(), 100)
 
 	q := &recorder{commit: "on", names: "kr-sb", standbys: [][]any{standby("sync", 100)}}
 	enforcing, err := s.replicationGate(ctx, q)
