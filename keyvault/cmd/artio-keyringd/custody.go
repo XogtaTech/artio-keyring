@@ -4,137 +4,90 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 
+	"github.com/xogtatech/artio-keyring/core/hygiene"
 	"github.com/xogtatech/artio-keyring/core/secretenv"
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
-	"github.com/xogtatech/artio-keyring/kms/open"
+	"github.com/xogtatech/artio-keyring/kms/set"
 	"github.com/xogtatech/artio-keyring/kms/wrapped"
 )
 
-// custodyFile is the default custody: a KEK file holds the KEK, in hex.
-const custodyFile = "file"
+// The kinds of KEK, as a key set and the rows name them.
+const (
+	operational = "operational"
+	restricted  = "restricted"
+)
 
-// custody opens this vault's KEKs: from hex, or with a KMS when keeper is set.
-type custody struct {
-	keeper  *wrapped.Keeper
-	vaultID string
+// kekEnv are the variables that hold a kind's KEKs in hex.
+var kekEnv = map[string][2]string{
+	operational: {OperationalKEKEnv, OperationalPriorKEKEnv},
+	restricted:  {RestrictedKEKEnv, RestrictedPriorKEKEnv},
 }
 
-func newCustody(name, key, restrictedKey string) (*custody, error) {
-	if name == custodyFile {
-		if key != "" || restrictedKey != "" {
-			return nil, fmt.Errorf("-kms-key and -kms-key-restricted need a -kek-custody that is a KMS: %s", open.Names())
-		}
-		return &custody{}, nil
+// setKEKs are the KEKs in a key set that a vault in role uses, opened by the KMS. A
+// read-only vault asks for the operational ones alone.
+func setKEKs(ctx context.Context, dir, vaultID string, role pgstore.Role) (op, res *subjectkey.Set, err error) {
+	kinds := []string{operational}
+	if role != pgstore.RoleReadOnly {
+		kinds = append(kinds, restricted)
 	}
-	provider, err := open.New(name, func(n string) (string, error) { return secretString(processEnv{}, n) })
+	vault, keys, err := set.OpenCurrent(ctx, logger, dir, kinds...)
 	if err != nil {
-		return nil, fmt.Errorf("-kek-custody: %w", err)
+		return nil, nil, err
 	}
-	if key != "" && key == restrictedKey {
-		warnf("one KMS key wraps both KEKs: whoever may use it can open both, and a read-only vault's identity must be able to use it. " +
-			"Give -kms-key-restricted a key of its own")
+	defer keys.Clear()
+	if vault != vaultID {
+		return nil, nil, fmt.Errorf("the key set in %s is of vault %s, and this database is vault %s", dir, vault, vaultID)
 	}
-	return &custody{keeper: &wrapped.Keeper{Provider: provider, Name: name, Log: logger,
-		Keys: map[string]string{"operational": key, "restricted": restrictedKey}}}, nil
+	if op, err = kekSet(keys, operational); err != nil {
+		return nil, nil, err
+	}
+	if role != pgstore.RoleReadOnly {
+		res, err = kekSet(keys, restricted)
+	}
+	return op, res, err
 }
 
-// kmsFlag is the flag that names a KEK's KMS key.
-func kmsFlag(kind string) string {
-	if kind == "restricted" {
-		return "-kms-key-restricted"
+func kekSet(keys set.Keys, kind string) (*subjectkey.Set, error) {
+	var keks []*subjectkey.KEK
+	for n, key := range keys {
+		if n.Kind != kind {
+			continue
+		}
+		k, err := subjectkey.NewKEK(key, n.Version, kind)
+		if err != nil {
+			return nil, err
+		}
+		keks = append(keks, k)
 	}
-	return "-kms-key"
+	if len(keks) == 0 {
+		return nil, fmt.Errorf("the key set has no %s KEK", kind)
+	}
+	return subjectkey.NewSet(keks...)
 }
 
-func (c *custody) hasKey(kind string) error {
-	if kind != "operational" && kind != "restricted" {
-		return fmt.Errorf("a KEK is operational or restricted, not %q", kind)
-	}
-	if c.keeper.Keys[kind] == "" {
-		return fmt.Errorf("-kek-custody %s needs %s for the %s KEK", c.keeper.Name, kmsFlag(kind), kind)
+// refuseHexBesideSet refuses KEKs in hex that a vault on a key set would ignore.
+func refuseHexBesideSet(env secretenv.Env) error {
+	for _, names := range kekEnv {
+		for _, n := range names {
+			for _, name := range []string{n, n + secretenv.FileSuffix} {
+				if v, ok := env.Lookup(name); ok && strings.TrimSpace(v) != "" {
+					return fmt.Errorf("%s is set beside -kek-set: this vault's KEKs come from one or the other", name)
+				}
+			}
+		}
 	}
 	return nil
-}
-
-// open is a kekOpener. A KEK in the clear is refused under a KMS: accepting
-// one would let whoever writes the file choose the vault's KEK.
-func (c *custody) open(ctx context.Context, name string, raw []byte, version int, label string) (*subjectkey.KEK, error) {
-	if c.keeper == nil {
-		return parseKEK(name, raw, version, label)
-	}
-	if err := c.hasKey(label); err != nil {
-		return nil, err
-	}
-	kek, err := c.keeper.Open(ctx, wrapped.Binding{VaultID: c.vaultID, Kind: label, Version: version}, string(raw))
-	defer secretenv.Clear(kek)
-	if errors.Is(err, wrapped.ErrNotWrapped) {
-		return nil, fmt.Errorf("%s: %w: wrap the KEK with -wrap-kek", name, err)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%s: opening the %s KEK version %d: %w", name, label, version, err)
-	}
-	k, err := subjectkey.NewKEK(kek, version, label)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", name, err)
-	}
-	return k, nil
-}
-
-// close gives the KMS login back once the KEKs are open, or could not be.
-func (c *custody) close(ctx context.Context) {
-	if c.keeper != nil {
-		c.keeper.Close(ctx)
-	}
-}
-
-// wrap reads a KEK from in, in hex or, for again, already wrapped, and prints
-// it wrapped under the KMS key's current version.
-func (c *custody) wrap(ctx context.Context, b wrapped.Binding, again bool, in io.Reader, out io.Writer) error {
-	if c.keeper == nil {
-		return fmt.Errorf("needs a -kek-custody that is a KMS: %s", open.Names())
-	}
-	if err := c.hasKey(b.Kind); err != nil {
-		return err
-	}
-	defer c.close(ctx)
-	raw, err := io.ReadAll(io.LimitReader(in, secretenv.MaxFileBytes))
-	defer secretenv.Clear(raw)
-	if err != nil {
-		return err
-	}
-	text := bytes.TrimSpace(raw)
-	var form string
-	if again {
-		form, err = c.keeper.Rewrap(ctx, b, string(text))
-	} else {
-		if _, err := parseKEK("standard input", text, b.Version, b.Kind); err != nil {
-			return err
-		}
-		kek := make([]byte, hex.DecodedLen(len(text)))
-		defer secretenv.Clear(kek)
-		if _, err := hex.Decode(kek, text); err != nil {
-			return err
-		}
-		form, err = c.keeper.Wrap(ctx, b, kek)
-	}
-	if err != nil {
-		return err
-	}
-	// Afterwards, and never a reason to fail: an identity that may only wrap
-	// cannot read the key's settings, and need not.
-	for _, w := range c.keeper.Warnings(ctx, b.Kind) {
-		warnf("KMS key %s: %s", c.keeper.Keys[b.Kind], w)
-	}
-	_, err = fmt.Fprintln(out, form)
-	return err
 }
 
 // reportKEKChecks says what is known of each KEK, by kind and version. A hex
@@ -158,98 +111,146 @@ func reportKEKChecks(checks []pgstore.KEKCheck) {
 	}
 }
 
-// hexTwin is the suffix of the variables that name, for -match-hex-keks, the hex
-// file each KEK file was wrapped from: ARTIO_KEYRING_KEK_HEX_FILE beside
-// ARTIO_KEYRING_KEK_FILE.
-const hexTwin = "_HEX"
-
-// hexEnv reads the twins' variables under the names of the files themselves.
-type hexEnv struct{ secretenv.Env }
-
-func (e hexEnv) Lookup(name string) (string, bool) {
-	n, ok := strings.CutSuffix(name, secretenv.FileSuffix)
-	if !ok {
-		return "", false // a twin is a file
-	}
-	return e.Env.Lookup(n + hexTwin + secretenv.FileSuffix)
-}
-
-// keksByVersion is kekSetFrom, keeping each KEK.
-func keksByVersion(env secretenv.Env, name, priorName string, version int, label string, open kekOpener) (map[int]*subjectkey.KEK, error) {
-	keks := map[int]*subjectkey.KEK{}
-	_, err := kekSetFrom(env, name, priorName, version, label, func(name string, raw []byte, version int, label string) (*subjectkey.KEK, error) {
-		k, err := open(name, raw, version, label)
-		if err == nil {
-			keks[version] = k
-		}
-		return k, err
-	})
-	return keks, err
-}
-
-// matchHex proves that the wrapped KEKs of a kind are the hex ones: the same
-// versions, no more and no fewer, and under each the same key, shown by one
-// opening what the other sealed. It returns the versions.
-//
-// It is what the hex files are destroyed on. That a daemon runs says what its
-// files held when it started, and not what they hold now.
-func matchHex(env secretenv.Env, name, priorName string, version int, label string, openKEK kekOpener) ([]int, error) {
-	sealed, err := keksByVersion(env, name, priorName, version, label, openKEK)
-	if err != nil {
-		return nil, err
-	}
-	plain, err := keksByVersion(hexEnv{env}, name, priorName, version, label, parseKEK)
-	if err != nil {
-		return nil, fmt.Errorf("the hex %s KEKs: %w", label, err)
-	}
-	var versions []int
-	for v, p := range plain {
-		w := sealed[v]
-		if w == nil {
-			return nil, fmt.Errorf("the hex files hold the %s KEK version %d, and no wrapped file does", label, v)
-		}
-		probe := make([]byte, subjectkey.DEKBytes)
-		if _, err := rand.Read(probe); err != nil {
-			return nil, err
-		}
-		ct, err := p.Wrap("match", probe)
+// hexKEKs reads every KEK that is configured in hex.
+func hexKEKs(env secretenv.Env, version int, kinds []string) (set.Keys, error) {
+	keys := set.Keys{}
+	for _, kind := range kinds {
+		err := eachKEK(env, kekEnv[kind][0], kekEnv[kind][1], version, func(name string, raw []byte, version int) error {
+			k, err := decodeKEK(name, raw)
+			if err != nil {
+				return err
+			}
+			n := set.Key{Kind: kind, Version: version}
+			if keys[n] != nil {
+				return fmt.Errorf("two %s KEKs claim version %d", kind, version)
+			}
+			keys[n] = k
+			return nil
+		})
 		if err != nil {
+			keys.Clear()
 			return nil, err
 		}
-		if got, err := w.Unwrap("match", ct); err != nil || !bytes.Equal(got, probe) {
-			return nil, fmt.Errorf("the wrapped %s KEK version %d is not the one in the hex file", label, v)
-		}
-		versions = append(versions, v)
 	}
-	for v := range sealed {
-		if plain[v] == nil {
-			return nil, fmt.Errorf("the wrapped files hold the %s KEK version %d, and no hex file does", label, v)
-		}
-	}
-	slices.Sort(versions)
-	return versions, nil
+	return keys, nil
 }
 
-// matchHexKEKs is -match-hex-keks: matchHex for each kind this vault has, on
-// top of checks that found every row they sampled opening.
-func matchHexKEKs(env secretenv.Env, role pgstore.Role, version int, checks []pgstore.KEKCheck, openKEK kekOpener, out io.Writer) error {
+// matchHexKEKs proves that a key set opens to the KEKs that are configured in hex: the
+// same versions, no more and no fewer, with the same keys, on top of checks that found
+// every row they sampled opening. The hex files are destroyed on it. That a daemon runs
+// says what its files held when it started, and not what they hold now.
+func matchHexKEKs(ctx context.Context, env secretenv.Env, dir string, role pgstore.Role, version int, checks []pgstore.KEKCheck, out io.Writer) error {
 	for _, c := range checks {
 		if !c.Sampled || c.Opened < c.Rows {
 			return fmt.Errorf("the %s KEK version %d is not proved by the rows under it (%d of %d opened)", c.Kind, c.Version, c.Opened, c.Rows)
 		}
 	}
-	kinds := [][3]string{{OperationalKEKEnv, OperationalPriorKEKEnv, "operational"}}
+	kinds := []string{operational}
 	if role != pgstore.RoleReadOnly {
-		kinds = append(kinds, [3]string{RestrictedKEKEnv, RestrictedPriorKEKEnv, "restricted"})
+		kinds = append(kinds, restricted)
 	}
-	for _, k := range kinds {
-		versions, err := matchHex(env, k[0], k[1], version, k[2], openKEK)
-		if err != nil {
-			return err
-		}
-		if _, err := fmt.Fprintf(out, "%s: %d wrapped, each the same key as its hex file: versions %v\n", k[2], len(versions), versions); err != nil {
+	plain, err := hexKEKs(env, version, kinds)
+	if err != nil {
+		return err
+	}
+	defer plain.Clear()
+	_, sealed, err := set.OpenCurrent(ctx, logger, dir, kinds...)
+	if err != nil {
+		return err
+	}
+	defer sealed.Clear()
+	versions, err := sameKEKs(plain, sealed)
+	if err != nil {
+		return err
+	}
+	for _, kind := range kinds {
+		slices.Sort(versions[kind])
+		if _, err := fmt.Fprintf(out, "%s: %d wrapped, each the same key as its hex file: versions %v\n", kind, len(versions[kind]), versions[kind]); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// sameKEKs compares, and returns the versions of each kind.
+func sameKEKs(plain, sealed set.Keys) (map[string][]int, error) {
+	versions := map[string][]int{}
+	for n, p := range plain {
+		s := sealed[n]
+		if s == nil {
+			return nil, fmt.Errorf("the hex files hold the %s KEK version %d, and the key set does not", n.Kind, n.Version)
+		}
+		if subtle.ConstantTimeCompare(p, s) != 1 {
+			return nil, fmt.Errorf("the %s KEK version %d in the key set is not the one in the hex file", n.Kind, n.Version)
+		}
+		versions[n.Kind] = append(versions[n.Kind], n.Version)
+	}
+	for n := range sealed {
+		if plain[n] == nil {
+			return nil, fmt.Errorf("the key set holds the %s KEK version %d, and no hex file does", n.Kind, n.Version)
+		}
+	}
+	return versions, nil
+}
+
+// keySetCommand is "artio-keyringd key-set ...", which makes and changes the key set a
+// vault runs on, and signs for an approver (kms/set).
+func keySetCommand(ctx context.Context, args []string) error {
+	// On an approver's machine there may be no memory protection to have. What it holds
+	// for a moment is the approver's own key.
+	unprotected := len(args) > 0 && strings.HasPrefix(args[0], "approve")
+	kekVersion := 1
+	c := set.Command{
+		Program: "artio-keyringd key-set", Kinds: []string{operational, restricted}, Log: logger,
+		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+		Flags: func(fs *flag.FlagSet) {
+			fs.IntVar(&kekVersion, "kek-version", 1, "with init, the version of the KEK in "+OperationalKEKEnv+secretenv.FileSuffix)
+			fs.BoolVar(&unprotected, "dev-allow-unprotected-memory", unprotected, "run without the memory protections; for a development machine")
+		},
+		Before: func() error { _, err := hygiene.MustApply(unprotected); return err },
+		New: func(string) ([]byte, error) {
+			k := make([]byte, subjectkey.DEKBytes)
+			_, err := rand.Read(k)
+			return k, err
+		},
+		Plain: func(ctx context.Context) (string, set.Keys, error) {
+			dsn, err := secretString(processEnv{}, DSNEnv)
+			if err != nil {
+				return "", nil, err
+			}
+			if dsn == "" {
+				return "", nil, fmt.Errorf("%s%s is required: every wrapped KEK is bound to its vault, which the database names", DSNEnv, secretenv.FileSuffix)
+			}
+			db, err := openDatabase(ctx, dsn)
+			if err != nil {
+				return "", nil, err
+			}
+			defer db.pool.Close()
+			id, err := pgstore.VaultID(ctx, db.pool)
+			if err != nil {
+				return "", nil, err
+			}
+			keys, err := hexKEKs(processEnv{}, kekVersion, []string{operational, restricted})
+			return id, keys, err
+		},
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*wrapped.StartTimeout)
+	defer cancel()
+	return c.Run(ctx, args)
+}
+
+// decodeKEK decodes a hex KEK.
+func decodeKEK(name string, raw []byte) ([]byte, error) {
+	if bytes.HasPrefix(raw, []byte(wrapped.Prefix)) {
+		return nil, fmt.Errorf("%s holds a wrapped KEK: give the vault its key set with -kek-set", name)
+	}
+	key := make([]byte, hex.DecodedLen(len(raw)))
+	if n, err := hex.Decode(key, raw); err != nil {
+		secretenv.Clear(key)
+		return nil, fmt.Errorf("%s is not hex: %w", name, err)
+	} else if n != subjectkey.DEKBytes {
+		secretenv.Clear(key)
+		return nil, errors.New(name + " is not a KEK of 32 bytes")
+	}
+	return key, nil
 }

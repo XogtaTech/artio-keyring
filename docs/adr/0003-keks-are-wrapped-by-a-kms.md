@@ -21,12 +21,14 @@ What the design has to fit:
 ## Decision
 
 **The KEK is stored only as ciphertext that a key inside the KMS is needed to
-open, and is opened into the daemon's locked memory at start.** `-kek-custody`
-names the KMS; the default, `file`, is what there was. The KEK files keep their
-names and rules and hold a wrapped KEK instead of hex:
+open, and is opened into the daemon's locked memory at start.** The wrapped KEKs of a
+vault are a key set, one directory with the KMS's name, its keys, the vault's identity
+for it and a file for each KEK. `-kek-set` names it; without it the KEKs are hex files,
+as they were. [ADR 0004](0004-a-vault-moves-between-kmss-with-approval.md) is about how
+a set changes. A file holds one line:
 
 ```
-artio-wrapped-key-v1.<kind>.<version>.<vault id>.<sealed KEK>.<sealed data key>
+artio-wrapped-key-v2.<kind>.<version>.<vault id>.<approver>.<previous approver>.<move>.<sealed KEK>.<sealed data key>
 ```
 
 The KMS makes a 32-byte data key. The KEK is sealed here under that data key,
@@ -34,7 +36,7 @@ with AES-256-GCM, and the data key is stored beside it as only the KMS can open
 it. The KMS never sees a KEK.
 
 Rows, KEK versions, rotation and the read-only refusal are untouched, because
-only how a KEK file is read has changed.
+only where a KEK is read from has changed.
 
 ### Fetching is one side, using is the other
 
@@ -87,8 +89,8 @@ passed to the KMS where it takes additional data (`associated_data` in Transit,
 the encryption context entry `artio-context` in AWS, which CloudTrail logs).
 That is a second lock, and no argument here rests on it.
 
-The KMS key's name comes from the daemon's flags and not from the wrapped file.
-Otherwise whoever could replace the file could name a KMS key of their own.
+The KMS key's name is in the set's `set.json`. Whoever can write there can name a KMS
+key and an identity of their own, and still has no KEK that opens the rows.
 
 This says a file is intact and what it was wrapped as, not that it holds the
 right KEK. So the daemon also tries each KEK on up to five rows recorded under
@@ -99,9 +101,8 @@ custody. A KEK that opens some of its rows and not others is a warning.
 
 Neither check is enough to destroy a hex file on. They say what the daemon held
 when it started, and the file may have changed since. `-match-hex-keks` proves
-it at the moment it is asked: it opens every wrapped KEK the vault is configured
-with, through the KMS and with the vault's identity, and compares each with its
-hex file in memory. A version that is missing, extra or different is a refusal,
+it at the moment it is asked: it opens every KEK in the set, through the KMS and
+with the vault's identity, and compares each with its hex file in memory. A version that is missing, extra or different is a refusal,
 and so is one whose sampled rows did not all open.
 
 What it costs a start does not depend on the size of the vault. Operational
@@ -173,10 +174,10 @@ gap this closes. It is the estate's decision; the product does not make copies.
 ### The KMS key's own rotation
 
 The KMS keeps the old versions of a rolled-over key, so wrapped KEKs still open
-and nothing has to be done. `-rewrap-kek` opens a wrapped KEK and wraps it again
-under the key's current version, for when an old one is to be retired (Transit's
-`min_decryption_version`). It is the same KEK, so no row changes. The identity
-that runs it must be allowed to open as well as to create.
+and nothing has to be done. `key-set rewrap` opens every KEK with the vault's identity
+and has the custodian's wrap it again under the key's current version, for when an old
+one is to be retired (Transit's `min_decryption_version`). It is the same KEK, so no
+row changes.
 
 ### Providers
 
@@ -210,7 +211,7 @@ is the encrypted key, its IV and the name of the key version that made it.
 - **Use a 256-bit key.** A data key is as long as the key that made it, and
   Hadoop's default is 128 bits. A shorter one is refused, saying so.
 - **After a roll-over** the KMS keeps the old versions and opens what they made.
-  `-rewrap-kek` moves a KEK to the new one.
+  `key-set rewrap` moves the KEKs to the new one.
 - **Identity is Kerberos**, by SPNEGO inside the verified TLS link, with an
   owner-only keytab. The KMS's `simple` mode believes whatever name it is told,
   so it is refused except for a loopback address, for tests. No delegation token
@@ -261,16 +262,17 @@ The key is in hardware when the KMS keeps it there:
 
 | Identity | Operational key | Restricted key |
 |---|---|---|
-| Custodians, who run `-wrap-kek` | create | create, by the restricted custodians |
+| Custodians | create | create |
 | The primary | open | open |
 | A read-only vault | open | none |
+
+The approver has a third key, which none of these may use.
 
 To create is `encrypt` in Transit and `kms:GenerateDataKey` in AWS; to open is
 `decrypt` and `kms:Decrypt`. [Ranger](#ranger-kms) differs.
 
-`-wrap-kek` is a mode of `artio-keyringd`, as `-migrate` and `-build-index` are,
-so there is one implementation, and it uses no database. The KMS enforces the
-table; the daemon cannot see its own policy.
+`key-set` is a command of `artio-keyringd`, so that there is one program to install. The
+KMS enforces the table; the daemon cannot see its own policy.
 
 The daemon needs the KMS for a second at start, so it revokes the token of an
 AppRole or Kubernetes login as soon as the KEKs are open, or could not be. This
@@ -282,19 +284,19 @@ then. A token the operator supplied is theirs and is left alone.
 1. Create the two KMS keys and the identities. A Transit key keeps Vault's
    defaults: `exportable` or `allow_plaintext_backup` would let it leave Vault,
    which undoes this decision and cannot be reversed for that key, and
-   `deletion_allowed` would let one call lose the vault. `-wrap-kek` warns about
-   them when its identity may read the key. AWS KMS has no such export.
-2. Wrap every KEK in use, prior ones included, at the version it has now.
-3. Point the KEK files at the wrapped forms, add the flags and restart. A
-   prior list is `version:<wrapped>`. The log has a `kek check` line for each
-   kind and version.
-4. Do the same for each read-only vault, with its own identity.
-5. Copy the wrapped files somewhere else as well. Without them the KMS opens
-   nothing, and once the hex is gone they are the only form of the KEKs.
-6. Run `artio-keyringd -match-hex-keks` with the vault's settings, naming each hex
-   file by the variable of its wrapped one with `_HEX_FILE`
-   (`ARTIO_KEYRING_KEK_HEX_FILE`). When it exits 0, destroy the hex files and every
-   copy of them, at once: it speaks for the moment it ran.
+   `deletion_allowed` would let one call lose the vault. `key-set` warns about
+   them when the custodian's identity may read the key. AWS KMS has no such export.
+2. The approver makes their key (`key-set approver-new`).
+3. `key-set init` wraps every KEK in use, prior ones included, at the version it has now,
+   and opens each again with the vault's identity.
+4. Start the daemon with `-kek-set` and without the variables of the hex files. The log
+   has a `kek check` line for each kind and version. For each read-only vault,
+   `key-set derive` a set of its own.
+5. Copy the active set somewhere else as well. Without it the KMS opens nothing, and once
+   the hex is gone it is the only form of the KEKs.
+6. Run `artio-keyringd -match-hex-keks` with `-kek-set` and the hex files' variables. When
+   it exits 0, destroy the hex files and every copy of them, at once: it speaks for the
+   moment it ran.
 
 No row is rewritten. Before step 6, going back is the old files and no flags.
 If a copy of the hex may be out of reach, rotate the KEK afterwards.
@@ -312,6 +314,6 @@ table.
 The KMS is now needed to start, and losing its key loses the vault. A vault id
 matters more: a database rebuilt by a logical restore must keep the
 `vault_state` row, or no wrapped KEK opens for it (`UPDATE vault_state SET
-vault_id = …` puts it back). Both KEKs take `-kek-version`, so under a KMS a
-rotation wraps a new restricted KEK as well and keeps the old one as a prior
-for as long as a retained copy is under it.
+vault_id = …` puts it back). In a set each kind has its
+own versions: a rotation adds to one or both, and an old restricted KEK stays for as
+long as a retained copy is under it.

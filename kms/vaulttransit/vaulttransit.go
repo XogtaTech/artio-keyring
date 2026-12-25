@@ -26,6 +26,7 @@ import (
 
 // Provider is a kms.Provider. A key is named <mount>/<key name>.
 type Provider struct {
+	where           kms.Where
 	client          *http.Client
 	addr, namespace string
 	token           string
@@ -37,11 +38,12 @@ type Provider struct {
 // serviceAccountToken is where Kubernetes mounts a pod's own token.
 const serviceAccountToken = "/var/run/secrets/kubernetes.io/serviceaccount/token" // #nosec G101 -- a path, not a credential
 
-// New reads the environment. secret reads a credential.
-func New(secret func(name string) (string, error)) (*Provider, error) {
+// New reads the settings.
+func New(settings kms.Settings) (*Provider, error) {
+	secret := settings.Secret
 	p := &Provider{
-		addr:      strings.TrimRight(strings.TrimSpace(os.Getenv("VAULT_ADDR")), "/"),
-		namespace: os.Getenv("VAULT_NAMESPACE"),
+		addr:      strings.TrimRight(strings.TrimSpace(settings.Get("VAULT_ADDR")), "/"),
+		namespace: settings.Get("VAULT_NAMESPACE"),
 	}
 	if p.addr == "" {
 		return nil, errors.New("VAULT_ADDR is required")
@@ -49,14 +51,15 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 	if err := secrets.CheckArtioEndpoint("VAULT_ADDR", p.addr); err != nil {
 		return nil, err
 	}
-	if sv := strings.TrimSpace(os.Getenv("VAULT_SKIP_VERIFY")); sv != "" {
+	if sv := strings.TrimSpace(settings.Get("VAULT_SKIP_VERIFY")); sv != "" {
 		if skip, err := strconv.ParseBool(sv); err != nil || skip {
 			return nil, errors.New("VAULT_SKIP_VERIFY is refused: the Vault's certificate and name are " +
 				"always verified; set VAULT_CACERT to the CA that signed it")
 		}
 	}
+	p.where = kms.Where{Address: strings.TrimSpace(p.addr + " " + p.namespace), CAFile: settings.Get("VAULT_CACERT")}
 	var err error
-	if p.client, err = link.Client(os.Getenv("VAULT_CACERT")); err != nil {
+	if p.client, err = link.Client(settings.Get("ARTIO_TLS_MIN"), settings.Get("VAULT_CACERT")); err != nil {
 		return nil, err
 	}
 	if p.token, err = secret("VAULT_TOKEN"); err != nil {
@@ -66,7 +69,7 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch roleID, k8s := os.Getenv("VAULT_ROLE_ID"), os.Getenv("VAULT_K8S_ROLE"); {
+	switch roleID, k8s := settings.Get("VAULT_ROLE_ID"), settings.Get("VAULT_K8S_ROLE"); {
 	case p.token != "":
 	case roleID != "" && secretID != "":
 		p.loginPath, p.login = "auth/approle/login", map[string]string{"role_id": roleID, "secret_id": secretID}
@@ -82,6 +85,9 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 	p.secrets = [][]byte{[]byte(p.token), []byte(p.login["secret_id"]), []byte(p.login["jwt"])}
 	return p, nil
 }
+
+// Where implements kms.Provider.
+func (p *Provider) Where(string) (kms.Where, error) { return p.where, nil }
 
 // Create makes the key here and has Transit encrypt it, rather than use
 // Transit's datakey endpoint: that one takes no associated data, and this way

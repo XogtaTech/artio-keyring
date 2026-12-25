@@ -48,10 +48,29 @@ type Provider interface {
 	Create(ctx context.Context, key, aad string) (DataKey, error)
 	Open(ctx context.Context, key, sealed, aad string) (dataKey []byte, ref string, err error)
 
+	// Where is what a person approves when they approve this KMS for that key. An error
+	// is a name that is not a key's.
+	Where(key string) (Where, error)
+
 	// Close gives back what the provider obtained for itself, such as the token
 	// of a login. A credential the operator supplied is left alone. A provider
 	// may be used again after it.
 	Close(ctx context.Context) error
+}
+
+// Where is a KMS as its settings name it.
+type Where struct {
+	Address string // where it is asked, with what sets that apart from any other place
+	CAFile  string // the CA it is verified with; empty for the system's roots
+}
+
+// Settings are one KMS's settings, by the names its own clients use. Two at once
+// can be of two KMSs, so a provider takes these and never the environment itself.
+type Settings interface {
+	Get(name string) string
+	// Secret reads a credential by the caller's rule: from NAME_FILE. An unset one
+	// is "" and no error.
+	Secret(name string) (string, error)
 }
 
 // Inspector is a provider that can say what is wrong with a KMS key: that it

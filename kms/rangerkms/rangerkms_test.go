@@ -38,7 +38,7 @@ func TestLiveConformance(t *testing.T) {
 		t.Setenv("RANGER_KMS_CACERT", ca)
 		t.Setenv("RANGER_KMS_PRINCIPAL", principal+"@RANGER.TEST")
 		t.Setenv("RANGER_KMS_KEYTAB", filepath.Join(dir, principal+".keytab"))
-		p, err := New(nil)
+		p, err := New(kmstest.Secrets(nil))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -152,7 +152,7 @@ func TestSettings(t *testing.T) {
 			t.Setenv(k, v)
 		}
 		t.Setenv(c.name, c.value)
-		if _, err := New(nil); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := New(kmstest.Secrets(nil)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s=%q: err = %v, want %q", c.name, c.value, err, c.want)
 		}
 		t.Setenv(c.name, "")
@@ -161,7 +161,7 @@ func TestSettings(t *testing.T) {
 	t.Setenv("RANGER_KMS_URL", good["RANGER_KMS_URL"])
 	t.Setenv("RANGER_KMS_PRINCIPAL", "")
 	t.Setenv("RANGER_KMS_SIMPLE_USER", "keyring")
-	if _, err := New(nil); err == nil || !strings.Contains(err.Error(), "without proving it") {
+	if _, err := New(kmstest.Secrets(nil)); err == nil || !strings.Contains(err.Error(), "without proving it") {
 		t.Errorf("simple mode: err = %v", err)
 	}
 }
@@ -172,7 +172,7 @@ func simple(t *testing.T, url string) *Provider {
 	t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "1")
 	t.Setenv("RANGER_KMS_URL", url)
 	t.Setenv("RANGER_KMS_SIMPLE_USER", "keyring")
-	p, err := New(nil)
+	p, err := New(kmstest.Secrets(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
