@@ -174,15 +174,17 @@ func (e hexEnv) Lookup(name string) (string, bool) {
 	return e.Env.Lookup(n + hexTwin + secretenv.FileSuffix)
 }
 
-// keks collects the KEKs that open makes, by version.
-func keks(into map[int]*subjectkey.KEK, open kekOpener) kekOpener {
-	return func(name string, raw []byte, version int, label string) (*subjectkey.KEK, error) {
+// keksByVersion is kekSetFrom, keeping each KEK.
+func keksByVersion(env secretenv.Env, name, priorName string, version int, label string, open kekOpener) (map[int]*subjectkey.KEK, error) {
+	keks := map[int]*subjectkey.KEK{}
+	_, err := kekSetFrom(env, name, priorName, version, label, func(name string, raw []byte, version int, label string) (*subjectkey.KEK, error) {
 		k, err := open(name, raw, version, label)
 		if err == nil {
-			into[version] = k
+			keks[version] = k
 		}
 		return k, err
-	}
+	})
+	return keks, err
 }
 
 // matchHex proves that the wrapped KEKs of a kind are the hex ones: the same
@@ -192,11 +194,12 @@ func keks(into map[int]*subjectkey.KEK, open kekOpener) kekOpener {
 // It is what the hex files are destroyed on. That a daemon runs says what its
 // files held when it started, and not what they hold now.
 func matchHex(env secretenv.Env, name, priorName string, version int, label string, openKEK kekOpener) ([]int, error) {
-	sealed, plain := map[int]*subjectkey.KEK{}, map[int]*subjectkey.KEK{}
-	if _, err := kekSetFrom(env, name, priorName, version, label, keks(sealed, openKEK)); err != nil {
+	sealed, err := keksByVersion(env, name, priorName, version, label, openKEK)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := kekSetFrom(hexEnv{env}, name, priorName, version, label, keks(plain, parseKEK)); err != nil {
+	plain, err := keksByVersion(hexEnv{env}, name, priorName, version, label, parseKEK)
+	if err != nil {
 		return nil, fmt.Errorf("the hex %s KEKs: %w", label, err)
 	}
 	var versions []int
