@@ -214,5 +214,6 @@ rather than waiting without bound for a connection.
 - The security of PostgreSQL, its replication, and its backups, beyond the
   invariants the schema enforces.
 - Destruction of wrapped keys in backups and WAL. They age out on the estate's
-  backup-retention schedule, which is the estate's to set.
+  backup-retention schedule, which is the estate's to set. Until then a copy and
+  the KEK together open what it holds, also for a person erased since.
 - Hardware key custody. There is no HSM or cloud KMS backend.
