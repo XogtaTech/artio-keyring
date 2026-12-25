@@ -1188,3 +1188,64 @@ func TestCheckByKind(t *testing.T) {
 		t.Errorf("%q, %v", out, err)
 	}
 }
+
+// With the previous KMS retired, new keys do not name the move that left it any more. So
+// after a rotation, or once all are wrapped again, no key of the set does, and it is still
+// the same vault on the same KMS.
+func TestKeysChangeAfterARetirement(t *testing.T) {
+	for name, change := range map[string]func(*world, *approver) (string, error){
+		"rewrap": func(w *world, b *approver) (string, error) {
+			return PrepareRewrap(ctx, log, w.base, b.target.Custodian, "")
+		},
+		"the last old one goes": func(w *world, b *approver) (string, error) {
+			w.must2(PrepareAdd(ctx, log, w.base, Keys{{"op", 3}: key(4), {"res", 2}: key(5)}, b.target.Custodian, ""))
+			return PrepareRemove(ctx, log, w.base, []Key{{"op", 1}, {"op", 2}, {"res", 1}}, unused)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, a, b := installed(t)
+			w.must(PrepareSwitch(ctx, log, w.base, b.target, a.approve(w.request(Switch, b.target))))
+			w.must(PrepareRetire(ctx, log, w.base, a.approve(w.request(Retire, Target{}))))
+			dir, err := change(w, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Activate(w.base, dir); err != nil {
+				t.Fatal(err)
+			}
+			// And it can move on.
+			w.must(PrepareSwitch(ctx, log, w.base, a.target, b.approve(w.request(Switch, a.target))))
+		})
+	}
+	// With the previous KMS kept, a set whose keys do not name it is no change of this vault.
+	w, a, b := installed(t)
+	w.must(PrepareSwitch(ctx, log, w.base, b.target, a.approve(w.request(Switch, b.target))))
+	now, err := LoadActive(w.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := now.Current.with(ctx, log, plain(), plain(), b.target.Custodian, wrapped.Pins{Approver: mustPin(t, b)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(t.TempDir(), "next")
+	if err := d.write(next); err != nil {
+		t.Fatal(err)
+	}
+	set, err := Load(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := follows(now.Current, set, w.base); err == nil {
+		t.Error("a set that forgot the previous KMS was taken, and it was not retired")
+	}
+}
+
+func mustPin(t *testing.T, a *approver) string {
+	t.Helper()
+	pin, err := PinOf(a.target.Approver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pin
+}
