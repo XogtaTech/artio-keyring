@@ -314,10 +314,19 @@ Operational flags worth knowing:
 - **The mapped index** (`-build-index -index resolve.idx`, then `-index`) holds
   every live subject's wrapped DEK in 100-byte records. It is written 0600 and
   is to be handled like a backup.
-- **KEK rotation:** `artio-keyring rotation` shows coverage, and
-  `artio-keyring rotate -from N -authorization approved.json` runs it. The
-  rotation's approval is a merged pull request. Retire a prior KEK only when
-  `rotation` shows no row under it.
+- **KEK rotation:** `artio-keyring rotation` shows what is under each version of each KEK, and
+  `artio-keyring rotate -from N -authorization approved.json` moves the subjects' keys off the
+  operational one. The copies retained past an erasure are under the **restricted** KEK, which
+  rotates by itself: `rotate -kind restricted -from N`, with an approval of its own whose
+  `Vault` is `<vault>/restricted` (`/restricted` for a daemon, which has no name). The
+  approval is a merged pull request. Retire a prior KEK only when `rotation` shows no row
+  under that version **of that KEK**: an erased person's retained copy is opened by nothing
+  else.
+- **A KEK that is not there:** at every start the daemon looks for rows under a KEK it was not
+  given, and logs `kek check: MISSING` with the kind, the version and how many. It serves the
+  rest. `-check-keks` ends with an error for it, `-match-hex-keks` with status 3 when everything
+  that is here matches, `/readyz` has it under `warnings`, and
+  `artio_keyring_missing_kek_versions` counts such versions.
 
 ## Authorised reads
 

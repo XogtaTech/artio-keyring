@@ -1,12 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -24,12 +26,18 @@ type vault struct {
 	replies []reply
 	calls   int
 	batches []int
+	kinds   []string
+	places  []string
+	// coverage is what GET /v1/rotation says.
+	coverage string
 }
 
 type reply struct {
 	code      int
 	rewrapped int
 	remaining int
+	unopened  int
+	place     string
 	err       string
 }
 
@@ -38,12 +46,20 @@ func (v *vault) start() *client {
 		if got := r.Header.Get("x-restricted-capability"); got != "test-capability" {
 			v.t.Errorf("rotate reached the vault without the capability, header was %q", got)
 		}
+		if r.Method == http.MethodGet {
+			w.Header().Set("content-type", "application/json")
+			_ = json.NewEncoder(w).Encode(json.RawMessage(cmp.Or(v.coverage, "{}")))
+			return
+		}
 		var in struct {
-			From  int `json:"from"`
-			Batch int `json:"batch"`
+			Kind  string `json:"kind"`
+			From  int    `json:"from"`
+			Batch int    `json:"batch"`
+			Place string `json:"place"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
-		v.batches = append(v.batches, in.Batch)
+		v.batches, v.kinds = append(v.batches, in.Batch), append(v.kinds, in.Kind)
+		v.places = append(v.places, in.Place)
 
 		if v.calls >= len(v.replies) {
 			v.t.Errorf("the command made call %d with only %d scripted; it is looping",
@@ -60,6 +76,8 @@ func (v *vault) start() *client {
 			"remaining": next.remaining,
 			"from":      in.From,
 			"error":     next.err,
+			"unopened":  next.unopened,
+			"place":     next.place,
 		})
 	}))
 	v.t.Cleanup(srv.Close)
@@ -275,5 +293,76 @@ func TestRotateRefusesAMisspeltAuthorization(t *testing.T) {
 	}
 	if v.calls != 0 {
 		t.Errorf("sent a misspelt authorization to the vault %d times, want 0", v.calls)
+	}
+}
+
+// said runs a command and returns what it printed.
+func said(t *testing.T, f func() int) (out string, code int) {
+	t.Helper()
+	saved := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	code = f()
+	os.Stdout = saved
+	_ = w.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b), code
+}
+
+const copiesLeft = `{"current_version":2,"unwrappable_versions":[1,2],"keys_by_version":{"2":40},
+	"restricted":{"current_version":2,"unwrappable_versions":[1,2],"keys_by_version":{"1":13}}}`
+
+// Whoever reads that a version is finished with may hold both KEKs by that number.
+func TestARotationSaysWhatTheOtherKEKStillHolds(t *testing.T) {
+	for what, c := range map[string]struct{ coverage, want, never string }{
+		"copies left":      {copiesLeft, "KEEP the restricted KEK version 1: 13 retained copies", ""},
+		"nothing left":     {strings.Replace(copiesLeft, `{"1":13}`, `{"2":13}`, 1), "the operational KEK version 1", "KEEP"},
+		"an older vault":   {`{"current_version":2}`, "KEEP every version of the restricted KEK", ""},
+		"no vault answers": {"no JSON", "KEEP every version of the restricted KEK", ""},
+	} {
+		v := &vault{t: t, coverage: c.coverage, replies: []reply{{code: 200, rewrapped: 40}}}
+		client, file := v.start(), authFile(t)
+		out, code := said(t, func() int { return cmdRotate(client, []string{"-from", "1", "-authorization", file}) })
+		if code != 0 || !strings.Contains(out, c.want) || (c.never != "" && strings.Contains(out, c.never)) {
+			t.Errorf("%s: %d, %s", what, code, out)
+		}
+		if v.kinds[0] != "" { // an older vault refuses a field that it does not know
+			t.Errorf("%s: the request names the kind %q", what, v.kinds[0])
+		}
+	}
+	v := &vault{t: t, coverage: copiesLeft, replies: []reply{{code: 200, rewrapped: 13}}}
+	client, file := v.start(), authFile(t)
+	out, code := said(t, func() int {
+		return cmdRotate(client, []string{"-kind", "restricted", "-from", "1", "-authorization", file})
+	})
+	if code != 0 || v.kinds[0] != "restricted" || !strings.Contains(out, "no row is under the restricted KEK version 1") || strings.Contains(out, "KEEP") {
+		t.Errorf("the restricted kind: %d, %v, %s", code, v.kinds, out)
+	}
+	if out, _ := said(t, func() int { return cmdRotation(client, nil) }); !strings.Contains(out, "13 retained copies  (awaiting rotation)") {
+		t.Errorf("the coverage does not have the copies: %s", out)
+	}
+	// Two that do not open: the rest is moved, and nothing says that the KEK can go.
+	for _, kind := range []string{operational, restricted} {
+		v = &vault{t: t, coverage: copiesLeft, replies: []reply{{code: 200, remaining: 32, unopened: 2, place: "p1"}, // damaged ones in front
+			{code: 200, rewrapped: 20, remaining: 12, unopened: 2, place: "p2"},
+			{code: http.StatusUnprocessableEntity, rewrapped: 10, remaining: 2, unopened: 2, err: "2 of them do not open"}}}
+		client = v.start()
+		stderr := quiet(t)
+		out, code = said(t, func() int {
+			return cmdRotate(client, []string{"-kind", kind, "-from", "1", "-authorization", file})
+		})
+		if all := out + stderr(); code != 1 || strings.Contains(all, "can be retired") || !strings.Contains(all, "10 keys (30 total)") ||
+			!strings.Contains(all, "KEEP the "+kind+" KEK version 1") || !slices.Equal(v.places, []string{"", "p1", "p2"}) {
+			t.Errorf("%s rows that do not open: %d, %s", kind, code, all)
+		}
+	}
+	if code := cmdRotate(client, []string{"-kind", "both", "-from", "1", "-authorization", file}); code != 2 {
+		t.Errorf("a kind that there is not: %d", code)
 	}
 }

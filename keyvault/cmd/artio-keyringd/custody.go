@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/xogtatech/artio-keyring/core/hygiene"
 	"github.com/xogtatech/artio-keyring/core/secretenv"
@@ -104,6 +105,51 @@ func refuseHexBesideSet(env secretenv.Env) error {
 		return fmt.Errorf("%s is set beside -kek-set: this vault's KEKs come from one or the other", name)
 	}
 	return nil
+}
+
+// missingKEKTimeout is how long to look for rows whose KEK is not here: a start does not wait
+// for a count, and whoever asks for this alone does.
+func missingKEKTimeout(asked bool) time.Duration {
+	if asked {
+		return 2 * time.Minute
+	}
+	return 2 * time.Second
+}
+
+// reportMissingKEKs says loudly which KEKs rows need and this vault was not given, and
+// returns that as an error for whoever asked.
+func reportMissingKEKs(missing []pgstore.MissingKEK, unknown []string, onSet bool) error {
+	var lacks []string
+	for _, m := range missing {
+		rows := "rows"
+		if m.Rows > 0 {
+			rows = fmt.Sprintf("%d rows", m.Rows)
+		}
+		what, name := "the values of those subjects cannot be opened", OperationalPriorKEKEnv
+		if m.Kind == restricted {
+			what, name = "those retained copies cannot be opened, by an investigation or at all", RestrictedPriorKEKEnv
+		}
+		how := fmt.Sprintf("If that KEK still exists somewhere, add it as %d:<KEK> to the file that %s%s names, and start the vault again",
+			m.Version, name, secretenv.FileSuffix)
+		if onSet {
+			how = "If that KEK still exists somewhere, keep it: a key set takes no KEK from outside. Going back to the hex files, " +
+				"adding it there as a prior one and moving again does it, for as long as those files exist"
+		}
+		logger.Error("kek check: MISSING, rows are recorded under a KEK that this vault was not given: "+what+". "+how,
+			"kind", m.Kind, "version", m.Version, "rows", m.Rows)
+		lacks = append(lacks, fmt.Sprintf("%s under the %s KEK version %d", rows, m.Kind, m.Version))
+	}
+	for _, kind := range unknown {
+		logger.Warn("kek check: NOT CHECKED, whether a row is under a KEK that is not here could not be read in time", "kind", kind)
+	}
+	var errs []error
+	if len(lacks) > 0 {
+		errs = append(errs, fmt.Errorf("this vault was not given every KEK that its rows need: %s", strings.Join(lacks, "; ")))
+	}
+	if len(unknown) > 0 {
+		errs = append(errs, fmt.Errorf("it is NOT KNOWN whether rows need a KEK that is not here, which could not be read in time: %s", strings.Join(unknown, ", ")))
+	}
+	return errors.Join(errs...)
 }
 
 // reportKEKChecks says what is known of each KEK, by kind and version. A hex

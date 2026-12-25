@@ -56,6 +56,37 @@ The operational commitment: a retirable version is removed from
 restore older than thirty days past the rotation that followed it, because the
 ciphertext that comes back has no loadable key.
 
+## Since: the restricted KEK is not the operational one
+
+All of this is about the **operational** KEK. Copies retained past an erasure are under the
+restricted KEK, and the statement that "nothing records version N any more" was made of the
+operational one alone, without saying so. Whoever then destroyed both KEKs by that number lost
+every retained copy. So:
+
+- What can be retired is said of each kind. `retirable_kek_versions` leaves out a number under
+  which there is a retained copy, and `retirable_restricted_kek_versions` is the restricted
+  KEK's own.
+- Retained copies have a rotation of their own (`rotate -kind restricted`), or a restricted KEK
+  could not go while a hold exists. A copy keeps its class, expiry and owner.
+- A key or a copy that does not open stays under its version and is counted there; it holds up
+  no other.
+- `rotation_event` has no column for the kind. The approval at `merge_commit` names
+  `<vault>/restricted`, and the log has the kind.
+- Dropping an old restricted KEK does nothing for erasure in a restored database: what a
+  retained copy keeps is kept on purpose, until it is purged.
+
+A vault that already lost such a KEK starts, says at every start what it lacks, and can move to
+a KMS. The hex files stay then: `-match-hex-keks` ends with 3, for "what is here matches, and
+rows need a KEK that is not here", as a KEK that is found later can be added to the hex files
+and not to a key set. Open, for a later release:
+
+- **An acknowledgement of the loss**, for example `-accept-lost restricted.1=2`: this version,
+  this many rows, with an approval of its own, written into the database. It quiets the message
+  about those rows and no other one, and lets the hex files go. Purging the copies is not a way
+  to it: that destroys the evidence that they were kept, and they open again if the KEK is found.
+- **A command that adds a KEK that was found to a key set**, proved by the rows under it before
+  it is taken.
+
 ## Consequences
 
 Erasure durability is a property of key lifetime, not of database retention,

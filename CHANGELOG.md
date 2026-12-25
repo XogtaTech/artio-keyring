@@ -4,6 +4,26 @@ Earlier releases are described on the GitHub releases page.
 
 ## v1.7.0 (unreleased)
 
+### Fixed
+- **`rotate` said that a KEK could be retired while retained copies were under it.** It moved and
+  counted the subjects' keys, which are under the operational KEK, and never looked at the copies
+  retained past an erasure, which are under the restricted one. Whoever destroyed both old KEKs
+  on that word could open no retained copy again. **If you rotated both KEKs with an earlier
+  release, keep every version of the restricted one until `artio-keyring rotation` shows no
+  retained copy under it.** `rotate` and `rotation` now speak of each KEK by itself, and
+  `rotate -kind restricted` moves the copies, with an approval of its own.
+- One key that did not open ended its batch of a rotation, and every later run met it again, with
+  the answer of a refused approval. It is left, counted and named in the daemon's log; the others
+  move, and the answer is 422. A call ends after 20,000 rows looked at and not moved, and gives
+  a `place` for the next one, so that many of them keep no other row from being reached.
+- `rotate -from` a version that the vault does not hold is refused as that.
+- The health answer's `retirable_kek_versions` names no version under which there is a retained
+  copy. `retirable_restricted_kek_versions` is new.
+- A vault that lacks a KEK which rows are under says so at every start, in its health answer and
+  as a metric, and `-check-keks` ends with an error. Until now only a KEK newer than the current
+  one was missed. `-match-hex-keks` ends with 3 when what is here matches and rows need a KEK
+  that is not: keep the hex files then.
+
 ### Added
 - KEKs can be kept in a KMS: HashiCorp Vault Transit, Ranger KMS (with Kerberos) or AWS
   KMS. The vault then runs on a key set, `-kek-set`, a directory of ciphertext that needs

@@ -16,6 +16,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -121,6 +122,8 @@ type server struct {
 	detLimit        *callerLimiter
 
 	reveal *reveal.Policy
+
+	places places
 }
 
 // DefaultQueueWait is how long a request waits for an in-flight slot.
@@ -231,6 +234,41 @@ func Routes(o Options) http.Handler {
 		Tracer:    o.Tracer,
 		RequestID: true,
 	})
+}
+
+// WatchKEKs keeps the metric of the KEKs that rows need and this vault was not given, until
+// ctx ends. It reads the snapshot that the coverage loop keeps, and no table.
+func WatchKEKs(ctx context.Context, store *pgstore.Store, reg *metrics.Registry) {
+	missing := reg.NewGauge("artio_keyring_missing_kek_versions",
+		"KEK versions that rows are recorded under and that this vault was not given.", "kind")
+	look := func() {
+		c, err := store.CachedCoverage(ctx)
+		if err != nil {
+			return
+		}
+		lacks := 0
+		for v := range c.Versions {
+			if !slices.Contains(store.UnwrappableVersions(), v) {
+				lacks++
+			}
+		}
+		missing.With(pgstore.KindOperational).Set(float64(lacks))
+		if store.HoldsRestrictedKEK() && c.Retained != nil {
+			missing.With(pgstore.KindRestricted).Set(float64(len(store.UnopenableRestrictedFrom(c))))
+		}
+	}
+	go func() {
+		t := time.NewTicker(15 * time.Second)
+		defer t.Stop()
+		for {
+			look()
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
 }
 
 // Readiness returns the component checks for the admin listener. The

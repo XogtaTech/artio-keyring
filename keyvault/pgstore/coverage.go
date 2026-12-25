@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Readiness probes run every few seconds on every box, and used to call
@@ -36,10 +39,47 @@ func (s *Store) Ping(ctx context.Context) error {
 type CoverageSnapshot struct {
 	Versions map[int]bool
 	At       time.Time
+	// Retained is the versions of the restricted KEK that retained copies sit under. Nil
+	// while it was not read: not yet, or by a vault without that KEK, which does not ask. That table has no index
+	// by version, so it is read less often.
+	Retained   map[int]bool
+	retainedAt time.Time
 }
 
 // Has reports whether any live key is sealed under the version.
 func (c CoverageSnapshot) Has(version int) bool { return c.Versions[version] }
+
+// RetirableRestrictedFrom is the prior versions of the restricted KEK that no retained copy
+// is under, according to a snapshot.
+func (s *Store) RetirableRestrictedFrom(c CoverageSnapshot) []int {
+	if s.restricted == nil || c.Retained == nil {
+		return nil
+	}
+	var out []int
+	for _, v := range s.restricted.Versions() {
+		if v != s.restricted.Version() && !c.Retained[v] {
+			out = append(out, v)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
+// UnopenableRestrictedFrom is the versions of the restricted KEK that retained copies are
+// under and that this vault does not have.
+func (s *Store) UnopenableRestrictedFrom(c CoverageSnapshot) []int {
+	if s.restricted == nil {
+		return nil
+	}
+	var out []int
+	for v := range c.Retained {
+		if !slices.Contains(s.restricted.Versions(), v) {
+			out = append(out, v)
+		}
+	}
+	sort.Ints(out)
+	return out
+}
 
 // RetirableFrom is the prior versions the vault holds that nothing live is
 // sealed under, according to a snapshot; see RetirableKEKVersions.
@@ -91,6 +131,23 @@ func (s *Store) coverageVersions(ctx context.Context) (map[int]bool, error) {
 	return out, rows.Err()
 }
 
+// retainedVersions lists the versions of the restricted KEK that retained copies sit under.
+func (s *Store) retainedVersions(ctx context.Context) (map[int]bool, error) {
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT dek_version FROM retained_copy`)
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: reading the coverage of retained copies: %w", err)
+	}
+	versions, err := pgx.CollectRows(rows, pgx.RowTo[int])
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: reading the coverage of retained copies: %w", err)
+	}
+	out := map[int]bool{}
+	for _, v := range versions {
+		out[v] = true
+	}
+	return out, nil
+}
+
 // coverageCache holds the latest snapshot.
 type coverageCache struct {
 	refresh sync.Mutex // one read at a time
@@ -108,6 +165,8 @@ type coverageCache struct {
 const (
 	defaultCoverageEvery   = 60 * time.Second
 	defaultCoverageTimeout = 10 * time.Minute
+	// How old what is known of the retained copies may be, which takes reading them all.
+	retainedCoverageEvery = 15 * time.Minute
 )
 
 // RefreshCoverage reads the snapshot now, on its own timeout rather than the
@@ -127,13 +186,26 @@ func (s *Store) RefreshCoverage(ctx context.Context) error {
 	defer cancel()
 	c.reads.Add(1)
 	versions, err := s.coverageVersions(ctx)
+	c.mu.RLock()
+	next := CoverageSnapshot{Versions: versions, At: time.Now(), Retained: c.snap.Retained, retainedAt: c.snap.retainedAt}
+	c.mu.RUnlock()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if err != nil {
 		c.err = err
+		c.mu.Unlock()
 		return err
 	}
-	c.snap, c.have, c.err = CoverageSnapshot{Versions: versions, At: time.Now()}, true, nil
+	c.snap, c.have, c.err = next, true, nil
+	c.mu.Unlock()
+	// The vault serves on the part above, so it does not wait for this one, nor for one that
+	// fails: what is known of the copies stays as it was, and it is asked again next time.
+	if s.restricted != nil && time.Since(next.retainedAt) > retainedCoverageEvery {
+		if retained, err := s.retainedVersions(ctx); err == nil {
+			c.mu.Lock()
+			c.snap.Retained, c.snap.retainedAt = retained, time.Now()
+			c.mu.Unlock()
+		}
+	}
 	return nil
 }
 

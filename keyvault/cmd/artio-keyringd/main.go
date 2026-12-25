@@ -154,6 +154,12 @@ func deterministicMode(disabled bool, rate float64) string {
 	return "unlimited"
 }
 
+// exitLacksKEK is how -match-hex-keks ends when every KEK that is here matches its twin, and
+// rows need one that is not here, or it could not be read whether they do. Making a key set of
+// what there is does no harm then. Destroying the hex files does: a KEK that is found later can
+// be added to those, and not to a key set.
+const exitLacksKEK = 3
+
 func main() {
 	hangup := catchHangup()
 	if len(os.Args) > 1 && os.Args[1] == "key-set" {
@@ -373,8 +379,20 @@ func main() {
 			return store.CheckKEKsWithin(ctx, 2*time.Minute)
 		}
 	}
+	var lacks error
 	checks, err := checkKEKs(ctx)
 	reportKEKChecks(checks)
+	// Not a reason to end a start: whatever is lost is lost already, and the rest is served.
+	// Where somebody asks whether the KEKs are all here, it is the answer.
+	if err == nil {
+		var missing []pgstore.MissingKEK
+		var unknown []string
+		if missing, unknown, err = store.MissingKEKs(ctx, missingKEKTimeout(*checkOnly || *matchHexFlag)); err == nil {
+			if lacks = reportMissingKEKs(missing, unknown, *kekSetDir != ""); *checkOnly {
+				err = lacks
+			}
+		}
+	}
 	if *checkOnly && err == nil {
 		fmt.Printf("opened: the operational KEK versions %v", op.Versions())
 		if res != nil {
@@ -394,6 +412,10 @@ func main() {
 		fatalf("%v", err)
 	}
 	if *matchHexFlag {
+		if lacks != nil {
+			fmt.Fprintf(os.Stderr, "the KEKs that are here match. %v\n", lacks)
+			os.Exit(exitLacksKEK)
+		}
 		return
 	}
 
@@ -524,6 +546,7 @@ func main() {
 	// The KEK-coverage readiness check reads this snapshot rather than scanning
 	// the subject table on every probe.
 	store.StartCoverageRefresh(ctx, 60*time.Second, 10*time.Minute)
+	api.WatchKEKs(ctx, store, rt.Metrics)
 	rt.Ready = api.Readiness(store)
 	if err := rt.ServeAdmin(); err != nil {
 		fatalf("admin listener: %v", err)
