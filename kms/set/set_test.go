@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"os"
@@ -144,7 +145,7 @@ func (w *world) must(dir string, err error) {
 	if err := Activate(w.base, dir); err != nil {
 		w.t.Fatal(err)
 	}
-	if err := Tidy(log, w.base); err != nil {
+	if err := Tidy(log, w.base, unneeded); err != nil {
 		w.t.Fatal(err)
 	}
 }
@@ -482,7 +483,7 @@ func TestActivateTakesOnlyWhatComesFromTheSetInUse(t *testing.T) {
 	if err := Activate(w.base, dir); err == nil {
 		t.Error("a set of another KMS without an approval was taken")
 	}
-	if err := Tidy(log, w.base); err != nil {
+	if err := Tidy(log, w.base, unneeded); err != nil {
 		t.Fatal(err)
 	}
 	if left, _ := filepath.Glob(filepath.Join(w.base, "set-*")); len(left) != 1 {
@@ -820,7 +821,7 @@ func TestAnOlderChangeDoesNotUndoANewerOne(t *testing.T) {
 			}
 		}
 	}
-	if err := Tidy(log, w.base); err != nil {
+	if err := Tidy(log, w.base, unneeded); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(w.base, in, "current", "op.3")); err != nil {
@@ -834,7 +835,7 @@ func TestTheLeftoversOfAKilledRotationGo(t *testing.T) {
 	if err := os.Mkdir(d, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := Tidy(log, w.base); err != nil {
+	if err := Tidy(log, w.base, unneeded); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(d); err == nil {
@@ -988,5 +989,191 @@ func TestAnApprovalHasOneSpelling(t *testing.T) {
 		if _, err := PinOf(other); err == nil && strings.TrimSpace(other) != proof {
 			t.Errorf("an approver by %q", other)
 		}
+	}
+}
+
+// linked is the directory in use.
+func (w *world) linked() string { l, _ := os.Readlink(filepath.Join(w.base, link)); return l }
+
+func unneeded(Key) (bool, error) { return false, nil }
+
+// run is the command of a vault whose database keeps a record of its versions.
+func (w *world) run(c Command, args ...string) (string, error) {
+	w.t.Helper()
+	var out bytes.Buffer
+	c.Program, c.Kinds, c.Log, c.Stdout, c.Stderr = "x", []string{"op", "res"}, log, &out, io.Discard
+	err := c.Run(ctx, append([]string{args[0], "-base", w.base}, args[1:]...))
+	return strings.TrimSpace(out.String()), err
+}
+
+// A number names one key for ever, also when the set is an older one that was put back.
+func TestANumberIsNotUsedAgain(t *testing.T) {
+	w, a, _ := installed(t)
+	known := 0
+	c := Command{New: func(string) ([]byte, error) { return key(9), nil }, Highest: func(context.Context, string) (int, error) { return known, nil }}
+	add := func() Key {
+		t.Helper()
+		dir, err := w.run(c, "add", "-kind", "op", "-custodian", a.target.Custodian)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := Load(filepath.Join(dir, "current"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		names, err := s.Names("op")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return names[len(names)-1]
+	}
+	if n := add(); n.Version != 3 {
+		t.Errorf("made %s", n)
+	}
+	known = 7
+	if n := add(); n.Version != 8 {
+		t.Errorf("made %s, and the database knows of op.7", n)
+	}
+	c.Highest = func(context.Context, string) (int, error) { return 0, errors.New("no database") }
+	if _, err := w.run(c, "add", "-kind", "op", "-custodian", a.target.Custodian); err == nil {
+		t.Error("made a key and did not know which numbers were used")
+	}
+	// Removed ones count too.
+	c.Highest = nil
+	c.Disposable = func(context.Context, Key) (bool, error) { return true, nil }
+	c.Needed = unused
+	dir, err := w.run(c, "remove", "-key", "op.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.run(c, "activate", "-prepared", dir); err != nil {
+		t.Fatal(err)
+	}
+	if n := add(); n.Version != 3 {
+		t.Errorf("made %s, and op.2 was removed", n)
+	}
+}
+
+// The newest goes only if it was never in use, and never the last of its kind.
+func TestTheNewestIsRemovedOnlyIfItWasNeverUsed(t *testing.T) {
+	w, _, _ := installed(t)
+	c := Command{Needed: unused}
+	if _, err := w.run(c, "remove", "-key", "op.2"); err == nil {
+		t.Error("removed the newest")
+	}
+	never := false
+	c.Disposable = func(_ context.Context, n Key) (bool, error) { return never, nil }
+	if _, err := w.run(c, "remove", "-key", "op.2"); err == nil {
+		t.Error("removed the newest, which was in use")
+	}
+	never = true
+	if _, err := w.run(c, "remove", "-key", "op.2", "-key", "op.1"); err == nil {
+		t.Error("removed every op")
+	}
+	if _, err := w.run(c, "remove", "-key", "res.1"); err == nil {
+		t.Error("removed the only res")
+	}
+	if _, err := w.run(c, "remove", "-key", "op.2"); err != nil {
+		t.Error(err)
+	}
+}
+
+// Whoever keeps the record is told before the link moves, and can stop it.
+func TestActivatingIsAskedFirst(t *testing.T) {
+	w, a, b := installed(t)
+	var said []string
+	var refuse error
+	c := Command{New: func(string) ([]byte, error) { return key(9), nil }, Needed: unused,
+		Activating: func(_ context.Context, vault string, added Keys, removed []Key) error {
+			said = append(said, fmt.Sprint(vault == vaultID, added.names(), stringsOf(removed)))
+			for n, k := range added {
+				if n.Version == 3 && !bytes.Equal(k, key(9)) {
+					t.Errorf("%s is another key", n)
+				}
+			}
+			return refuse
+		}}
+	dir, err := w.run(c, "add", "-kind", "op", "-custodian", a.target.Custodian)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := w.linked()
+	refuse = errors.New("no database")
+	if _, err := w.run(c, "activate", "-prepared", dir); err == nil || w.linked() != before {
+		t.Errorf("err = %v, and the vault is at %s", err, w.linked())
+	}
+	refuse = nil
+	if _, err := w.run(c, "activate", "-prepared", dir); err != nil {
+		t.Fatal(err)
+	}
+	if dir, err = w.run(c, "remove", "-key", "op.1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.run(c, "activate", "-prepared", dir); err != nil {
+		t.Fatal(err)
+	}
+	if want := "[true [op.3] []|true [op.3] []|true [] [op.1]]"; strings.Join(strings.Fields(fmt.Sprint("[", strings.Join(said, "|"), "]")), " ") != strings.Join(strings.Fields(want), " ") {
+		t.Errorf("told %q", said)
+	}
+	// A move changes no key.
+	said = nil
+	w.must(PrepareSwitch(ctx, log, w.base, b.target, a.approve(w.request(Switch, b.target))))
+	if len(said) != 0 {
+		t.Errorf("told %q of a move", said)
+	}
+}
+
+// A replaced set with a removed key stays for as long as something may need that key.
+func TestTidyAsksAgain(t *testing.T) {
+	w, _, _ := installed(t)
+	old := w.linked()
+	c := Command{Needed: unused}
+	dir, err := w.run(c, "remove", "-key", "op.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.run(c, "activate", "-prepared", dir); err != nil {
+		t.Fatal(err)
+	}
+	there := func() bool { _, err := os.Stat(filepath.Join(w.base, old)); return err == nil }
+	for _, c.StillNeeded = range []func(context.Context, Key) (bool, error){
+		func(context.Context, Key) (bool, error) { return true, nil },
+		func(context.Context, Key) (bool, error) { return false, errors.New("no database") },
+	} {
+		if _, err := w.run(c, "tidy"); err != nil || !there() {
+			t.Fatalf("err = %v, still there: %v", err, there())
+		}
+	}
+	c.StillNeeded = func(context.Context, Key) (bool, error) { return false, nil }
+	if _, err := w.run(c, "tidy"); err != nil || there() {
+		t.Errorf("err = %v, still there: %v", err, there())
+	}
+}
+
+func TestNoMoveWhileAPlainCopyMayBeThere(t *testing.T) {
+	w, _, b := installed(t)
+	args := []string{"request-switch", "-kms", b.target.KMS, "-identity", b.target.Identity, "-custodian", b.target.Custodian, "-approver", b.target.Approver}
+	for kind, name := range b.target.Keys {
+		args = append(args, "-kms-key", kind+"="+name)
+	}
+	c := Command{PlainIs: "a safe"}
+	if _, err := w.run(c, args...); err == nil || !strings.Contains(err.Error(), "a safe") {
+		t.Errorf("err = %v", err)
+	}
+	for range 2 {
+		if _, err := w.run(c, "forgotten"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.run(c, args...); err != nil {
+		t.Error(err)
+	}
+}
+
+// check by kind needs that kind's identity alone.
+func TestCheckByKind(t *testing.T) {
+	w, _, _ := installed(t)
+	if out, err := w.run(Command{}, "check", "-kind", "op"); err != nil || strings.Contains(out, "res.1") || !strings.Contains(out, "op.1") {
+		t.Errorf("%q, %v", out, err)
 	}
 }

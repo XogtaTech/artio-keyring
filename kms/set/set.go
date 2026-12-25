@@ -96,12 +96,13 @@ var records = []string{approvalFile, retirementFile, abandonedFile, removedFile}
 
 // names in a base directory, and in each <name>.
 const (
-	link        = "active"
-	requestFile = "request"
-	lockFile    = ".lock"
-	fromFile    = "from" // the state of the vault that <name> was built from
-	usedFile    = "used" // <name> has been in use, so rows may need its keys
-	staging     = ".previous-"
+	link          = "active"
+	requestFile   = "request"
+	forgottenFile = "forgotten" // the keys' other copy, outside any KMS, was destroyed
+	lockFile      = ".lock"
+	fromFile      = "from" // the state of the vault that <name> was built from
+	usedFile      = "used" // <name> has been in use, so rows may need its keys
+	staging       = ".previous-"
 )
 
 // lock takes the base for one command. What a command read is then still so when it
@@ -538,7 +539,7 @@ func flip(base, dir string) error {
 // tidy removes the directories the link does not name: what a change that broke off
 // left, and what one that finished replaced. One that was in use and has a version that
 // the vault has no more stays: rows can be under it.
-func tidy(log *slog.Logger, base string) error {
+func tidy(log *slog.Logger, base string, needed func(Key) (bool, error)) error {
 	inUse, err := os.Readlink(filepath.Join(base, link))
 	if err != nil {
 		return err
@@ -551,11 +552,11 @@ func tidy(log *slog.Logger, base string) error {
 	if err != nil {
 		return err
 	}
-	known, err := cur.lines(removedFile)
+	removed, err := cur.lines(removedFile)
 	if err != nil {
 		return err
 	}
-	known = append(known, stringsOf(names)...)
+	known := append(stringsOf(names), removed...)
 	entries, err := os.ReadDir(base)
 	if err != nil {
 		return err
@@ -570,12 +571,37 @@ func tidy(log *slog.Logger, base string) error {
 				log.Warn("this earlier key set has a version that the vault's set does not, and stays", "directory", dir, "version", only)
 				continue
 			}
+			if n, why := neededIn(dir, removed, needed); n != "" {
+				log.Warn("this earlier key set has a version that was removed and is needed, or may be, and stays", "directory", dir, "version", n, "why", why)
+				continue
+			}
 		}
 		if err := os.RemoveAll(dir); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// neededIn names a key of an earlier set that was removed since and that needed does not
+// give free.
+func neededIn(dir string, removed []string, needed func(Key) (bool, error)) (name, why string) {
+	for _, name := range removed {
+		m := keyFile.FindStringSubmatch(name)
+		if _, err := os.Stat(filepath.Join(dir, "current", name)); err != nil || m == nil {
+			continue
+		}
+		v, err := strconv.Atoi(m[2])
+		if err != nil {
+			return name, err.Error()
+		}
+		if in, err := needed(Key{m[1], v}); err != nil {
+			return name, err.Error()
+		} else if in {
+			return name, "rows need it"
+		}
+	}
+	return "", ""
 }
 
 // onlyIn names a key of an earlier set that is not among known.

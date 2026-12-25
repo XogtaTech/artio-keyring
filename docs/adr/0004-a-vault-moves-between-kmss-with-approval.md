@@ -133,6 +133,21 @@ vault's own identity and compares it. `activate` is where a change happens.
 
 There is no command from a KMS to hex files.
 
+### A vault whose database keeps a record of its key versions
+
+Artio Custody is one. It uses the same package and gives its command more to ask
+(`set.Command`; the Keyring sets none of these, and its command does what the table says):
+
+- `add` makes a version above every one the set has, had, or that the database knows of. An
+  older set that was put back would else give a used number to another key.
+- `activate` tells the database first which keys come and which go, and stops if it objects.
+- `remove` takes the newest version as well, if the database says that it was never in use.
+  The last key of a kind stays.
+- `tidy` asks again before the last set with a removed key goes.
+- No move to another KMS begins while the keys have another copy outside any KMS, which no
+  approver is asked for. `forgotten` records that it was destroyed.
+- `check -kind` opens one kind of key, where each service has a login for its own.
+
 ## What it does not do
 
 It is a rule of Artio's programs. The vault's identity with its set opens the KEKs, also

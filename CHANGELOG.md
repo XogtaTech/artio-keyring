@@ -25,6 +25,11 @@ Earlier releases are described on the GitHub releases page.
   KMS, needs a signature by the approver of the KMS it leaves, whose key is on no vault
   host. While the previous KMS is kept a new KEK is wrapped under both, or not made
   ([ADR 0004](docs/adr/0004-a-vault-moves-between-kmss-with-approval.md)).
+- Module `kms/set` serves a vault whose database keeps a record of its key versions, as
+  Artio Custody's does: a number is never used for a second key, and the database is asked
+  again when a prepared set is put in use and before an earlier one is deleted. A start
+  follows the link to the set in use once, so a change in between cannot give it half of
+  each. Nothing changes for the Keyring's own commands.
 - Two more KMSs, `gcp-kms` and `azure-keyvault`: the KEKs in Google Cloud KMS, or in
   Azure Key Vault or Managed HSM, with the platform's own identity, workload
   identity federation, or a credential file. The settings and the exact rights of

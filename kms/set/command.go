@@ -32,6 +32,25 @@ type Command struct {
 	New func(kind string) ([]byte, error)
 	// Needed asks the vault's database whether a row still needs a key.
 	Needed func(ctx context.Context, n Key, key []byte) (bool, error)
+	// The rest is for a vault whose database keeps its own record of the versions there
+	// were; each may be nil.
+	//
+	// Highest is the highest version of a kind that the database knows of, or zero. A new
+	// key gets a number above it, though the set may be an older one that was put back.
+	Highest func(ctx context.Context, kind string) (int, error)
+	// Disposable is whether a version was never in use, so that it may be removed though
+	// it is the newest.
+	Disposable func(ctx context.Context, n Key) (bool, error)
+	// Activating is called before the link moves, with the keys that are new to the vault
+	// and the names of those that go. An error leaves the vault as it is. It may be called
+	// again for the same keys: a kill can come between it and the link.
+	Activating func(ctx context.Context, vault string, added Keys, removed []Key) error
+	// StillNeeded is asked by tidy, which opens no key, before the last set that has a
+	// removed one goes: a row can have come back under it since.
+	StillNeeded func(ctx context.Context, n Key) (bool, error)
+	// PlainIs names what else has the vault's keys, outside any KMS, until "forgotten" is
+	// recorded. Until then no move to another KMS is taken up: that copy needs no approver.
+	PlainIs string
 	// Flags adds the program's own, and Before runs once they are read.
 	Flags  func(*flag.FlagSet)
 	Before func() error
@@ -60,8 +79,9 @@ On the vault host, with -base:
   remove            prepare the sets without each -key, <kind>.<version>, that no row needs
   identity          prepare a renewed -identity, for the previous KMS with -previous
   activate          put -prepared in use
+  forgotten         record that the keys' other copy, outside any KMS, was destroyed
   tidy              remove what changes left behind
-  check             open every key, through the previous KMS as well
+  check             open every key, or those of each -kind, through the previous KMS as well
   status            what there is, without asking a KMS
   digest            one line that changes with any file of the active sets
 
@@ -156,9 +176,15 @@ func (c Command) Run(ctx context.Context, args []string) error {
 		}
 		defer keys.Clear()
 		return prepare(Init(ctx, c.Log, *base, vault, keys, to))
+	case "forgotten":
+		return Forgotten(*base)
 	case "request-switch":
 		if err := target(); err != nil {
 			return err
+		}
+		if _, err := os.Stat(filepath.Join(*base, forgottenFile)); err != nil && c.PlainIs != "" {
+			return fmt.Errorf("the vault's keys may still be in %s, where no approver is asked for them. Destroy that copy, record it with "+
+				"%s forgotten, and then move", c.PlainIs, c.Program)
 		}
 		return c.show(Request(ctx, c.Log, *base, Switch, to, *valid))
 	case "request-retire":
@@ -178,7 +204,7 @@ func (c Command) Run(ctx context.Context, args []string) error {
 	case "back":
 		return prepare(PrepareBack(ctx, c.Log, *base))
 	case "add":
-		add, err := c.fresh(*base, kinds)
+		add, err := c.fresh(ctx, *base, kinds)
 		if err != nil {
 			return err
 		}
@@ -190,15 +216,20 @@ func (c Command) Run(ctx context.Context, args []string) error {
 		if len(remove) == 0 {
 			return errors.New("-key is needed")
 		}
-		return prepare(PrepareRemove(ctx, c.Log, *base, remove, c.Needed))
+		return prepare(prepareRemove(ctx, c.Log, *base, remove, c.Needed, c.Disposable))
 	case "identity":
 		return prepare(PrepareIdentity(ctx, c.Log, *base, to.Identity, *ofPrevious))
 	case "activate":
-		return Activate(*base, *prepared)
+		return activate(ctx, c.Log, *base, *prepared, c.Activating)
 	case "tidy":
-		return Tidy(c.Log, *base)
+		return Tidy(c.Log, *base, func(n Key) (bool, error) {
+			if c.StillNeeded == nil {
+				return false, nil
+			}
+			return c.StillNeeded(ctx, n)
+		})
 	case "check":
-		return Check(ctx, c.Log, *base, c.Stdout)
+		return Check(ctx, c.Log, *base, c.Stdout, kinds...)
 	case "status":
 		return Status(c.Log, *base, c.Stdout)
 	case "digest":
@@ -293,14 +324,19 @@ func (c Command) pin(approver string) error {
 	return err
 }
 
-// fresh makes the next version of each kind.
-func (c Command) fresh(base string, kinds []string) (Keys, error) {
+// fresh makes the next version of each kind: above every one that the set has, had, or
+// that the vault's database knows of. A number that was used once names one key for ever.
+func (c Command) fresh(ctx context.Context, base string, kinds []string) (Keys, error) {
 	cur, err := Load(filepath.Join(base, link, "current"))
 	if err != nil {
 		return nil, err
 	}
 	if len(kinds) == 0 {
 		return nil, errors.New("-kind is needed")
+	}
+	gone, err := cur.lines(removedFile)
+	if err != nil {
+		return nil, err
 	}
 	add := Keys{}
 	for _, kind := range kinds {
@@ -311,18 +347,40 @@ func (c Command) fresh(base string, kinds []string) (Keys, error) {
 		if len(names) == 0 {
 			return nil, fmt.Errorf("the vault has no %s key", kind)
 		}
+		highest := names[len(names)-1].Version
+		for _, name := range gone {
+			if m := keyFile.FindStringSubmatch(name); m != nil && m[1] == kind {
+				n, err := strconv.Atoi(m[2])
+				if err != nil {
+					return nil, err
+				}
+				highest = max(highest, n)
+			}
+		}
+		if c.Highest != nil {
+			known, err := c.Highest(ctx, kind)
+			if err != nil {
+				return nil, fmt.Errorf("no key was made: the vault's database did not say which versions of %s there were: %w", kind, err)
+			}
+			highest = max(highest, known)
+		}
 		k, err := c.New(kind)
 		if err != nil {
 			return nil, err
 		}
-		add[Key{kind, names[len(names)-1].Version + 1}] = k
+		add[Key{kind, highest + 1}] = k
 	}
 	return add, nil
 }
 
 // OpenCurrent opens the keys in use, of the kinds given, for a start. It needs the KMS
 // in use and nothing of the previous one; about that it warns.
+//
+// The link is followed once: a set that is put in use meanwhile is the next start's.
 func OpenCurrent(ctx context.Context, log *slog.Logger, dir string, kinds ...string) (vault string, keys Keys, err error) {
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return "", nil, fmt.Errorf("the key set: %w", err)
+	}
 	s, err := Load(dir)
 	if err != nil {
 		return "", nil, err
@@ -348,13 +406,14 @@ func OpenCurrent(ctx context.Context, log *slog.Logger, dir string, kinds ...str
 func Current(base string) string { return filepath.Join(base, link, "current") }
 
 // Check opens every key through both KMSs and compares them. A previous KMS that does
-// not answer is said, and is no error: the vault does not need it now.
-func Check(ctx context.Context, log *slog.Logger, base string, out io.Writer) error {
+// not answer is said, and is no error: the vault does not need it now. With kinds it
+// opens those alone, so that where services have a kind each, no process has them all.
+func Check(ctx context.Context, log *slog.Logger, base string, out io.Writer, kinds ...string) error {
 	cur, err := Load(Current(base))
 	if err != nil {
 		return err
 	}
-	keys, pins, err := cur.Open(ctx, log)
+	keys, pins, err := cur.Open(ctx, log, kinds...)
 	if err != nil {
 		return err
 	}
@@ -370,7 +429,7 @@ func Check(ctx context.Context, log *slog.Logger, base string, out io.Writer) er
 	case !kept:
 		fmt.Fprintf(out, "previous: retired by its approver %s\n", Fingerprint(pins.Previous))
 	default:
-		if err := holds(ctx, log, filepath.Join(base, link, "previous"), keys); err != nil {
+		if err := holds(ctx, log, filepath.Join(base, link, "previous"), keys, kinds...); err != nil {
 			fmt.Fprintf(out, "previous: WARNING, not retired and it does not open the vault's keys: %v. No key can be rotated and there is no way back until it does. "+
 				"Retire it if it is to go (approver %s)\n", err, Fingerprint(pins.Previous))
 		} else {
