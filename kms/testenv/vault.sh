@@ -93,4 +93,4 @@ kms_audited() { # every request id the service logged is in Vault's audit
   done < <(sed -n 's/.*key custody.*kms_request_id"\{0,1\}[:=]"\{0,1\}\([0-9a-f-]\{30,\}\).*/\1/p' "$1")
   [ "$n" -gt 0 ] || die "$1 has no request id"
 }
-kms_stop() { docker rm -f "$VAULT" "$LOCALKMS" >/dev/null 2>&1 || true; }
+kms_stop() { docker rm -fv "$VAULT" "$LOCALKMS" >/dev/null 2>&1 || true; }
