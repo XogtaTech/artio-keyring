@@ -55,6 +55,7 @@ test-dr:
 	ARTIO_KEYRING_DR_PRIMARY_DSN="postgres://postgres:dev@127.0.0.1:5456/artio_keyring?sslmode=disable" \
 	ARTIO_KEYRING_DR_STANDBY_DSN="postgres://postgres:dev@127.0.0.1:5457/artio_keyring?sslmode=disable" \
 	ARTIO_KEYRING_DR_STANDBY_CONTAINER=artio-keyring-pg-standby \
+	ARTIO_KEYRING_DR_PRIMARY_CONTAINER=artio-keyring-pg-primary \
 		go test ./pgstore -run TestDR -v -count=1 -timeout 10m
 
 # A linked person written, read by every name and erased, through the daemon

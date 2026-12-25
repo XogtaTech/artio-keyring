@@ -2,6 +2,16 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.6.7 (unreleased)
+
+### Fixed
+- A vault whose primary was brought back from an older image went on minting. PostgreSQL
+  confirms a commit once the standby has flushed that far, and a standby with newer rows
+  had, so it confirmed keys, erasures, links and holds that it never applies. A
+  synchronous standby now counts once it has replayed up to a position of the primary read
+  after it connected, and not at all if it is ahead. Without one these writes are refused as they
+  are without a standby (503, retryable), and the reason names the cause.
+
 ## v1.6.6
 
 ### Fixed

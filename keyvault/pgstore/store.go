@@ -51,6 +51,7 @@ type Store struct {
 	skipReplicationGate bool
 	skipReason          string
 	skipUntil           time.Time
+	standbys            standbyProofs // see standby.go
 
 	// Keys this vault actually created, against keys a caller asked for that
 	// already existed. Without the split, a mint benchmark and a resolve
