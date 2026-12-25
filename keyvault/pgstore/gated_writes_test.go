@@ -305,7 +305,7 @@ func drStore(t *testing.T) (*Store, *pgxpool.Pool, func(names string)) {
 		})
 	}
 	t.Cleanup(func() {
-		if !strings.HasPrefix(t.Name(), "TestDRZ") { // which leaves no pair to wait for
+		if t.Name() != "TestAPrimaryFromAnOlderImageMintsNothing" { // which leaves no pair to wait for
 			standbyNames("standby1")
 		}
 	})

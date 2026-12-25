@@ -237,9 +237,9 @@ func TestDRARestartOfEitherSide(t *testing.T) {
 	first(t, s, "the standby back, far behind")
 }
 
-// Last, because the pair is not one afterwards: the primary's host is brought back from
+// By itself (`make test-older-image`), because the pair is not one afterwards: the primary's host is brought back from
 // an image taken before the standby had its newest rows.
-func TestDRZPrimaryFromAnOlderImage(t *testing.T) {
+func TestAPrimaryFromAnOlderImageMintsNothing(t *testing.T) {
 	primary := os.Getenv("ARTIO_KEYRING_DR_PRIMARY_CONTAINER")
 	if primary == "" {
 		t.Skip("ARTIO_KEYRING_DR_PRIMARY_CONTAINER is not set")

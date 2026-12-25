@@ -200,6 +200,10 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           make test-linked
 
+      # Last, as it leaves no pair.
+      - name: make test-older-image
+        run: make test-older-image
+
       - name: Container logs on failure
         if: failure()
         run: |
