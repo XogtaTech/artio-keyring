@@ -184,6 +184,8 @@ func main() {
 	matchHexFlag := flag.Bool("match-hex-keks", false,
 		"open every wrapped KEK this vault is configured with, compare each with the hex file it was wrapped from, named by "+
 			"the same variables with "+hexTwin+secretenv.FileSuffix+", and against rows, and exit: 0 only if the hex files may be destroyed")
+	checkOnly := flag.Bool("check-keks", false,
+		"open every KEK this vault is configured with, check them against rows and exit: 0 only if a start now would have its keys")
 	migrate := flag.Bool("migrate", false, "apply the schema and exit")
 	classSpec := flag.String("retention-classes", "aml:2555,audit-7y:2555,kyc:1825",
 		"retention classes as name:days, comma separated; the obligations are the "+
@@ -389,6 +391,14 @@ func main() {
 	}
 	checks, err := checkKEKs(ctx)
 	reportKEKChecks(checks)
+	if *checkOnly && err == nil {
+		fmt.Printf("opened: the operational KEK versions %v", op.Versions())
+		if restricted != nil {
+			fmt.Printf(", the restricted %v", restricted.Versions())
+		}
+		fmt.Println()
+		return
+	}
 	if *matchHexFlag {
 		if err == nil && custody.keeper == nil {
 			err = errors.New("-match-hex-keks needs a -kek-custody that is a KMS")

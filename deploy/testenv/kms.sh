@@ -118,6 +118,13 @@ OP="$W/op1.wrapped" RES="$W/res1.wrapped"
 (primary 1 "${CUSTODY[@]}" "${RESTRICTED[@]}") & PIDS+=($!); ready "$API"
 (standby 1 "${CUSTODY[@]}") & PIDS+=($!); ready "$API_STANDBY"
 matches | sed 's/^/   /' || die "the wrapped KEKs were not matched with the hex ones"
+check_keks() { # check_keks <identity>: whether a start now, as it, would have its keys
+  # shellcheck disable=SC2046
+  env $(as "$1") ARTIO_KEYRING_DSN_FILE="$W/dsn" ARTIO_KEYRING_KEK_FILE="$OP" ARTIO_KEYRING_KEK_RESTRICTED_FILE="$RES" \
+    "$W/artio-keyringd" -check-keks "${DEV[@]}" "${CUSTODY[@]}" "${RESTRICTED[@]}" 2>"$W/check.log"
+}
+check_keks primary | sed 's/^/   /' || die "the vault's own identity does not open its KEKs"
+check_keks standby >/dev/null && die "an identity without the restricted KEK passed"
 # The daemon goes on; the files are no longer what it started with.
 wrap operational 1 "$W/other" "$ID" > "$W/changed"; OP="$W/changed"; matches >/dev/null && die "matched another KEK"
 OP="$W/op1.wrapped" RES="$W/gone"; matches >/dev/null && die "matched a file that is gone"
