@@ -91,7 +91,7 @@ func TestOneKMSDoesNotOpenAnothers(t *testing.T) {
 			t.Errorf("Vault was given its own form: %s", body)
 		}
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"errors":["invalid ciphertext: no prefix"]}`)
+		_, _ = io.Copy(w, strings.NewReader(`{"errors":["invalid ciphertext: no prefix"]}`))
 	}))
 	defer vault.Close()
 	t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "1")

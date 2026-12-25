@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/xogtatech/artio-keyring/kms"
@@ -32,7 +34,7 @@ func Answers(t *testing.T, f Fixture, sealed string, answers []Answer) {
 		t.Run(a.Name, func(t *testing.T) {
 			srv, ca := serve(t, func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(a.Status)
-				_, _ = w.Write([]byte(a.Body))
+				_, _ = io.Copy(w, strings.NewReader(a.Body))
 			})
 			p := f.At(t, srv.URL, ca)
 			_, err := p.Create(context.Background(), f.Key, aad)

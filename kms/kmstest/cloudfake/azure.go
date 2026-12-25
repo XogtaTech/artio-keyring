@@ -22,6 +22,8 @@ type Azure struct {
 	// Resource is what a token has to be for: https://vault.azure.net, or
 	// https://managedhsm.azure.net for a Managed HSM.
 	Resource string
+	// IdentityHeader is the App Service's IDENTITY_HEADER.
+	IdentityHeader string
 
 	keys         map[string]*AzureKey
 	applications map[string]string // client id, to its secret or its federated token
@@ -53,16 +55,14 @@ const (
 	// of another assigned to it.
 	AzureManaged  = "system-assigned"
 	AzureAssigned = "00001111-aaaa-2222-bbbb-3333cccc4444"
-	// AzureIdentityHeader is the App Service's IDENTITY_HEADER.
-	AzureIdentityHeader = "853b9a84-5bfa-4b22-a3f3-0b9a43d9ad8a"
 
 	azureAPIVersion = "2025-07-01"
 )
 
 // NewAzure starts one that ends with the test.
 func NewAzure(t *testing.T) *Azure {
-	a := &Azure{Resource: "https://vault.azure.net", keys: map[string]*AzureKey{}, applications: map[string]string{}}
-	a.secrets = []string{AzureIdentityHeader}
+	a := &Azure{Resource: "https://vault.azure.net", IdentityHeader: random(16), keys: map[string]*AzureKey{}, applications: map[string]string{}}
+	a.secrets = []string{a.IdentityHeader}
 	a.start(t, a.serve)
 	return a
 }
@@ -85,7 +85,7 @@ func (a *Azure) Rotate(name string) {
 	k := a.keys[name]
 	if strings.HasPrefix(k.Kty, "RSA") {
 		var err error
-		if v.rsa, err = rsa.GenerateKey(rand.Reader, 2048); err != nil {
+		if v.rsa, err = rsa.GenerateKey(rand.Reader, 3072); err != nil {
 			a.t.Error(err)
 		}
 	} else {
@@ -129,7 +129,7 @@ func (a *Azure) serve(w http.ResponseWriter, r *http.Request) {
 		a.managed(w, r, "2018-02-01")
 	case r.URL.Path == "/msi/token" && r.Method == http.MethodGet:
 		// https://learn.microsoft.com/en-us/azure/app-service/overview-managed-identity#rest-endpoint-reference
-		if r.Header.Get("X-IDENTITY-HEADER") != AzureIdentityHeader {
+		if r.Header.Get("X-IDENTITY-HEADER") != a.IdentityHeader {
 			a.violation(w, http.StatusUnauthorized, "the identity endpoint without its header")
 			return
 		}

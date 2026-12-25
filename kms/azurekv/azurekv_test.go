@@ -108,8 +108,8 @@ func TestIdentities(t *testing.T) {
 		"workload identity":        {nil, []string{"AZURE_TENANT_ID", cloudfake.AzureTenant, "AZURE_CLIENT_ID", federated, "AZURE_FEDERATED_TOKEN_FILE", file}, login},
 		"the machine's identity":   {nil, nil, "GET /metadata/identity/oauth2/token"},
 		"one assigned to it":       {nil, []string{"AZURE_CLIENT_ID", cloudfake.AzureAssigned}, "GET /metadata/identity/oauth2/token"},
-		"the App Service's":        {nil, []string{"IDENTITY_ENDPOINT", a.URL + "/msi/token", "IDENTITY_HEADER", cloudfake.AzureIdentityHeader}, "GET /msi/token"},
-		"one assigned to that too": {nil, []string{"IDENTITY_ENDPOINT", a.URL + "/msi/token", "IDENTITY_HEADER", cloudfake.AzureIdentityHeader, "AZURE_CLIENT_ID", cloudfake.AzureAssigned}, "GET /msi/token"},
+		"the App Service's":        {nil, []string{"IDENTITY_ENDPOINT", a.URL + "/msi/token", "IDENTITY_HEADER", a.IdentityHeader}, "GET /msi/token"},
+		"one assigned to that too": {nil, []string{"IDENTITY_ENDPOINT", a.URL + "/msi/token", "IDENTITY_HEADER", a.IdentityHeader, "AZURE_CLIENT_ID", cloudfake.AzureAssigned}, "GET /msi/token"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := newAt(t, a.URL, a.CAFile, c.secrets, c.vars...)
@@ -444,7 +444,7 @@ func TestAWrapThatIsRefusedTellsNothing(t *testing.T) {
 	var sent struct{ Value string }
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			_, _ = io.WriteString(w, `{"key":{"kid":"https://v.vault.azure.net/keys/one/`+strings.Repeat("a", 32)+`","kty":"RSA"}}`)
+			_, _ = io.Copy(w, strings.NewReader(`{"key":{"kid":"https://v.vault.azure.net/keys/one/`+strings.Repeat("a", 32)+`","kty":"RSA"}}`))
 			return
 		}
 		_ = json.NewDecoder(r.Body).Decode(&sent)

@@ -91,7 +91,7 @@ func (k *GoogleKey) rotate() {
 // the form Google gives out:
 // https://docs.cloud.google.com/iam/docs/keys-create-delete
 func (g *Google) ServiceAccountFile(email string) string {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := rsa.GenerateKey(rand.Reader, 3072)
 	if err != nil {
 		g.t.Fatal(err)
 	}
