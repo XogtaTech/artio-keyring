@@ -292,6 +292,8 @@ case_pending() {
   docker exec "$PRIMARY" psql -U postgres -qAtc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%'" >/dev/null
   q "CREATE TABLE planted AS SELECT '\\x00'::bytea || decode('$(cat "$W/keys")', 'hex') AS b"
   pends "the bytes in a live row" "planted, row (0,1)"; waits 400; q "DROP TABLE planted"
+  local was; was=$(q "SELECT encode(dek_ct, 'hex') FROM subject WHERE subject_id = '$(id 401)'"); q "UPDATE subject SET dek_ct = decode('$(cat "$W/keys")', 'hex') WHERE subject_id = '$(id 401)'"
+  pends "the bytes in somebody else's row" "vault's tables: subject, row ("; waits 400; q "UPDATE subject SET dek_ct = decode('$was', 'hex') WHERE subject_id = '$(id 401)'"
   cleans "and then"; clear_of "then"; gone "what kept it pending"; }
 
 case_cuts() {

@@ -270,7 +270,7 @@ func (r *run) locked(ctx context.Context, began string, deadline time.Time) (aga
 				blocks[r.fillers[i]] = append(blocks[r.fillers[i]], block)
 			default:
 				var there bool
-				if err := r.db.QueryRow(ctx, fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s WHERE ctid = '(%d,%d)')`, r.fillers[i].name, block, f.Row)).Scan(&there); err != nil {
+				if err := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+r.fillers[i].name+` WHERE ctid = $1::text::tid)`, fmt.Sprintf("(%d,%d)", block, f.Row)).Scan(&there); err != nil {
 					return "", err
 				}
 				if there {
