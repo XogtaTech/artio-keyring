@@ -33,7 +33,13 @@ type ReplicationStatus struct {
 	SynchronousStandbyNames string
 	SyncStandbys            []string
 	AsyncStandbys           []string
-	InRecovery              bool
+	// AheadStandbys are synchronous and of another history, and UnprovedStandbys have
+	// not yet shown that they are not (standby.go). With one of either nothing is enforced:
+	// where several are synchronous, that one may be the one that confirms.
+	AheadStandbys, UnprovedStandbys []string
+	InRecovery                      bool
+
+	version int // server_version_num
 }
 
 // Enforcing reports whether a commit will actually wait for a standby.
@@ -51,7 +57,7 @@ func (r ReplicationStatus) Enforcing() bool {
 	}
 	switch r.SynchronousCommit {
 	case "remote_apply", "on":
-		return len(r.SyncStandbys) > 0
+		return len(r.SyncStandbys) > 0 && len(r.AheadStandbys)+len(r.UnprovedStandbys) == 0
 	default:
 		return false
 	}
@@ -71,6 +77,13 @@ func (r ReplicationStatus) Explain() string {
 	case r.SynchronousCommit == "local" || r.SynchronousCommit == "off":
 		return fmt.Sprintf("synchronous_commit is %q, which acknowledges on the primary's "+
 			"own flush and never waits for DR", r.SynchronousCommit)
+	case len(r.AheadStandbys) > 0:
+		return fmt.Sprintf("standby %v is ahead of this primary, so it has rows that this one lacks, and would confirm "+
+			"commits that it never applies. This primary's host may have been brought back from an older image. "+
+			"Do not mint here: the newer rows are on the standby", r.AheadStandbys)
+	case len(r.UnprovedStandbys) > 0:
+		return fmt.Sprintf("standby %v is connected and has not yet applied anything written since. "+
+			"It counts once it has. If it never does, its replay is paused, or it is of another history than this primary", r.UnprovedStandbys)
 	case len(r.SyncStandbys) == 0 && len(r.AsyncStandbys) > 0:
 		return fmt.Sprintf("standbys %v are connected but none is in sync state; "+
 			"synchronous_standby_names is %q — check the application_name each standby reports",
@@ -86,15 +99,15 @@ func (r ReplicationStatus) Explain() string {
 
 // replicationStatus reads the primary's current replication state on q, which
 // is a pool for a standalone check and the mint's own transaction on the mint
-// path.
-func replicationStatus(ctx context.Context, q querier) (ReplicationStatus, error) {
+// path. proofs are what the standbys have shown so far.
+func replicationStatus(ctx context.Context, q querier, proofs *standbyProofs) (ReplicationStatus, error) {
 	var r ReplicationStatus
 
 	err := q.QueryRow(ctx, `
 		SELECT current_setting('synchronous_commit', true),
 		       current_setting('synchronous_standby_names', true),
-		       pg_is_in_recovery()`).
-		Scan(&r.SynchronousCommit, &r.SynchronousStandbyNames, &r.InRecovery)
+		       pg_is_in_recovery(), current_setting('server_version_num')::int`).
+		Scan(&r.SynchronousCommit, &r.SynchronousStandbyNames, &r.InRecovery, &r.version)
 	if err != nil {
 		return r, fmt.Errorf("pgstore: reading replication settings: %w", err)
 	}
@@ -104,32 +117,44 @@ func replicationStatus(ctx context.Context, q querier) (ReplicationStatus, error
 		return r, nil
 	}
 
+	// The standbys' positions first and the primary's after them, or one that keeps up
+	// would seem to be ahead: the rows are read before a result is computed from them.
 	rows, err := q.Query(ctx,
-		`SELECT coalesce(application_name, ''), coalesce(sync_state, 'unknown')
+		`SELECT coalesce(application_name, ''), coalesce(sync_state, 'unknown'),
+		        pid, coalesce(backend_start, 'epoch'),
+		        coalesce(flush_lsn - '0/0', 0)::bigint, coalesce(replay_lsn - '0/0', 0)::bigint,
+		        (pg_current_wal_flush_lsn() - '0/0')::bigint
 		   FROM pg_stat_replication`)
 	if err != nil {
 		return r, fmt.Errorf("pgstore: reading pg_stat_replication: %w", err)
 	}
 	defer rows.Close()
 
+	var synced []standbyNow
+	var primary int64
 	for rows.Next() {
-		var name, state string
-		if err := rows.Scan(&name, &state); err != nil {
+		var s standbyNow
+		if err := rows.Scan(&s.name, &s.state, &s.conn.pid, &s.conn.since, &s.flush, &s.replay, &primary); err != nil {
 			return r, fmt.Errorf("pgstore: scanning pg_stat_replication: %w", err)
 		}
-		switch state {
+		switch s.state {
 		case "sync", "quorum":
-			r.SyncStandbys = append(r.SyncStandbys, name)
+			synced = append(synced, s)
 		default:
-			r.AsyncStandbys = append(r.AsyncStandbys, name)
+			r.AsyncStandbys = append(r.AsyncStandbys, s.name)
 		}
 	}
-	return r, rows.Err()
+	if err := rows.Err(); err != nil {
+		return r, err
+	}
+	r.SyncStandbys, r.AheadStandbys, r.UnprovedStandbys = proofs.judge(synced, primary)
+	return r, nil
 }
 
 // ReplicationStatus reads the primary's current replication state.
 func (s *Store) ReplicationStatus(ctx context.Context) (ReplicationStatus, error) {
-	return replicationStatus(ctx, s.pool)
+	s.awaitStandbys(ctx)
+	return replicationStatus(ctx, s.pool, &s.standbys)
 }
 
 // RequireSynchronousReplication fails unless a commit would actually wait for a
@@ -145,6 +170,7 @@ func (s *Store) ReplicationStatus(ctx context.Context) (ReplicationStatus, error
 // is the degradation this design offers, and it is why the gate lives on the
 // mint path rather than on the connection.
 func (s *Store) RequireSynchronousReplication(ctx context.Context) error {
+	s.awaitStandbys(ctx)
 	_, err := s.replicationGate(ctx, s.pool)
 	return err
 }
@@ -190,17 +216,18 @@ func (s *Store) checkReplication(ctx context.Context, q querier) (enforcing, ski
 		return false, false, err
 	}
 	if skipping {
-		status, err := statusTolerant(ctx, q)
+		status, err := s.statusTolerant(ctx, q)
 		if err != nil {
 			return false, true, nil
 		}
 		return status.Enforcing(), true, nil
 	}
-	status, err := replicationStatus(ctx, q)
+	status, err := replicationStatus(ctx, q, &s.standbys)
 	if err != nil {
 		return false, false, err
 	}
 	if !status.Enforcing() {
+		s.askStandbys() // for the one that tries again; nothing waits here, with a transaction open
 		return false, false, fmt.Errorf("%w: %s", ErrReplicationNotEnforced, status.Explain())
 	}
 	return true, false, nil
@@ -231,16 +258,16 @@ func (s *Store) durabilityGate(ctx context.Context, tx pgx.Tx) (confirmed bool, 
 // statusTolerant reads the status where a failure is tolerated. On a
 // transaction a failed statement aborts it, so the read goes inside a
 // savepoint (still the same connection) and a failure rolls back only that.
-func statusTolerant(ctx context.Context, q querier) (ReplicationStatus, error) {
+func (s *Store) statusTolerant(ctx context.Context, q querier) (ReplicationStatus, error) {
 	tx, ok := q.(pgx.Tx)
 	if !ok {
-		return replicationStatus(ctx, q)
+		return replicationStatus(ctx, q, &s.standbys)
 	}
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return ReplicationStatus{}, err
 	}
-	status, err := replicationStatus(ctx, sp)
+	status, err := replicationStatus(ctx, sp, &s.standbys)
 	if err != nil {
 		_ = sp.Rollback(ctx)
 		return status, err
