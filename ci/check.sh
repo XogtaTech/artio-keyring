@@ -80,7 +80,8 @@ cat <<'GAPS'
   - A KMS. The live tests of kms skip here; make test-kms runs them
     and the daemon against a real Vault Transit and an AWS KMS emulator, and
     CI runs that. AWS KMS, Google Cloud KMS and Azure Key Vault are checked
-    here against simulated servers alone; make live-kms is the check of the
+    here, and with the daemon in make test-clouds, against simulated servers
+    alone; make live-kms is the check of the
     real ones, by hand, and CI never runs it.
   - Destruction as an operator sees it. That a shredded key is gone from the
     database is tested; that it is gone from every backup and replica is a

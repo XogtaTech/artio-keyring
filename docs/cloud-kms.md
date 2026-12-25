@@ -4,7 +4,10 @@ Google Cloud KMS, Azure Key Vault with Managed HSM, and AWS KMS.
 
 **These three are tested against simulated servers and not yet against the real
 services.** The servers are written from the vendors' documentation and refuse
-what it does not have (`kms/kmstest/cloudfake`). That shows that a provider
+what it does not have (`kms/kmstest/cloudfake`). `make test-clouds` runs
+`artio-keyringd` against each: a move from hex files, an outage at start and while
+running, restarts, wrong files, a rotation of the KMS key and of the KEK, and a
+failover. That shows that a provider
 follows what is written there, and not that the service does. The
 [live check](#the-live-check) is what will show the second, and it has not been
 run. HashiCorp Vault Transit and Ranger KMS are tested against the real thing.

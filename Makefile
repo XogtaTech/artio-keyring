@@ -4,7 +4,7 @@ PG      ?= artio-keyring-test-pg
 PGPORT  ?= 5455
 TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=disable
 
-.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms test-ranger live-kms clean
+.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms test-ranger test-clouds live-kms clean
 
 all: fmt vet test
 
@@ -74,6 +74,12 @@ test-kms:
 # 650 MB download). RANGER_DIR=<dir> uses one that `ranger.sh up <dir>` started.
 test-ranger:
 	@KMS=ranger-kms deploy/testenv/kms.sh
+
+# The daemon with each cloud's KMS, as kms/kmstest/cloudfake plays them on this
+# machine: no cloud is asked. CLOUDS=<name> runs one of them.
+CLOUDS ?= gcp-kms azure-keyvault aws-kms
+test-clouds:
+	@for c in $(CLOUDS); do $(MAKE) --no-print-directory dr-up && KMS=cloud CLOUD=$$c deploy/testenv/kms.sh || exit 1; done
 
 # One check of a real cloud KMS, with a key that exists. It creates and deletes
 # nothing there. docs/cloud-kms.md has what each variable is:

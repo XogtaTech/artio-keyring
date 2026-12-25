@@ -3,6 +3,7 @@
 #
 #   make dr-up test-kms                 # Vault Transit (and an AWS KMS emulator)
 #   make dr-up test-ranger              # Ranger KMS, with Kerberos and Ranger's policies
+#   make test-clouds                    # the three clouds' KMSs, simulated on this machine
 #
 # On Linux the daemon locks its memory, so run it with `ulimit -l unlimited`.
 #

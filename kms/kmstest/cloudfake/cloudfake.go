@@ -33,6 +33,10 @@ import (
 type server struct {
 	URL, CAFile string
 
+	// Audit, when set before the first request, is told of each one once it is
+	// answered: its method and path, the status, and its id where it has one.
+	Audit func(request string, status int, id string)
+
 	t  *testing.T
 	mu sync.Mutex
 
@@ -40,6 +44,16 @@ type server struct {
 	tokens   map[string]*token
 	rights   map[string]bool // "<who> <right> <key>"
 	secrets  []string
+}
+
+type recorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *recorder) WriteHeader(status int) {
+	r.status = status
+	r.ResponseWriter.WriteHeader(status)
 }
 
 type token struct {
@@ -54,7 +68,11 @@ func (s *server) start(t *testing.T, h http.HandlerFunc) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.requests = append(s.requests, r.Method+" "+r.URL.Path)
-		h(w, r)
+		answer := &recorder{ResponseWriter: w, status: http.StatusOK}
+		h(answer, r)
+		if s.Audit != nil {
+			s.Audit(s.requests[len(s.requests)-1], answer.status, r.Header.Get("X-Ms-Client-Request-Id")+w.Header().Get("X-Amzn-Requestid"))
+		}
 	}))
 	t.Cleanup(srv.Close)
 	s.URL, s.CAFile = srv.URL, File(t, "ca.pem", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})))

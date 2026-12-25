@@ -59,14 +59,19 @@ func NewAWS(t *testing.T) *AWS {
 
 // AddKey makes a symmetric key and is its ARN.
 func (a *AWS) AddKey() (arn string, k *AWSKey) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	k = &AWSKey{State: "Enabled", Usage: "ENCRYPT_DECRYPT", Spec: "SYMMETRIC_DEFAULT", Origin: "AWS_KMS",
-		id: byte(len(a.keys) + 1), material: [][]byte{randomBytes(32)}} // #nosec G115 -- a handful of keys
 	h := random(16)
 	arn = "arn:aws:kms:" + a.Region + ":111122223333:key/" + strings.Join([]string{h[:8], h[8:12], h[12:16], h[16:20], h[20:]}, "-")
+	return arn, a.AddKeyAt(arn)
+}
+
+// AddKeyAt makes a symmetric key with this ARN.
+func (a *AWS) AddKeyAt(arn string) *AWSKey {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	k := &AWSKey{State: "Enabled", Usage: "ENCRYPT_DECRYPT", Spec: "SYMMETRIC_DEFAULT", Origin: "AWS_KMS",
+		id: byte(len(a.keys) + 1), material: [][]byte{randomBytes(32)}} // #nosec G115 -- a handful of keys
 	a.keys[arn] = k
-	return arn, k
+	return k
 }
 
 // Rotate makes new key material for a key.
