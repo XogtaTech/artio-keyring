@@ -205,6 +205,7 @@ func (s *Store) Investigate(ctx context.Context, subject, authority, reference s
 		}
 	}
 
+	s.awaitStandbys(ctx)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: begin: %w", err)
@@ -314,6 +315,7 @@ func (s *Store) Purge(ctx context.Context, subject, reason string, early bool) (
 		return nil, errors.New("pgstore: a reason is required to purge a retained copy")
 	}
 
+	s.awaitStandbys(ctx)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: begin: %w", err)

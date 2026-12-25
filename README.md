@@ -65,8 +65,12 @@ design reasoning and measurements that used to live here.
   and `-disable-deterministic-encryption` bound it; prefer
   `determinism: "none"` for any column that is not a join key
   ([THREAT-MODEL.md](docs/THREAT-MODEL.md#the-deterministic-encryption-oracle)).
-- **Erasure is of keys, not of copies of wrapped keys.** Backups and WAL keep
-  the wrapped DEK until they age out. They are useless without the KEK.
+- **Erasure is of keys, not of copies of wrapped keys.** It destroys the key in the
+  vault's database, on its standby and in the index. A copy made before it (a backup,
+  WAL, a disk image, an older data directory) keeps the wrapped DEK until it is gone.
+  Whoever has such a copy and the KEK can still read that person's data, so do not keep
+  one where the KEKs are, and count an erasure as complete when the copies made before
+  it have aged out or been destroyed. The attestation speaks for the vault, not for them.
 - **A subject with two keys** (after a link) encrypts the same value two ways,
   so never `GROUP BY` an enciphered column (ADR 0001 §3).
 - **Not run in CI:** the load rig and build-rate measurement
@@ -271,7 +275,10 @@ strictly: a misspelt key is refused, naming it.
 Operational flags worth knowing:
 
 - **Minting needs a synchronous standby.** Without one, new subjects get a
-  retryable 503 and known subjects are still served. `make dr-up` builds a
+  retryable 503 and known subjects are still served. A standby counts once it has
+  replayed something written after it connected, so one that is far behind, or
+  whose replay is paused when the vault starts, has to catch up first.
+  One 503 right after a standby reconnects is normal; send the request again. `make dr-up` builds a
   primary with a standby. `-skip-replication-gate` exists, is time-boxed, and
   is refused for ever once the vault has minted under replication.
 - **So does every write a failover must not lose.** An erasure, a purge of
