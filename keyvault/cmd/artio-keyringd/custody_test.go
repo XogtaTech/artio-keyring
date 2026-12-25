@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 	"github.com/xogtatech/artio-keyring/core/hygiene"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 	"github.com/xogtatech/artio-keyring/kms/set"
 )
 
