@@ -94,14 +94,26 @@ func (p *standbyProofs) judge(now []standbyNow, primary int64) (counts, ahead, u
 	return counts, ahead, unproved
 }
 
-// asked sets the target of the standbys that judge had seen when the message was written.
-func (p *standbyProofs) asked(end int64) {
+// unasked is the standbys that have no message to replay yet. It is taken before one is
+// written: what connects after that gets another, or it could count for a message it was
+// sent before it connected.
+func (p *standbyProofs) unasked() (out []*standbyProof) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, proof := range p.seen {
 		if proof.target == 0 {
-			proof.target = end
+			out = append(out, proof)
 		}
+	}
+	return out
+}
+
+// asked sets where the message ends that these have to replay.
+func (p *standbyProofs) asked(proofs []*standbyProof, end int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, proof := range proofs {
+		proof.target = end
 	}
 }
 
@@ -156,18 +168,17 @@ func (s *Store) proveStandbys() {
 		return
 	}
 	defer conn.Release()
-	for written := false; ; {
+	for {
 		r, err := replicationStatus(ctx, conn, &s.standbys)
 		if err != nil || len(r.UnprovedStandbys) == 0 || len(r.AheadStandbys) > 0 {
 			return
 		}
-		if !written {
+		if proofs := s.standbys.unasked(); len(proofs) > 0 {
 			end, err := writeMessage(ctx, conn, r.version)
 			if err != nil {
 				return
 			}
-			s.standbys.asked(end)
-			written = true
+			s.standbys.asked(proofs, end)
 		}
 		select {
 		case <-time.After(20 * time.Millisecond):
