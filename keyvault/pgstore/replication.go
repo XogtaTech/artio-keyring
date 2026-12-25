@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -35,7 +34,8 @@ type ReplicationStatus struct {
 	SyncStandbys            []string
 	AsyncStandbys           []string
 	// AheadStandbys are synchronous and of another history, and UnprovedStandbys have
-	// not yet shown that they are not (standby.go). Neither counts.
+	// not yet shown that they are not (standby.go). With one of either nothing is enforced:
+	// where several are synchronous, that one may be the one that confirms.
 	AheadStandbys, UnprovedStandbys []string
 	InRecovery                      bool
 
@@ -57,7 +57,7 @@ func (r ReplicationStatus) Enforcing() bool {
 	}
 	switch r.SynchronousCommit {
 	case "remote_apply", "on":
-		return len(r.SyncStandbys) > 0 && len(r.AheadStandbys) == 0
+		return len(r.SyncStandbys) > 0 && len(r.AheadStandbys)+len(r.UnprovedStandbys) == 0
 	default:
 		return false
 	}
@@ -81,8 +81,8 @@ func (r ReplicationStatus) Explain() string {
 		return fmt.Sprintf("standby %v is ahead of this primary, so it has rows that this one lacks, and would confirm "+
 			"commits that it never applies. This primary's host may have been brought back from an older image. "+
 			"Do not mint here: the newer rows are on the standby", r.AheadStandbys)
-	case len(r.SyncStandbys) == 0 && len(r.UnprovedStandbys) > 0:
-		return fmt.Sprintf("standby %v is connected and has not yet applied what this primary had written when it connected. "+
+	case len(r.UnprovedStandbys) > 0:
+		return fmt.Sprintf("standby %v is connected and has not yet applied anything written since. "+
 			"It counts once it has. If it never does, its replay is paused, or it is of another history than this primary", r.UnprovedStandbys)
 	case len(r.SyncStandbys) == 0 && len(r.AsyncStandbys) > 0:
 		return fmt.Sprintf("standbys %v are connected but none is in sync state; "+
@@ -151,34 +151,9 @@ func replicationStatus(ctx context.Context, q querier, proofs *standbyProofs) (R
 	return r, nil
 }
 
-// standbyWait is how long a write waits for a standby that has just connected to show
-// that it follows. One that keeps up needs moments; a caller that is refused tries again.
-const standbyWait = 2 * time.Second
-
-// settledStatus is replicationStatus, asked again for a while when all that is missing is
-// that proof.
-func (s *Store) settledStatus(ctx context.Context, q querier) (ReplicationStatus, error) {
-	for deadline := time.Now().Add(standbyWait); ; {
-		r, err := replicationStatus(ctx, q, &s.standbys)
-		if err != nil || r.Enforcing() || len(r.UnprovedStandbys) == 0 || len(r.AheadStandbys) > 0 || time.Now().After(deadline) {
-			return r, err
-		}
-		if r.version >= 170000 && s.standbys.push() {
-			// In no table and of no transaction, so a refusal after it has changed nothing.
-			if _, err := q.Exec(ctx, `SELECT pg_logical_emit_message(false, 'artio-keyring', '', true)`); err != nil {
-				return r, fmt.Errorf("pgstore: asking the standby how far it is: %w", err)
-			}
-		}
-		select {
-		case <-time.After(20 * time.Millisecond):
-		case <-ctx.Done():
-			return r, ctx.Err()
-		}
-	}
-}
-
 // ReplicationStatus reads the primary's current replication state.
 func (s *Store) ReplicationStatus(ctx context.Context) (ReplicationStatus, error) {
+	s.awaitStandbys(ctx)
 	return replicationStatus(ctx, s.pool, &s.standbys)
 }
 
@@ -195,6 +170,7 @@ func (s *Store) ReplicationStatus(ctx context.Context) (ReplicationStatus, error
 // is the degradation this design offers, and it is why the gate lives on the
 // mint path rather than on the connection.
 func (s *Store) RequireSynchronousReplication(ctx context.Context) error {
+	s.awaitStandbys(ctx)
 	_, err := s.replicationGate(ctx, s.pool)
 	return err
 }
@@ -246,11 +222,12 @@ func (s *Store) checkReplication(ctx context.Context, q querier) (enforcing, ski
 		}
 		return status.Enforcing(), true, nil
 	}
-	status, err := s.settledStatus(ctx, q)
+	status, err := replicationStatus(ctx, q, &s.standbys)
 	if err != nil {
 		return false, false, err
 	}
 	if !status.Enforcing() {
+		s.askStandbys() // for the one that tries again; nothing waits here, with a transaction open
 		return false, false, fmt.Errorf("%w: %s", ErrReplicationNotEnforced, status.Explain())
 	}
 	return true, false, nil
@@ -284,13 +261,13 @@ func (s *Store) durabilityGate(ctx context.Context, tx pgx.Tx) (confirmed bool, 
 func (s *Store) statusTolerant(ctx context.Context, q querier) (ReplicationStatus, error) {
 	tx, ok := q.(pgx.Tx)
 	if !ok {
-		return s.settledStatus(ctx, q)
+		return replicationStatus(ctx, q, &s.standbys)
 	}
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return ReplicationStatus{}, err
 	}
-	status, err := s.settledStatus(ctx, sp)
+	status, err := replicationStatus(ctx, sp, &s.standbys)
 	if err != nil {
 		_ = sp.Rollback(ctx)
 		return status, err

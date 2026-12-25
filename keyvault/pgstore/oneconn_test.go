@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -115,6 +114,8 @@ func standby(state string, replay int64) []any {
 func TestReplicationGateUsesOnlyTheGivenQuerier(t *testing.T) {
 	ctx := context.Background()
 	s := &Store{} // no pool: any use of s.pool panics
+	s.standbys.judge([]standbyNow{{name: "kr-sb", conn: connection{pid: 7, since: time.Unix(1, 0)}, flush: 90, replay: 90}}, 90)
+	s.standbys.asked(100)
 
 	q := &recorder{commit: "on", names: "kr-sb", standbys: [][]any{standby("sync", 100)}}
 	enforcing, err := s.replicationGate(ctx, q)
@@ -141,14 +142,16 @@ func TestReplicationGateUsesOnlyTheGivenQuerier(t *testing.T) {
 		}
 	}
 
-	// One that has not replayed that far is asked again, on the same querier, and pushed.
+	// Nobody waits here, with a transaction open: one that has not shown that it follows is
+	// a refusal, and another goroutine asks it (which has no pool to ask with, here).
 	s = &Store{}
-	q = &recorder{commit: "on", names: "kr-sb", standbys: [][]any{standby("sync", 90)}}
+	s.standbys.asking = make(chan struct{})
+	q = &recorder{commit: "on", names: "kr-sb", standbys: [][]any{standby("sync", 100)}}
 	if _, err := s.replicationGate(ctx, q); !errors.Is(err, ErrReplicationNotEnforced) {
 		t.Errorf("err = %v, want ErrReplicationNotEnforced", err)
 	}
-	if len(q.seen) < 10 || !slices.Contains(q.seen, "exec:SELECT") || slices.Contains(q.seen, "exec:UPDATE") {
-		t.Errorf("statements while it waits: %v", q.seen)
+	if len(q.seen) != 2 {
+		t.Errorf("statements on the querier: %v", q.seen)
 	}
 
 	// A skip still reads the status (to mark keys honestly), on the querier.

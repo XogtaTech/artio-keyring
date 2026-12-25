@@ -58,14 +58,16 @@ test-dr:
 	ARTIO_KEYRING_DR_PRIMARY_CONTAINER=artio-keyring-pg-primary \
 		go test ./pgstore -run TestDR -v -count=1 -timeout 10m
 
-# The primary's host brought back from an older image. The pair is not one afterwards.
+# The primary's host brought back from an older image, in three states, each on a new pair.
 test-older-image:
-	@cd keyvault && \
-	ARTIO_KEYRING_DR_PRIMARY_DSN="postgres://postgres:dev@127.0.0.1:5456/artio_keyring?sslmode=disable" \
-	ARTIO_KEYRING_DR_STANDBY_DSN="postgres://postgres:dev@127.0.0.1:5457/artio_keyring?sslmode=disable" \
-	ARTIO_KEYRING_DR_STANDBY_CONTAINER=artio-keyring-pg-standby \
-	ARTIO_KEYRING_DR_PRIMARY_CONTAINER=artio-keyring-pg-primary \
-		go test ./pgstore -run TestAPrimaryFromAnOlderImage -v -count=1 -timeout 5m
+	@for state in ahead past equal; do \
+		deploy/testenv/up.sh >/dev/null && (cd keyvault && \
+		ARTIO_KEYRING_DR_PRIMARY_DSN="postgres://postgres:dev@127.0.0.1:$${PORT:-5456}/artio_keyring?sslmode=disable" \
+		ARTIO_KEYRING_DR_STANDBY_DSN="postgres://postgres:dev@127.0.0.1:$${PORT_STANDBY:-5457}/artio_keyring?sslmode=disable" \
+		ARTIO_KEYRING_DR_STANDBY_CONTAINER=$${STANDBY:-artio-keyring-pg-standby} \
+		ARTIO_KEYRING_DR_PRIMARY_CONTAINER=$${PRIMARY:-artio-keyring-pg-primary} \
+		go test ./pgstore -run "TestAPrimaryFromAnOlderImageMintsNothing/$$state" -v -count=1 -timeout 5m) || exit 1; \
+	done
 
 # A linked person written, read by every name and erased, through the daemon
 # (primary and read-only standby) and the CLI, against that pair.

@@ -1,9 +1,12 @@
 package pgstore
 
 import (
-	"fmt"
+	"context"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // A synchronous standby is worth waiting for only if it has this database's history.
@@ -20,14 +23,17 @@ import (
 //     cannot apply what it is sent: its replay stands still, and it connects again every
 //     few seconds. A real one replays up to any position within moments.
 //
-// So a standby counts once it has replayed up to a position of the primary that was read
-// after it connected. That is remembered by its connection.
+// At one and the same position neither shows. So a standby counts only after progress on
+// this connection: this vault writes a message to the log after it has seen the standby
+// connect, and the standby has replayed that message. It is remembered by its connection.
 //
-// On a quiet primary that needs a push. What it has flushed can end inside a record, which
-// no standby can apply until the rest is flushed, and a standby with nothing new says how
-// far it is only every ten seconds. So the write that waits puts an empty message in the
-// log and flushes it. PostgreSQL 16 cannot flush one without a commit: there the first
-// write after a restart of the primary can be refused for up to 15 seconds.
+// The message also gets a quiet primary going. What it has flushed can end inside a record,
+// which no standby can apply until the rest is flushed, and a standby with nothing new says
+// how far it is only every ten seconds.
+//
+// One goroutine asks, on a connection of its own, and the writes that need the answer wait
+// for that one, before they open a transaction. After standbyWait they are refused at once
+// until it has come.
 
 // standbyNow is one line of pg_stat_replication, with positions as numbers.
 type standbyNow struct {
@@ -45,7 +51,7 @@ type connection struct {
 
 // standbyProof is what a connection has to do, or has done.
 type standbyProof struct {
-	target int64 // the primary's position when it was first seen
+	target int64 // where the message ends that it has to replay; 0 until there is one
 	proved bool
 	ahead  bool // it was ahead once, and is of another history for as long as it is connected
 }
@@ -53,18 +59,10 @@ type standbyProof struct {
 type standbyProofs struct {
 	mu     sync.Mutex
 	seen   map[connection]*standbyProof
-	pushed time.Time
-}
-
-// push says whether it is time to put a message in the log. Many writes can wait at once.
-func (p *standbyProofs) push() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if time.Since(p.pushed) < 100*time.Millisecond {
-		return false
-	}
-	p.pushed = time.Now()
-	return true
+	looked bool          // judge has run
+	open   bool          // a standby has yet to prove itself
+	gaveUp bool          // and did not within standbyWait
+	asking chan struct{} // closed when the goroutine that asks has ended; nil when none runs
 }
 
 // judge says which synchronous standbys count. primary is the primary's flushed position,
@@ -76,20 +74,121 @@ func (p *standbyProofs) judge(now []standbyNow, primary int64) (counts, ahead, u
 	for _, s := range now {
 		proof := p.seen[s.conn]
 		if proof == nil {
-			proof = &standbyProof{target: primary}
+			proof = &standbyProof{}
+			p.gaveUp = false
 		}
 		seen[s.conn] = proof
 		switch {
 		case proof.ahead || s.flush > primary || s.replay > primary:
 			proof.ahead = true
 			ahead = append(ahead, s.name)
-		case proof.proved || s.replay >= proof.target:
+		case proof.proved || proof.target != 0 && s.replay >= proof.target:
 			proof.proved = true
 			counts = append(counts, s.name)
 		default:
-			unproved = append(unproved, fmt.Sprintf("%s (%d bytes to go)", s.name, proof.target-s.replay))
+			unproved = append(unproved, s.name)
 		}
 	}
 	p.seen = seen // a connection that is gone is forgotten
+	p.looked, p.open = true, len(unproved) > 0
 	return counts, ahead, unproved
+}
+
+// asked sets the target of the standbys that judge had seen when the message was written.
+func (p *standbyProofs) asked(end int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, proof := range p.seen {
+		if proof.target == 0 {
+			proof.target = end
+		}
+	}
+}
+
+// standbyWait is how long a write waits for a standby that has just connected to show that
+// it follows. One that keeps up needs moments; a caller that is refused tries again.
+const standbyWait = 2 * time.Second
+
+// askStandbys starts the goroutine that asks, unless one runs, and returns what to wait
+// for: nil when the answer is there, or is not coming.
+func (s *Store) askStandbys() <-chan struct{} {
+	p := &s.standbys
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.looked && !p.open {
+		return nil
+	}
+	if p.asking == nil {
+		done := make(chan struct{})
+		p.asking = done
+		go func() {
+			s.proveStandbys()
+			p.mu.Lock()
+			p.gaveUp, p.asking = p.open || !p.looked, nil
+			p.mu.Unlock()
+			close(done)
+		}()
+	}
+	if p.gaveUp {
+		return nil
+	}
+	return p.asking
+}
+
+// awaitStandbys waits, once for all writes that need it, until the standbys have shown
+// whether they follow. It is called with no transaction open and no row locked.
+func (s *Store) awaitStandbys(ctx context.Context) {
+	if done := s.askStandbys(); done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
+}
+
+// proveStandbys writes the message and looks until it is replayed. What it cannot read or
+// write leaves the standbys unproved, and the gate says so.
+func (s *Store) proveStandbys() {
+	ctx, cancel := context.WithTimeout(context.Background(), standbyWait)
+	defer cancel()
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return
+	}
+	defer conn.Release()
+	for written := false; ; {
+		r, err := replicationStatus(ctx, conn, &s.standbys)
+		if err != nil || len(r.UnprovedStandbys) == 0 || len(r.AheadStandbys) > 0 {
+			return
+		}
+		if !written {
+			end, err := writeMessage(ctx, conn, r.version)
+			if err != nil {
+				return
+			}
+			s.standbys.asked(end)
+			written = true
+		}
+		select {
+		case <-time.After(20 * time.Millisecond):
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// writeMessage puts an empty message in the log, in no table, flushes it, and returns where
+// it ends. PostgreSQL 16 flushes one only with a commit, which does not wait for a standby.
+func writeMessage(ctx context.Context, conn *pgxpool.Conn, version int) (end int64, err error) {
+	if version >= 170000 {
+		err = conn.QueryRow(ctx, `SELECT (pg_logical_emit_message(false, 'artio-keyring', '', true) - '0/0')::bigint`).Scan(&end)
+		return end, err
+	}
+	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = local`); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT (pg_logical_emit_message(true, 'artio-keyring', '') - '0/0')::bigint`).Scan(&end)
+	})
+	return end, err
 }

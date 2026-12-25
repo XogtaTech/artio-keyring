@@ -406,6 +406,10 @@ func (s *Store) KeysWithRetention(ctx context.Context, dataset, class string, su
 	default:
 		s.dbRetention.Inc()
 	}
+	if (days > 0 || len(ask) > 0) && s.role != RoleReadOnly {
+		// It may mint or hold. Subjects that the index knows never wait for a standby.
+		s.awaitStandbys(ctx)
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: begin: %w", err)

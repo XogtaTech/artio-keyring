@@ -180,11 +180,11 @@ What remains:
   first call's `erasure_event` row lists them). Do not end the wait with
   `pg_cancel_backend`: PostgreSQL then reports success for a commit no standby
   has.
-- A standby that connects counts once it has replayed up to a position of the primary
-  read after that, and never while it is ahead. PostgreSQL itself compares positions
+- A standby that connects counts once it has replayed a message that the vault writes to
+  the log after that, and never while it is ahead. PostgreSQL itself compares positions
   only: a primary brought back from an older image gets its commits confirmed by a
-  standby that will not apply them. On PostgreSQL 16 the first write after a restart of
-  the primary can be refused for up to 15 seconds longer than on 17.
+  standby that will not apply them. While a synchronous standby has not shown this, the
+  gated writes are refused: where several are configured, it may be the one that confirms.
 - An asynchronous standby can lag the erasure. Promoting one while a
   synchronous standby exists can bring a destroyed key back.
 - Dataset sightings are not gated: a known subject must stay encryptable

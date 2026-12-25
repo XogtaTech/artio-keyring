@@ -40,6 +40,7 @@ func (s *Store) Link(ctx context.Context, subject, master, authority, reference 
 		return nil, err
 	}
 
+	s.awaitStandbys(ctx)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: begin: %w", err)
@@ -113,6 +114,7 @@ func (s *Store) Link(ctx context.Context, subject, master, authority, reference 
 // The gate and the erasure check still come first, so a link that will be
 // refused leaves no row behind.
 func (s *Store) createSubjects(ctx context.Context, subjects ...string) error {
+	s.awaitStandbys(ctx)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("pgstore: begin: %w", err)
@@ -273,6 +275,7 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 		return nil, errors.New("pgstore: a reason is required; the attestation records it")
 	}
 
+	s.awaitStandbys(ctx)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: begin: %w", err)

@@ -200,7 +200,7 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           make test-linked
 
-      # Last, as it leaves no pair.
+      # On pairs of its own; it leaves none.
       - name: make test-older-image
         run: make test-older-image
 
