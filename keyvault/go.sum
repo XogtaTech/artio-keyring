@@ -45,10 +45,10 @@ github.com/xogtatech/artio-ingest/artio-obs v1.3.1 h1:6o5WsUokY4r+PnevEKkoI+q61v
 github.com/xogtatech/artio-ingest/artio-obs v1.3.1/go.mod h1:YBKxc9cHkwcM1ku7wT1IA+xgkKe2JRKz98jbuffTT+0=
 github.com/xogtatech/artio-ingest/artio-secrets v1.6.0 h1:kXRQA34P/NJtgOY2bpLH2nxM6qMVckE6tJXVqlQd9VE=
 github.com/xogtatech/artio-ingest/artio-secrets v1.6.0/go.mod h1:O5O6lhaezmWXG6hx8faY9UmkyqaTz8HnyIxk68TI/xI=
-github.com/xogtatech/artio-keyring/core v1.6.3 h1:4lomXEcimSYVIuhD/Lo2TfbehP/5wBkhx6iisvqt2eE=
-github.com/xogtatech/artio-keyring/core v1.6.3/go.mod h1:2cy+ysdCCqJP1iMjmbMWAsIGx+7tbruQCGyCHj7BZVg=
-github.com/xogtatech/artio-keyring/kms v0.0.0-20261224234223-628343dbfe74 h1:FCQ2elRY9VHhyp+NGRP4KrYUFdPHxaExzdZ6FgKTXz8=
-github.com/xogtatech/artio-keyring/kms v0.0.0-20261224234223-628343dbfe74/go.mod h1:gKTfnThAKSu9WVUrkvebBscEAbpZkVwItlI6rrRyy+g=
+github.com/xogtatech/artio-keyring/core v1.6.4 h1:PHa8pmjMSBnnNEnN13dfVJd1ntPj6OIm7b8O7vsfShw=
+github.com/xogtatech/artio-keyring/core v1.6.4/go.mod h1:2cy+ysdCCqJP1iMjmbMWAsIGx+7tbruQCGyCHj7BZVg=
+github.com/xogtatech/artio-keyring/kms v1.7.0 h1:AjMKu0yUz9oCTR6mjd20aGjuIU+2YL6hq7XTbxGuQZc=
+github.com/xogtatech/artio-keyring/kms v1.7.0/go.mod h1:gKTfnThAKSu9WVUrkvebBscEAbpZkVwItlI6rrRyy+g=
 github.com/yuin/goldmark v1.4.13/go.mod h1:6yULJ656Px+3vBD8DxQVa3kxgyrAnzto9xy5taEt/CY=
 golang.org/x/crypto v0.0.0-20190308221718-c2843e01d9a2/go.mod h1:djNgcEr1/C05ACkg1iLfiJU5Ep61QUkGW8qpdssI0+w=
 golang.org/x/crypto v0.0.0-20210921155107-089bfa567519/go.mod h1:GvvjBRRGRdwPK5ydBHafDWAxML/pGHZbMvKqRZ5+Abc=
