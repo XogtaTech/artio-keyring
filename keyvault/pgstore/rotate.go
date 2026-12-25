@@ -166,6 +166,7 @@ func (s *Store) recordRotation(
 
 // rotateBatch moves one batch and reports how many it moved.
 func (s *Store) rotateBatch(ctx context.Context, from, batch int) (int, error) {
+	s.awaitStandbys(ctx)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("pgstore: begin rotation batch: %w", err)

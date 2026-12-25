@@ -260,6 +260,11 @@ What remains:
   first call's `erasure_event` row lists them). Do not end the wait with
   `pg_cancel_backend`: PostgreSQL then reports success for a commit no standby
   has.
+- A standby that connects counts once it has replayed a message that the vault writes to
+  the log after that, and never while it is ahead. PostgreSQL itself compares positions
+  only: a primary brought back from an older image gets its commits confirmed by a
+  standby that will not apply them. While a synchronous standby has not shown this, the
+  gated writes are refused: where several are configured, it may be the one that confirms.
 - An asynchronous standby can lag the erasure. Promoting one while a
   synchronous standby exists can bring a destroyed key back.
 - Dataset sightings are not gated: a known subject must stay encryptable
@@ -294,5 +299,6 @@ rather than waiting without bound for a connection.
 - The security of PostgreSQL, its replication, and its backups, beyond the
   invariants the schema enforces.
 - Destruction of wrapped keys in backups and WAL. They age out on the estate's
-  backup-retention schedule, which is the estate's to set.
+  backup-retention schedule, which is the estate's to set. Until then a copy and
+  the KEK together open what it holds, also for a person erased since.
 - The security of the KMS that a key set names, and what stands behind it.

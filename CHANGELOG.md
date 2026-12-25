@@ -27,7 +27,7 @@ Earlier releases are described on the GitHub releases page.
   ([ADR 0004](docs/adr/0004-a-vault-moves-between-kmss-with-approval.md)).
 - Module `kms/set` serves a vault whose database keeps a record of its key versions, as
   Artio Custody's does: a number is never used for a second key, and the database is asked
-  again when a prepared set is put in use and before an earlier one is deleted. A start
+  again when a prepared set is put in use. A start
   follows the link to the set in use once, so a change in between cannot give it half of
   each. Nothing changes for the Keyring's own commands.
 - Two more KMSs, `gcp-kms` and `azure-keyvault`: the KEKs in Google Cloud KMS, or in
@@ -68,6 +68,16 @@ The default is unchanged: hex KEKs in owner-only files.
   dropped connection, or a read-only vault, which hears no notification. New
   data for that identifier went on under its own key instead of its master's.
   Each sweep for erasures now looks for links too.
+
+## v1.6.7 (unreleased)
+
+### Fixed
+- A vault whose primary was brought back from an older image went on minting. PostgreSQL
+  confirms a commit once the standby has flushed that far, and a standby with newer rows
+  had, so it confirmed keys, erasures, links and holds that it never applies. A
+  synchronous standby now counts once it has replayed something written after it connected,
+  and not at all if it is ahead. Without one these writes are refused as they
+  are without a standby (503, retryable), and the reason names the cause.
 
 ## v1.6.6
 

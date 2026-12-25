@@ -522,13 +522,13 @@ func PrepareRewrap(ctx context.Context, log *slog.Logger, base, custodian, previ
 
 // PrepareRemove builds the sets without old versions that no row needs any more, which
 // needed asks the vault's database: it gets the key as well, which it does not keep. The newest of a kind stays.
-func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed func(context.Context, Key, []byte) (bool, error)) (dir string, err error) {
+func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed Needed) (dir string, err error) {
 	return prepareRemove(ctx, log, base, remove, needed, nil)
 }
 
 // prepareRemove is PrepareRemove, and takes the newest as well if disposable says that it
 // was never in use.
-func prepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed func(context.Context, Key, []byte) (bool, error),
+func prepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed Needed,
 	disposable func(context.Context, Key) (bool, error)) (dir string, err error) {
 	return prepareKeys(ctx, log, base, "", "", "nothing was removed", func(have Keys) (wrap, all Keys, err error) {
 		all = maps.Clone(have)
@@ -929,14 +929,18 @@ func Forgotten(base string) error {
 	return errors.Join(writeFile(path, []byte(time.Now().UTC().Format(time.RFC3339)+"\n")), syncDir(base))
 }
 
-// Tidy removes what changes left behind that were stopped or are done. A set that was in
-// use and has a version the vault has no more goes only when needed says, now, that
-// nothing is under that version.
-func Tidy(log *slog.Logger, base string, needed func(Key) (bool, error)) error {
+// Needed asks a vault's database whether a row still needs a key. It gets the key as well,
+// which it does not keep.
+type Needed func(ctx context.Context, n Key, key []byte) (bool, error)
+
+// Tidy removes what changes left behind that were stopped or are done. The last copy of a
+// version that was removed goes only when the database says once more that no row needs it:
+// a vault that was not restarted since goes on writing rows under it.
+func Tidy(ctx context.Context, log *slog.Logger, base string, needed Needed) error {
 	unlock, err := lock(base)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	return tidy(log, base, needed)
+	return tidy(ctx, log, base, needed)
 }

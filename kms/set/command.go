@@ -31,7 +31,7 @@ type Command struct {
 	// New makes a key of a kind.
 	New func(kind string) ([]byte, error)
 	// Needed asks the vault's database whether a row still needs a key.
-	Needed func(ctx context.Context, n Key, key []byte) (bool, error)
+	Needed Needed
 	// The rest is for a vault whose database keeps its own record of the versions there
 	// were; each may be nil.
 	//
@@ -45,9 +45,6 @@ type Command struct {
 	// and the names of those that go. An error leaves the vault as it is. It may be called
 	// again for the same keys: a kill can come between it and the link.
 	Activating func(ctx context.Context, vault string, added Keys, removed []Key) error
-	// StillNeeded is asked by tidy, which opens no key, before the last set that has a
-	// removed one goes: a row can have come back under it since.
-	StillNeeded func(ctx context.Context, n Key) (bool, error)
 	// PlainIs names what else has the vault's keys, outside any KMS, until "forgotten" is
 	// recorded. Until then no move to another KMS is taken up: that copy needs no approver.
 	PlainIs string
@@ -80,7 +77,7 @@ On the vault host, with -base:
   identity          prepare a renewed -identity, for the previous KMS with -previous
   activate          put -prepared in use
   forgotten         record that the keys' other copy, outside any KMS, was destroyed
-  tidy              remove what changes left behind
+  tidy              remove what changes left behind; after the vault was restarted
   check             open every key, or those of each -kind, through the previous KMS as well
   status            what there is, without asking a KMS
   digest            one line that changes with any file of the active sets
@@ -216,18 +213,18 @@ func (c Command) Run(ctx context.Context, args []string) error {
 		if len(remove) == 0 {
 			return errors.New("-key is needed")
 		}
-		return prepare(prepareRemove(ctx, c.Log, *base, remove, c.Needed, c.Disposable))
+		if err := prepare(prepareRemove(ctx, c.Log, *base, remove, c.Needed, c.Disposable)); err != nil {
+			return err
+		}
+		fmt.Fprintln(c.Stderr, "Restart the vault after activate and before tidy: until then it writes rows under the version that goes. "+
+			"A backup, a dump or a data directory that was set aside can still need it.")
+		return nil
 	case "identity":
 		return prepare(PrepareIdentity(ctx, c.Log, *base, to.Identity, *ofPrevious))
 	case "activate":
 		return activate(ctx, c.Log, *base, *prepared, c.Activating)
 	case "tidy":
-		return Tidy(c.Log, *base, func(n Key) (bool, error) {
-			if c.StillNeeded == nil {
-				return false, nil
-			}
-			return c.StillNeeded(ctx, n)
-		})
+		return Tidy(ctx, c.Log, *base, c.Needed)
 	case "check":
 		return Check(ctx, c.Log, *base, c.Stdout, kinds...)
 	case "status":
@@ -454,6 +451,11 @@ func (s *Set) sayCA(what string, log *slog.Logger, out io.Writer) {
 			return
 		}
 		_, until, err := s.where(k.Provider, s.Meta.Keys[kind])
+		if err == nil && until.IsZero() {
+			fmt.Fprintf(out, "%s: its settings name no CA file, so its KMS is verified with what this process takes for the system's roots, which SSL_CERT_FILE changes. "+
+				"That is usual for a cloud's KMS. For one on your own network, name the file with its CA\n", what)
+			return
+		}
 		if err == nil && !until.IsZero() && time.Until(until) < caWarning {
 			fmt.Fprintf(out, "%s: WARNING, the last CA certificate that its KMS is verified with ends on %s. After that the vault cannot start. "+
 				"Move to the same KMS with a CA file that has the next one as well, which its approver signs\n", what, until.Format(time.DateOnly))

@@ -145,7 +145,7 @@ func (w *world) must(dir string, err error) {
 	if err := Activate(w.base, dir); err != nil {
 		w.t.Fatal(err)
 	}
-	if err := Tidy(log, w.base, unneeded); err != nil {
+	if err := Tidy(ctx, log, w.base, nil); err != nil {
 		w.t.Fatal(err)
 	}
 }
@@ -483,7 +483,7 @@ func TestActivateTakesOnlyWhatComesFromTheSetInUse(t *testing.T) {
 	if err := Activate(w.base, dir); err == nil {
 		t.Error("a set of another KMS without an approval was taken")
 	}
-	if err := Tidy(log, w.base, unneeded); err != nil {
+	if err := Tidy(ctx, log, w.base, nil); err != nil {
 		t.Fatal(err)
 	}
 	if left, _ := filepath.Glob(filepath.Join(w.base, "set-*")); len(left) != 1 {
@@ -577,6 +577,46 @@ func TestRewrapAndRemoveUnderBoth(t *testing.T) {
 	}
 	w.must(PrepareBack(ctx, log, w.base))
 	w.opens(left)
+}
+
+// A vault that was not restarted since a version was removed goes on writing rows under it.
+// The last copy of that version is in an earlier set, and stays while it is so.
+func TestTidyAsksBeforeTheLastCopyOfARemovedVersionGoes(t *testing.T) {
+	w, a, _ := installed(t)
+	w.must2(PrepareAdd(ctx, log, w.base, Keys{{"op", 3}: key(4)}, a.target.Custodian, ""))
+	w.must2(PrepareRemove(ctx, log, w.base, []Key{{"op", 2}}, unused))
+	copies := func() int {
+		has, _ := filepath.Glob(filepath.Join(w.base, "set-*", "current", "op.2"))
+		return len(has)
+	}
+	if copies() == 0 {
+		t.Fatal("there is no earlier copy to lose")
+	}
+	for what, needed := range map[string]Needed{
+		"rows written since":              func(context.Context, Key, []byte) (bool, error) { return true, nil },
+		"a database that cannot be asked": func(context.Context, Key, []byte) (bool, error) { return false, errors.New("down") },
+		"nobody to ask it":                nil,
+	} {
+		if err := Tidy(ctx, log, w.base, needed); err != nil {
+			t.Fatal(err)
+		}
+		if copies() == 0 {
+			t.Fatalf("%s: tidy removed the last copy of op.2", what)
+		}
+	}
+	asked := ""
+	if err := Tidy(ctx, log, w.base, func(_ context.Context, n Key, k []byte) (bool, error) {
+		if !bytes.Equal(k, plain()[n]) {
+			t.Errorf("asked with another key than %s", n)
+		}
+		asked += n.String()
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if copies() != 0 || !strings.HasPrefix(asked, "op.2") {
+		t.Errorf("%d copies are left, asked about %q", copies(), asked)
+	}
 }
 
 // Every directory of a new set is on the disk before the link names it, or a power cut
@@ -821,7 +861,7 @@ func TestAnOlderChangeDoesNotUndoANewerOne(t *testing.T) {
 			}
 		}
 	}
-	if err := Tidy(log, w.base, unneeded); err != nil {
+	if err := Tidy(ctx, log, w.base, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(w.base, in, "current", "op.3")); err != nil {
@@ -835,7 +875,7 @@ func TestTheLeftoversOfAKilledRotationGo(t *testing.T) {
 	if err := os.Mkdir(d, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := Tidy(log, w.base, unneeded); err != nil {
+	if err := Tidy(ctx, log, w.base, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(d); err == nil {
@@ -995,8 +1035,6 @@ func TestAnApprovalHasOneSpelling(t *testing.T) {
 // linked is the directory in use.
 func (w *world) linked() string { l, _ := os.Readlink(filepath.Join(w.base, link)); return l }
 
-func unneeded(Key) (bool, error) { return false, nil }
-
 // run is the command of a vault whose database keeps a record of its versions.
 func (w *world) run(c Command, args ...string) (string, error) {
 	w.t.Helper()
@@ -1120,33 +1158,6 @@ func TestActivatingIsAskedFirst(t *testing.T) {
 	w.must(PrepareSwitch(ctx, log, w.base, b.target, a.approve(w.request(Switch, b.target))))
 	if len(said) != 0 {
 		t.Errorf("told %q of a move", said)
-	}
-}
-
-// A replaced set with a removed key stays for as long as something may need that key.
-func TestTidyAsksAgain(t *testing.T) {
-	w, _, _ := installed(t)
-	old := w.linked()
-	c := Command{Needed: unused}
-	dir, err := w.run(c, "remove", "-key", "op.1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.run(c, "activate", "-prepared", dir); err != nil {
-		t.Fatal(err)
-	}
-	there := func() bool { _, err := os.Stat(filepath.Join(w.base, old)); return err == nil }
-	for _, c.StillNeeded = range []func(context.Context, Key) (bool, error){
-		func(context.Context, Key) (bool, error) { return true, nil },
-		func(context.Context, Key) (bool, error) { return false, errors.New("no database") },
-	} {
-		if _, err := w.run(c, "tidy"); err != nil || !there() {
-			t.Fatalf("err = %v, still there: %v", err, there())
-		}
-	}
-	c.StillNeeded = func(context.Context, Key) (bool, error) { return false, nil }
-	if _, err := w.run(c, "tidy"); err != nil || there() {
-		t.Errorf("err = %v, still there: %v", err, there())
 	}
 }
 
