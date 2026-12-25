@@ -1092,3 +1092,67 @@ func TestOneKindChangesAfterARetirement(t *testing.T) {
 	w.must(PrepareAdd(ctx, log, w.base, Keys{{"op", 4}: key(5)}, b.target.Custodian, ""))
 	w.must(PrepareSwitch(ctx, log, w.base, a.target, b.approve(w.request(Switch, a.target))))
 }
+
+// From the review. After a retirement and a rewrap no key names the move any more. What was
+// refused before has to be refused still.
+func TestAfterARetirementAndARewrapTheSameIsRefused(t *testing.T) {
+	w, a, b := installed(t)
+	w.move(a, b)
+	inUse := func() string {
+		l, err := os.Readlink(filepath.Join(w.base, link))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(w.base, l)
+	}
+	s, err := look(ctx, log, w.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := s.live()
+	pins.Previous, pins.Move = "", ""
+	if d, err := s.Current.with(ctx, log, s.keys, nil, b.target.Custodian, pins); err != nil {
+		t.Log("wrapping without the previous one:", err)
+	} else {
+		dir, err := build(w.base, w.state(), d, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Activate(w.base, dir); err == nil {
+			t.Error("the previous KMS was forgotten without its approver")
+		}
+	}
+	before := w.keep(inUse())
+	w.must(PrepareRetire(ctx, log, w.base, a.approve(w.request(Retire, Target{}))))
+	retired := w.keep(inUse())
+	w.must(PrepareRewrap(ctx, log, w.base, b.target.Custodian, ""))
+	cur, err := Load(Current(w.base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if said, err := cur.said(); err != nil || said.Move != "" || said.Previous != "" {
+		t.Errorf("after the rewrap the keys name move %q, previous %q, %v", said.Move, said.Previous, err)
+	}
+	for name, dir := range map[string]string{"from before the retirement": before, "retired, before the rewrap": retired} {
+		for _, from := range []string{"", w.state()} { // as it was, and said to be of the state there is
+			if err := Activate(w.base, w.putBack(dir, from)); err == nil {
+				t.Errorf("activated a copy %s", name)
+			}
+		}
+	}
+	if err := copyTree(filepath.Join(before, "previous"), filepath.Join(inUse(), "previous")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareBack(ctx, log, w.base); err == nil {
+		t.Error("back after a retirement")
+	}
+	if err := os.RemoveAll(filepath.Join(inUse(), "previous")); err != nil {
+		t.Fatal(err)
+	}
+	c := w.approver("c")
+	w.move(b, c)
+	w.must(PrepareBack(ctx, log, w.base))
+	if w.at() != "b" {
+		t.Error("back is on", w.at())
+	}
+}
