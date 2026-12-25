@@ -21,17 +21,17 @@ import (
 const MaxAnswer = 1 << 20
 
 // Client verifies the KMS against the system's roots or caFile, with TLS 1.3
-// unless ARTIO_TLS_MIN=1.2 (a data key crosses this link, and 1.3 is where Go
+// unless minTLS, the ARTIO_TLS_MIN setting, is 1.2 (a data key crosses this link, and 1.3 is where Go
 // negotiates a hybrid post-quantum exchange), follows the estate's proxy rule,
 // and refuses a redirect to another origin. The caller's context is its
 // timeout.
-func Client(caFile string) (*http.Client, error) {
+func Client(minTLS, caFile string) (*http.Client, error) {
 	tr, err := secrets.ProxyTransport()
 	if err != nil {
 		return nil, err
 	}
 	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
-	if strings.TrimSpace(os.Getenv("ARTIO_TLS_MIN")) == "1.2" {
+	if strings.TrimSpace(minTLS) == "1.2" {
 		tr.TLSClientConfig.MinVersion = tls.VersionTLS12
 	}
 	if caFile != "" {

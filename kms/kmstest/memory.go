@@ -22,6 +22,8 @@ type Memory struct {
 	// negative.
 	Err      error
 	Failures int
+	// Name tells one from another.
+	Name string
 	// Requests and Closed count calls.
 	Requests, Closed int
 
@@ -95,6 +97,11 @@ func (m *Memory) Open(ctx context.Context, key, sealed, aad string) ([]byte, str
 		return nil, "", errors.New("the data key does not open")
 	}
 	return dk, "memory-2", nil
+}
+
+// Where implements kms.Provider.
+func (m *Memory) Where(string) (kms.Where, error) {
+	return kms.Where{Address: "memory:" + m.Name}, nil
 }
 
 // Close implements kms.Provider.

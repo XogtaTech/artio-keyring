@@ -207,6 +207,13 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           make test-kms
 
+      # A vault moved between two real Vaults: approval, a rotation with both kept,
+      # the way back, and the old one retired. test-kms promoted the standby.
+      - name: make test-kms-switch
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          make dr-up test-kms-switch
+
       # On pairs of its own; it leaves none.
       - name: make test-older-image
         run: make test-older-image

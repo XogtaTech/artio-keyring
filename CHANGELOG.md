@@ -5,31 +5,31 @@ Earlier releases are described on the GitHub releases page.
 ## v1.7.0 (unreleased)
 
 ### Added
-- KEKs can be kept in a KMS. `-kek-custody vault-transit` or `aws-kms` makes
-  the KEK files hold ciphertext that needs a key in HashiCorp Vault Transit or
-  AWS KMS to open, once per KEK at start, so the files and a copy of the table
-  no longer decrypt anything offline. `-kms-key` and `-kms-key-restricted` name
-  the keys. Each wrapped KEK is bound to its vault, kind and version. The daemon
-  refuses to start on any other, when the KMS refuses or cannot be reached, and
-  when a KEK opens none of a sample of the rows recorded under its version (a
+- KEKs can be kept in a KMS: HashiCorp Vault Transit, Ranger KMS (with Kerberos) or AWS
+  KMS. The vault then runs on a key set, `-kek-set`, a directory of ciphertext that needs
+  a key in the KMS to open, once per KEK at start, so its files and a copy of the table
+  no longer decrypt anything offline. Each wrapped KEK is bound to its vault, kind and
+  version. The daemon refuses to start on any other, when the KMS refuses or cannot be
+  reached, and when a KEK opens none of a sample of the rows recorded under its version (a
   version it cannot sample within two seconds is logged as `NOT CHECKED`). A KMS
   that does not answer is tried for up to 45 seconds. The token of an AppRole or
   Kubernetes login is revoked once the KEKs are open. Each use of a KMS key is
   one `"msg":"key custody"` log line with the KMS's own request id where it
   returned one. The KEK is still in the daemon's memory while it runs
   ([ADR 0003](docs/adr/0003-keks-are-wrapped-by-a-kms.md)).
-- `artio-keyringd -wrap-kek operational|restricted` wraps a hex KEK from
-  standard input, and warns when the Transit key could leave Vault
-  (`exportable`, `allow_plaintext_backup`) or be deleted. An existing vault moves
-  by wrapping the KEKs it has; no row is re-encrypted. `-rewrap-kek` wraps one
+- `artio-keyringd key-set` makes a set of the KEKs a vault has, with no row re-encrypted,
+  adds and removes KEKs in a rotation, renews the vault's identity, and wraps the KEKs
   again after the KMS key has rolled over.
-- `-kek-custody ranger-kms`: the KEKs in Ranger KMS, the key server of a Cloudera
-  estate, with Kerberos.
+- **A vault moves from one KMS to another** with `key-set switch`, and back with
+  `key-set back`, which needs the previous KMS alone. A move, and giving up the previous
+  KMS, needs a signature by the approver of the KMS it leaves, whose key is on no vault
+  host. While the previous KMS is kept a new KEK is wrapped under both, or not made
+  ([ADR 0004](docs/adr/0004-a-vault-moves-between-kmss-with-approval.md)).
 - `SIGHUP` makes `artio-keyringd` read its DSN file again and move to the
   database it names, once that one shows this vault's id and, for a primary, is
   promoted. A failover then needs no restart, and so nothing that holds the KEKs.
-- `artio-keyringd -match-hex-keks` opens every wrapped KEK a vault is configured
-  with and compares each with the hex file it came from, version by version. Its
+- `artio-keyringd -match-hex-keks` opens every KEK in a set and compares each with the
+  hex file it came from, version by version. Its
   exit status is what the hex files may be destroyed on.
 - `artio-keyringd -check-keks` opens every KEK a vault is configured with, checks them
   against rows and exits: whether a start now would have its keys.

@@ -4,7 +4,7 @@ PG      ?= artio-keyring-test-pg
 PGPORT  ?= 5455
 TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=disable
 
-.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms test-ranger clean
+.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms test-ranger test-kms-switch clean
 
 all: fmt vet test
 
@@ -86,5 +86,9 @@ test-kms:
 # 650 MB download). RANGER_DIR=<dir> uses one that `ranger.sh up <dir>` started.
 test-ranger:
 	@KMS=ranger-kms deploy/testenv/kms.sh
+
+# A vault moved between two real KMSs: FROM and TO are vault or ranger-kms.
+test-kms-switch:
+	@FROM=$(or $(FROM),vault) TO=$(or $(TO),vault) deploy/testenv/kms-switch.sh
 
 clean: test-db-down dr-down

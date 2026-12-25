@@ -10,7 +10,7 @@ import (
 
 // A read-only vault starts with no restricted KEK configured, and loads none.
 func TestReadOnlyVaultLoadsNoRestrictedKEK(t *testing.T) {
-	set, err := restrictedKEKFor(mapEnv{OperationalKEKEnv: kek1}, pgstore.RoleReadOnly, 1, parseKEK)
+	set, err := restrictedKEKFor(mapEnv{OperationalKEKEnv: kek1}, pgstore.RoleReadOnly, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestReadOnlyVaultRefusesASuppliedRestrictedKEK(t *testing.T) {
 				val = "1:" + kek2
 			}
 			env := mapEnv{name: val}
-			set, err := restrictedKEKFor(env, pgstore.RoleReadOnly, 1, parseKEK)
+			set, err := restrictedKEKFor(env, pgstore.RoleReadOnly, 1)
 			if err == nil || set != nil {
 				t.Fatalf("a read-only vault accepted %s", name)
 			}
@@ -51,11 +51,11 @@ func TestReadOnlyVaultRefusesASuppliedRestrictedKEK(t *testing.T) {
 
 // A primary still requires it, from the variable or the file.
 func TestPrimaryVaultStillRequiresTheRestrictedKEK(t *testing.T) {
-	if _, err := restrictedKEKFor(mapEnv{}, pgstore.RolePrimary, 1, parseKEK); err == nil {
+	if _, err := restrictedKEKFor(mapEnv{}, pgstore.RolePrimary, 1); err == nil {
 		t.Fatal("a primary started without the restricted KEK")
 	}
 	env := mapEnv{RestrictedKEKEnv + secretenv.FileSuffix: secretFile(t, kek2, 0o400)}
-	set, err := restrictedKEKFor(env, pgstore.RolePrimary, 1, parseKEK)
+	set, err := restrictedKEKFor(env, pgstore.RolePrimary, 1)
 	if err != nil || set == nil {
 		t.Fatalf("primary: set %v, err %v", set, err)
 	}
