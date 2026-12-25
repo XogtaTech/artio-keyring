@@ -817,8 +817,10 @@ func follows(now, next *Set, base string) (closes bool, err error) {
 	}
 	approval := record(next, approvalFile)
 	switch {
-	case was.Approver == is.Approver && was.Move == is.Move && maps.Equal(was.places, is.places) && approval == record(now, approvalFile):
-		// The same KMS, in the same place: a rotation, an identity, or a retirement.
+	case was.Approver == is.Approver && (was.Move == is.Move || (!kept && is.Move == "" && is.Previous == "")) &&
+		maps.Equal(was.places, is.places) && approval == record(now, approvalFile):
+		// The same KMS, in the same place: a rotation, an identity, or a retirement. After a
+		// retirement no new key names the move, and in the end none does.
 		if r := record(next, retirementFile); r != record(now, retirementFile) {
 			if !kept {
 				return false, errors.New("the previous KMS was retired already")
