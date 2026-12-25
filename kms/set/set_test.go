@@ -1091,3 +1091,28 @@ func mustPin(t *testing.T, a *approver) string {
 	}
 	return pin
 }
+
+// The same with a login for each kind of key, one of which has had no new key since the
+// retirement: all its keys name the move, and none of the other kind's does.
+func TestOneKindChangesAfterARetirement(t *testing.T) {
+	w, a, b := installed(t)
+	for _, x := range []*approver{a, b} {
+		dir := filepath.Join(w.dir, "each-"+x.at)
+		for _, kind := range []string{"op", "res"} {
+			if err := os.MkdirAll(filepath.Join(dir, kind), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, kind, settingsFile), []byte("AT="+x.at+"\nMAY=open\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		x.target.Identity = dir
+	}
+	w.must(PrepareSwitch(ctx, log, w.base, b.target, a.approve(w.request(Switch, b.target))))
+	w.must(PrepareRetire(ctx, log, w.base, a.approve(w.request(Retire, Target{}))))
+	w.must(PrepareAdd(ctx, log, w.base, Keys{{"op", 3}: key(4)}, b.target.Custodian, ""))
+	w.must(PrepareRemove(ctx, log, w.base, []Key{{"op", 1}, {"op", 2}}, unused))
+	w.opens(Keys{{"op", 3}: key(4), {"res", 1}: key(3)})
+	w.must(PrepareAdd(ctx, log, w.base, Keys{{"op", 4}: key(5)}, b.target.Custodian, ""))
+	w.must(PrepareSwitch(ctx, log, w.base, a.target, b.approve(w.request(Switch, a.target))))
+}
