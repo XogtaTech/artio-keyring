@@ -305,7 +305,7 @@ func main() {
 	inFlight := inFlightLimit(*maxInFlight, pool.Config().MaxConns)
 
 	if *migrate {
-		if err := pgstore.Migrate(ctx, pool); err != nil {
+		if err := pgstore.Migrate(ctx, pool, func(m string) { infof("%s", m) }); err != nil {
 			fatalf("%v", err)
 		}
 		infof("schema applied")
@@ -391,6 +391,9 @@ func main() {
 				err = lacks
 			}
 		}
+	}
+	if whole, ierr := store.HasRotationIndex(ctx); ierr == nil && !whole {
+		warnf("subject_rotation_idx is missing, or was left half built: until it is there a rotation and the KEK coverage read the whole table. artio-keyringd -migrate builds it, beside the vault's work")
 	}
 	if *checkOnly && err == nil {
 		fmt.Printf("opened: the operational KEK versions %v", op.Versions())

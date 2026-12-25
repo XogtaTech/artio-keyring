@@ -3,10 +3,15 @@ package pgstore
 import (
 	"context"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func quietly(string) {}
 
 // inStatistics counts the wrapped keys in the planner's statistics, of either table.
 func inStatistics(t *testing.T, pool *pgxpool.Pool) (n int) {
@@ -64,7 +69,7 @@ func TestTheStatisticsHoldNoWrappedKey(t *testing.T) {
 	}
 
 	for _, run := range []string{"an upgrade", "the next one"} {
-		if err := Migrate(ctx, pool); err != nil {
+		if err := Migrate(ctx, pool, quietly); err != nil {
 			t.Fatal(run, err)
 		}
 		do(t, pool, `ANALYZE subject, retained_copy`)
@@ -85,11 +90,128 @@ func TestTheStatisticsHoldNoWrappedKey(t *testing.T) {
 		"while it is built": {`UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'subject_rotation_idx'::regclass`},
 	} {
 		do(t, pool, cut...)
-		if err := Migrate(ctx, pool); err != nil {
+		if err := Migrate(ctx, pool, quietly); err != nil {
 			t.Fatal(what, err)
 		}
 		if after := definitions(t, pool); after != before {
 			t.Errorf("cut %s, and run again, the tables are\n%s\nand were\n%s", what, after, before)
+		}
+	}
+}
+
+// withOldStatistics is a vault as v1.6.6 leaves it, with 400 people and their wrapped keys in
+// the statistics too.
+func withOldStatistics(t *testing.T, s *Store, pool *pgxpool.Pool) (who []string) {
+	t.Helper()
+	who = subjectsN(400)
+	if _, err := s.Keys(context.Background(), "d", who); err != nil {
+		t.Fatal(err)
+	}
+	do(t, pool, `ANALYZE subject`)
+	if inStatistics(t, pool) == 0 {
+		t.Fatal("no wrapped key is in the statistics before: this test shows nothing")
+	}
+	return who
+}
+
+// Somebody reads for long, as a pg_dump does. That is waited for, a while; then the run says
+// what it is, and has changed nothing. PostgreSQL 18 needs no lock that a reader is in the way of.
+func TestAMigrationGivesWayToALongReader(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	who := withOldStatistics(t, s, pool)
+	before := definitions(t, pool)
+	defer func(n int) { lockTries = n }(lockTries)
+	lockTries = 1
+
+	reader, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Rollback(ctx) }()
+	if _, err := reader.Exec(ctx, `SELECT count(*) FROM subject`); err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err := pool.QueryRow(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	switch err := Migrate(ctx, pool, quietly); {
+	case version >= 180000 && err != nil:
+		t.Error(err)
+	case version < 180000 && (err == nil || !strings.Contains(err.Error(), "pg_dump")):
+		t.Errorf("with a reader in the way: %v", err)
+	}
+	if after := definitions(t, pool); after != before {
+		t.Errorf("the tables are\n%s\nand were\n%s", after, before)
+	}
+	if _, err := s.Resolve(ctx, who[:1], nil); err != nil {
+		t.Error(err)
+	}
+	if err := reader.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool, quietly); err != nil {
+		t.Fatal(err)
+	}
+	if n := inStatistics(t, pool); n != 0 {
+		t.Errorf("%d wrapped keys are in the statistics", n)
+	}
+}
+
+// Of several at once each finds a whole schema when it is through.
+func TestMigrationsAtOnce(t *testing.T) {
+	s, pool := testStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	withOldStatistics(t, s, pool)
+	before := definitions(t, pool)
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := Migrate(ctx, pool, quietly); err != nil {
+				t.Errorf("run %d: %v", i, err)
+			}
+			if n := inStatistics(t, pool); n != 0 {
+				t.Errorf("run %d: %d wrapped keys are in the statistics", i, n)
+			}
+		}()
+	}
+	wg.Wait()
+	if after := definitions(t, pool); after != before {
+		t.Errorf("the tables are\n%s\nand were\n%s", after, before)
+	}
+}
+
+// The standby does not answer. The run goes through, and people who have a key are served all
+// the while: a commit that waits for a standby waits with its locks.
+func TestDRAMigrationWaitsForNoStandby(t *testing.T) {
+	s, pool, standbyNames := drStore(t)
+	who := withOldStatistics(t, s, pool)
+	standbyNames("nobody")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	through := make(chan error, 1)
+	go func() { through <- Migrate(ctx, pool, quietly) }()
+	for reads := 0; ; reads++ {
+		one, done := context.WithTimeout(ctx, 3*time.Second)
+		_, err := s.Resolve(one, who[:1], nil)
+		done()
+		if err != nil {
+			t.Fatalf("read %d of an existing person: %v", reads, err)
+		}
+		select {
+		case err := <-through:
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := inStatistics(t, pool); n != 0 || reads == 0 {
+				t.Errorf("%d wrapped keys are in the statistics; %d reads meanwhile", n, reads)
+			}
+			return
+		default:
 		}
 	}
 }
@@ -103,7 +225,7 @@ func TestANewVaultKeepsNoStatisticsOfWrappedKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	do(t, pool, `DROP SCHEMA `+schema+` CASCADE`, `CREATE SCHEMA `+schema)
-	if err := Migrate(ctx, pool); err != nil {
+	if err := Migrate(ctx, pool, quietly); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Keys(ctx, "d", subjectsN(400)); err != nil {
