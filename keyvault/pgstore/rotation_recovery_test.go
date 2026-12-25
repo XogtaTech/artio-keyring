@@ -93,7 +93,7 @@ func TestACancelledBatchLeavesNoHalfRotatedRow(t *testing.T) {
 
 	dead, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := s.rotateBatch(dead, 1, 4); err == nil {
+	if _, _, _, err := s.rotateBatch(dead, 1, 4, ""); err == nil {
 		t.Fatal("a batch on a cancelled context must fail")
 	}
 

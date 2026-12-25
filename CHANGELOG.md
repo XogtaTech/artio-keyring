@@ -12,6 +12,11 @@ Earlier releases are described on the GitHub releases page.
   release, keep every version of the restricted one until `artio-keyring rotation` shows no
   retained copy under it.** `rotate` and `rotation` now speak of each KEK by itself, and
   `rotate -kind restricted` moves the copies, with an approval of its own.
+- One key that did not open ended its batch of a rotation, and every later run met it again, with
+  the answer of a refused approval. It is left, counted and named in the daemon's log; the others
+  move, and the answer is 422. A call ends after 20,000 rows looked at and not moved, and gives
+  a `place` for the next one, so that many of them keep no other row from being reached.
+- `rotate -from` a version that the vault does not hold is refused as that.
 - The health answer's `retirable_kek_versions` names no version under which there is a retained
   copy. `retirable_restricted_kek_versions` is new.
 - A vault that lacks a KEK which rows are under says so at every start, in its health answer and

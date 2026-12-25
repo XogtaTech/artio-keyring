@@ -122,6 +122,8 @@ type server struct {
 	detLimit        *callerLimiter
 
 	reveal *reveal.Policy
+
+	places places
 }
 
 // DefaultQueueWait is how long a request waits for an in-flight slot.

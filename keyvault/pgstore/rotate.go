@@ -2,7 +2,9 @@ package pgstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -59,6 +61,9 @@ func (s *Store) CoverageOf(ctx context.Context, kind string) (Coverage, error) {
 	return out, rows.Err()
 }
 
+// ErrKEKNotHeld means that a rotation was asked for off a KEK that this vault was not given.
+var ErrKEKNotHeld = errors.New("pgstore: this vault does not hold that KEK")
+
 // RotationProgress is what one pass moved.
 type RotationProgress struct {
 	Kind      string
@@ -66,13 +71,14 @@ type RotationProgress struct {
 	To        int
 	Rewrapped int
 	Remaining int
-	// Unopened is how many retained copies this call left because they do not open: damaged,
+	// Unopened is how many rows this call left because they do not open: damaged,
 	// or under another KEK of the same number. They are among those that remain. UnopenedOf
 	// is whose the first few are.
 	Unopened   int
 	UnopenedOf []string
-	// Bounded is that the call ended at its max, with more to look at.
-	Bounded bool
+	// Last is the row that a call ended at, at its max, with more behind it: where the next one
+	// begins. It names a subject, so it is not for a caller of the vault. Empty at the end.
+	Last    string
 	Started time.Time
 	Elapsed time.Duration
 }
@@ -99,19 +105,20 @@ type RotationProgress struct {
 // Rows already under the target version are not touched. Re-wrapping a row that
 // is already current would be work with no effect, and would make the progress
 // count meaningless.
-// max bounds one call. Zero means run to completion, which is right for a
-// custodian looping and wrong for anything holding a connection open: a
-// rotation of ten million keys takes far longer than any sensible HTTP
-// timeout, and the caller that started it cannot report progress while it
-// waits. A bounded call returns what it moved and what is left, and the caller
-// decides whether to go again.
+// max bounds how many rows one call looks at, those that do not open included:
+// a call that counted what it moved would not end among damaged ones. Zero
+// means run to completion, which is right for a custodian looping and wrong
+// for anything holding a connection open: a rotation of ten million keys takes
+// far longer than any sensible HTTP timeout, and the caller that started it
+// cannot report progress while it waits. A bounded call returns what it moved
+// and what is left, and the caller decides whether to go again.
 //
 // It moves the subjects' keys. RotateKind says which.
 func (s *Store) Rotate(
 	ctx context.Context, from int, auth rotation.Authorization,
 	batch, max int, report func(RotationProgress),
 ) (RotationProgress, error) {
-	return s.RotateKind(ctx, KindOperational, from, auth, batch, max, report)
+	return s.RotateKind(ctx, KindOperational, from, "", auth, batch, max, report)
 }
 
 // RotationScope is what an authorization has to name as its vault for a rotation of a kind.
@@ -127,16 +134,15 @@ func (s *Store) RotationScope(kind string) string {
 // RotateKind is Rotate for one kind of KEK: the subjects' keys, or the retained copies. A
 // copy keeps its class, its expiry and its owner; only its envelope is new, and nothing is
 // read out, so no investigation is recorded.
+//
+// after is the Last of the call before, or empty to begin at the first row.
 func (s *Store) RotateKind(
-	ctx context.Context, kind string, from int, auth rotation.Authorization,
+	ctx context.Context, kind string, from int, after string, auth rotation.Authorization,
 	batch, max int, report func(RotationProgress),
 ) (RotationProgress, error) {
 	started := time.Now()
 	progress := RotationProgress{Kind: kind, From: from, Started: started}
-	set, rotateBatch := s.op, func(ctx context.Context, from, batch int) (int, bool, error) {
-		moved, err := s.rotateBatch(ctx, from, batch)
-		return moved, moved < batch, err
-	}
+	set, rotateBatch := s.op, s.rotateBatch
 	switch kind {
 	case KindOperational:
 		if err := s.refuseWrite("rotating keys"); err != nil {
@@ -146,14 +152,7 @@ func (s *Store) RotateKind(
 		if err := s.needRestricted("rotating retained copies"); err != nil {
 			return progress, err
 		}
-		after := ""
-		set, rotateBatch = s.restricted, func(ctx context.Context, from, batch int) (int, bool, error) {
-			moved, last, unopened, err := s.rotateRetainedBatch(ctx, from, batch, after)
-			after = last
-			progress.Unopened += len(unopened)
-			progress.UnopenedOf = append(progress.UnopenedOf, unopened[:min(len(unopened), 10-len(progress.UnopenedOf))]...)
-			return moved, last == "", err
-		}
+		set, rotateBatch = s.restricted, s.rotateRetainedBatch
 	default:
 		return progress, fmt.Errorf("pgstore: there is no %q KEK; it is %s or %s", kind, KindOperational, KindRestricted)
 	}
@@ -161,6 +160,10 @@ func (s *Store) RotateKind(
 	if from == set.Version() {
 		return progress, fmt.Errorf(
 			"pgstore: version %d is already current; there is nothing to rotate to", from)
+	}
+	// Without it no row under it opens, which would look as if every one were damaged.
+	if !slices.Contains(set.Versions(), from) {
+		return progress, fmt.Errorf("%w: the %s KEK version %d", ErrKEKNotHeld, kind, from)
 	}
 
 	// What is actually about to happen, assembled from this vault rather than
@@ -174,21 +177,25 @@ func (s *Store) RotateKind(
 		batch = 1000
 	}
 
-	for {
-		moved, done, err := rotateBatch(ctx, from, batch)
+	for looked := 0; ; {
+		moved, last, unopened, err := rotateBatch(ctx, from, batch, after)
 		if err != nil {
 			return progress, err
 		}
+		after = last
 		progress.Rewrapped += moved
+		progress.Unopened += len(unopened)
+		progress.UnopenedOf = append(progress.UnopenedOf, unopened[:min(len(unopened), 10-len(progress.UnopenedOf))]...)
 		progress.Elapsed = time.Since(started)
 		if report != nil {
 			report(progress)
 		}
-		if done {
+		looked += batch
+		if last == "" {
 			break
 		}
-		if max > 0 && progress.Rewrapped >= max {
-			progress.Bounded = true
+		if max > 0 && looked >= max {
+			progress.Last = last
 			break
 		}
 		if err := ctx.Err(); err != nil {
@@ -236,12 +243,16 @@ func (s *Store) recordRotation(
 	return nil
 }
 
-// rotateBatch moves one batch and reports how many it moved.
-func (s *Store) rotateBatch(ctx context.Context, from, batch int) (int, error) {
+// rotateBatch moves one batch, in the order of the subjects and beginning behind after. It
+// returns the last subject it looked at, or "" at the end.
+//
+// A key that does not open is left as it is and named: ending there would keep every other one
+// under the old KEK for good.
+func (s *Store) rotateBatch(ctx context.Context, from, batch int, after string) (moved int, last string, unopened []string, err error) {
 	s.awaitStandbys(ctx)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("pgstore: begin rotation batch: %w", err)
+		return 0, "", nil, fmt.Errorf("pgstore: begin rotation batch: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -250,12 +261,12 @@ func (s *Store) rotateBatch(ctx context.Context, from, batch int) (int, error) {
 	// colliding on it.
 	rows, err := tx.Query(ctx, `
 		SELECT subject_id, dek_ct FROM subject
-		 WHERE dek_version = $1 AND dek_ct IS NOT NULL AND shredded_at IS NULL
+		 WHERE dek_version = $1 AND subject_id > $3 AND dek_ct IS NOT NULL AND shredded_at IS NULL
 		 ORDER BY subject_id
 		 LIMIT $2
-		   FOR UPDATE SKIP LOCKED`, from, batch)
+		   FOR UPDATE SKIP LOCKED`, from, batch, after)
 	if err != nil {
-		return 0, fmt.Errorf("pgstore: selecting rows to rotate: %w", err)
+		return 0, "", nil, fmt.Errorf("pgstore: selecting rows to rotate: %w", err)
 	}
 	var ids []string
 	var olds [][]byte
@@ -264,38 +275,44 @@ func (s *Store) rotateBatch(ctx context.Context, from, batch int) (int, error) {
 		var ct []byte
 		if err := rows.Scan(&id, &ct); err != nil {
 			rows.Close()
-			return 0, fmt.Errorf("pgstore: scanning row to rotate: %w", err)
+			return 0, "", nil, fmt.Errorf("pgstore: scanning row to rotate: %w", err)
 		}
 		ids = append(ids, id)
 		olds = append(olds, ct)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return 0, "", nil, err
 	}
 	if len(ids) == 0 {
-		return 0, nil
+		return 0, "", nil, nil
+	}
+
+	if len(ids) == batch {
+		last = ids[batch-1]
 	}
 
 	// A finished rotation is what allows the old KEK to be destroyed. A
 	// re-wrap lost to a failover after that would leave rows only the old KEK
 	// opens, so each batch must reach the standby as a mint must.
 	if _, err := s.durabilityGate(ctx, tx); err != nil {
-		return 0, err
+		return 0, "", nil, err
 	}
 
-	news := make([][]byte, len(ids))
+	var opened []string
+	var news [][]byte
 	for i, id := range ids {
 		dek, err := s.op.Unwrap(id, from, olds[i])
 		if err != nil {
-			return 0, fmt.Errorf("pgstore: opening %s under version %d: %w", id, from, err)
+			unopened = append(unopened, id)
+			continue
 		}
 		wrapped, _, err := s.op.Wrap(id, dek)
 		zeroBytes(dek)
 		if err != nil {
-			return 0, fmt.Errorf("pgstore: re-wrapping %s: %w", id, err)
+			return 0, "", nil, fmt.Errorf("pgstore: re-wrapping %s: %w", id, err)
 		}
-		news[i] = wrapped
+		opened, news = append(opened, id), append(news, wrapped)
 	}
 
 	// The ciphertext and the version move together. A row updated with one and
@@ -310,25 +327,21 @@ func (s *Store) rotateBatch(ctx context.Context, from, batch int) (int, error) {
 		   SET dek_ct = u.ct, dek_version = $3
 		  FROM unnest($1::text[], $2::bytea[]) AS u(sid, ct)
 		 WHERE s.subject_id = u.sid AND s.dek_version = $4`,
-		ids, news, s.op.Version(), from); err != nil {
-		return 0, fmt.Errorf("pgstore: writing re-wrapped keys: %w", err)
+		opened, news, s.op.Version(), from); err != nil {
+		return 0, "", nil, fmt.Errorf("pgstore: writing re-wrapped keys: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("pgstore: committing rotation batch: %w", err)
+		return 0, "", nil, fmt.Errorf("pgstore: committing rotation batch: %w", err)
 	}
 	// Held keys follow the rows. Without this a rotation would leave this
 	// process serving the old envelope until its KEK version was retired, and
 	// then failing on it.
-	s.index.RewrapKeys(ids, news, s.op.Version())
-	return len(ids), nil
+	s.index.RewrapKeys(opened, news, s.op.Version())
+	return len(opened), last, unopened, nil
 }
 
 // rotateRetainedBatch is rotateBatch for retained copies. A copy is sealed for the
 // identifier whose key it was, which can be another name of the same person, and stays so.
-//
-// It goes through the copies in the order of their subjects, beginning behind after, and
-// returns the last one it looked at, or "" at the end. One that does not open is left as it is
-// and named: ending there would keep every other one under the old KEK for good.
 func (s *Store) rotateRetainedBatch(ctx context.Context, from, batch int, after string) (moved int, last string, unopened []string, err error) {
 	s.awaitStandbys(ctx)
 	tx, err := s.pool.Begin(ctx)

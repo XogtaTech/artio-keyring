@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -26,6 +27,7 @@ type vault struct {
 	calls   int
 	batches []int
 	kinds   []string
+	places  []string
 	// coverage is what GET /v1/rotation says.
 	coverage string
 }
@@ -35,6 +37,7 @@ type reply struct {
 	rewrapped int
 	remaining int
 	unopened  int
+	place     string
 	err       string
 }
 
@@ -52,9 +55,11 @@ func (v *vault) start() *client {
 			Kind  string `json:"kind"`
 			From  int    `json:"from"`
 			Batch int    `json:"batch"`
+			Place string `json:"place"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		v.batches, v.kinds = append(v.batches, in.Batch), append(v.kinds, in.Kind)
+		v.places = append(v.places, in.Place)
 
 		if v.calls >= len(v.replies) {
 			v.t.Errorf("the command made call %d with only %d scripted; it is looping",
@@ -72,6 +77,7 @@ func (v *vault) start() *client {
 			"from":      in.From,
 			"error":     next.err,
 			"unopened":  next.unopened,
+			"place":     next.place,
 		})
 	}))
 	v.t.Cleanup(srv.Close)
@@ -342,16 +348,19 @@ func TestARotationSaysWhatTheOtherKEKStillHolds(t *testing.T) {
 		t.Errorf("the coverage does not have the copies: %s", out)
 	}
 	// Two that do not open: the rest is moved, and nothing says that the KEK can go.
-	v = &vault{t: t, coverage: copiesLeft, replies: []reply{{code: 200, rewrapped: 20, remaining: 12, unopened: 2},
-		{code: http.StatusUnprocessableEntity, rewrapped: 10, remaining: 2, unopened: 2, err: "2 retained copies do not open"}}}
-	client = v.start()
-	stderr := quiet(t)
-	out, code = said(t, func() int {
-		return cmdRotate(client, []string{"-kind", "restricted", "-from", "1", "-authorization", file})
-	})
-	if all := out + stderr(); code != 1 || strings.Contains(all, "can be retired") || !strings.Contains(all, "10 keys (30 total)") ||
-		!strings.Contains(all, "KEEP the restricted KEK version 1") {
-		t.Errorf("copies that do not open: %d, %s", code, all)
+	for _, kind := range []string{operational, restricted} {
+		v = &vault{t: t, coverage: copiesLeft, replies: []reply{{code: 200, remaining: 32, unopened: 2, place: "p1"}, // damaged ones in front
+			{code: 200, rewrapped: 20, remaining: 12, unopened: 2, place: "p2"},
+			{code: http.StatusUnprocessableEntity, rewrapped: 10, remaining: 2, unopened: 2, err: "2 of them do not open"}}}
+		client = v.start()
+		stderr := quiet(t)
+		out, code = said(t, func() int {
+			return cmdRotate(client, []string{"-kind", kind, "-from", "1", "-authorization", file})
+		})
+		if all := out + stderr(); code != 1 || strings.Contains(all, "can be retired") || !strings.Contains(all, "10 keys (30 total)") ||
+			!strings.Contains(all, "KEEP the "+kind+" KEK version 1") || !slices.Equal(v.places, []string{"", "p1", "p2"}) {
+			t.Errorf("%s rows that do not open: %d, %s", kind, code, all)
+		}
 	}
 	if code := cmdRotate(client, []string{"-kind", "both", "-from", "1", "-authorization", file}); code != 2 {
 		t.Errorf("a kind that there is not: %d", code)

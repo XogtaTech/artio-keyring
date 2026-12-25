@@ -445,7 +445,7 @@ func TestIdentityWritesDoNotDeadlock(t *testing.T) {
 			return err
 		})
 		run("rotate", 4, func(*rand.Rand, int) error {
-			_, err := s.rotateBatch(ctx, 1, 5)
+			_, _, _, err := s.rotateBatch(ctx, 1, 5, "")
 			return err
 		})
 		run("erase", 2, func(r *rand.Rand, _ int) error {

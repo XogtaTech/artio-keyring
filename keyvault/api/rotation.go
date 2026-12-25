@@ -1,8 +1,12 @@
 package api
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"sync"
 
 	"github.com/xogtatech/artio-keyring/core/rotation"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
@@ -65,12 +69,59 @@ func (s *server) coverage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// place is where a rotation goes on after a bounded call.
+type place struct {
+	kind     string
+	from     int
+	after    string // a subject's identifier: it does not leave the vault
+	unopened int    // so far, from the first row on
+}
+
+// places are the latest of them, each under a random name, which is all that a caller gets.
+type places struct {
+	mu    sync.Mutex
+	at    map[string]place
+	names []string // the oldest first
+}
+
+const maxPlaces = 64
+
+func (p *places) keep(at place) (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	name := hex.EncodeToString(raw)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.at == nil {
+		p.at = map[string]place{}
+	}
+	if len(p.names) >= maxPlaces {
+		delete(p.at, p.names[0])
+		p.names = p.names[1:]
+	}
+	p.at[name], p.names = at, append(p.names, name)
+	return name, nil
+}
+
+// find is the place of that name, if it is one of this rotation.
+func (p *places) find(name, kind string, from int) (place, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	at, ok := p.at[name]
+	return at, ok && at.kind == kind && at.from == from
+}
+
 type rotateRequest struct {
 	// Kind is the KEK to rotate, operational or restricted; operational when it is not said.
-	Kind          string                 `json:"kind,omitempty"`
-	From          int                    `json:"from"`
-	Batch         int                    `json:"batch,omitempty"`
-	Max           int                    `json:"max,omitempty"`
+	Kind  string `json:"kind,omitempty"`
+	From  int    `json:"from"`
+	Batch int    `json:"batch,omitempty"`
+	Max   int    `json:"max,omitempty"`
+	// Place is that of the answer before, to go on behind the rows it looked at. Without one a
+	// call begins at the first row that is left.
+	Place         string                 `json:"place,omitempty"`
 	Authorization rotation.Authorization `json:"authorization"`
 }
 
@@ -80,9 +131,12 @@ type rotateResponse struct {
 	To        int    `json:"to"`
 	Rewrapped int    `json:"rewrapped"`
 	Remaining int    `json:"remaining"`
-	Unopened  int    `json:"unopened,omitempty"`
-	Error     string `json:"error,omitempty"`
-	Elapsed   string `json:"elapsed"`
+	// Unopened is how many rows did not open, since the call that began at the first one.
+	Unopened int `json:"unopened,omitempty"`
+	// Place is there while there are rows that this rotation has not looked at.
+	Place   string `json:"place,omitempty"`
+	Error   string `json:"error,omitempty"`
+	Elapsed string `json:"elapsed"`
 }
 
 // rotate re-wraps keys off one version onto the current one.
@@ -113,12 +167,25 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == "" {
 		req.Kind = pgstore.KindOperational
 	}
-	progress, err := s.store.RotateKind(r.Context(), req.Kind, req.From, req.Authorization, req.Batch, max, nil) // nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable -- Rotate returns the partial progress with its error by design (each batch commits), and the error branch reports only how many were rewrapped
+	req.Batch = min(req.Batch, max)
+	var at place
+	if req.Place != "" {
+		var known bool
+		if at, known = s.places.find(req.Place, req.Kind, req.From); !known {
+			writeErr(w, http.StatusConflict, "this vault does not know that place in this rotation, as after a restart: begin again without one; what was moved stays moved")
+			return
+		}
+	}
+	progress, err := s.store.RotateKind(r.Context(), req.Kind, req.From, at.after, req.Authorization, req.Batch, max, nil) // nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable -- Rotate returns the partial progress with its error by design (each batch commits), and the error branch reports only how many were rewrapped
 	if s.writeReplicationPaused(w, err, "rotation is",
 		"batches already committed stand; retry once a standby is in sync to move the rest",
 		map[string]any{"rewrapped": progress.Rewrapped}) {
 		s.log.WarnContext(r.Context(), "rotation paused", "kind", req.Kind, "from", req.From,
 			"rewrapped", progress.Rewrapped, "error", err)
+		return
+	}
+	if errors.Is(err, pgstore.ErrKEKNotHeld) {
+		writeErr(w, http.StatusBadRequest, err.Error()+". No row was looked at")
 		return
 	}
 	if err != nil {
@@ -140,18 +207,34 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 	out := rotateResponse{
 		Kind: progress.Kind, From: progress.From, To: progress.To,
 		Rewrapped: progress.Rewrapped, Remaining: progress.Remaining,
-		Unopened: progress.Unopened,
+		Unopened: at.unopened + progress.Unopened,
 		Elapsed:  progress.Elapsed.Round(1e6).String(),
 	}
-	code := http.StatusOK
+	what := "keys"
+	if progress.Kind == pgstore.KindRestricted {
+		what = "retained copies"
+	}
 	if progress.Unopened > 0 {
-		s.log.ErrorContext(r.Context(), "retained copies do not open under the KEK that they are recorded under, and were left as they are",
-			"version", progress.From, "copies", progress.Unopened, "first", progress.UnopenedOf)
-		// Not a refusal, and not done either. While there is more to move the caller goes on.
-		if !progress.Bounded {
-			code = http.StatusUnprocessableEntity
-			out.Error = itoa(progress.Unopened) + " retained copies do not open under version " + itoa(progress.From) +
-				" and were left under it; every other one was moved. The vault's log names them"
+		s.log.ErrorContext(r.Context(), what+" do not open under the KEK that they are recorded under, and were left as they are",
+			"kind", progress.Kind, "version", progress.From, "rows", progress.Unopened, "first", progress.UnopenedOf)
+	}
+	code := http.StatusOK
+	switch {
+	case progress.Last != "":
+		if out.Place, err = s.places.keep(place{progress.Kind, progress.From, progress.Last, out.Unopened}); err != nil {
+			s.log.ErrorContext(r.Context(), "no place for the next call", "error", err)
+			writeErr(w, http.StatusInternalServerError, "what this call moved is moved; ask again")
+			return
+		}
+	case out.Unopened > 0:
+		// Not a refusal, and not done either.
+		code = http.StatusUnprocessableEntity
+		out.Error = itoa(out.Unopened) + " " + what + " do not open under version " + itoa(progress.From) +
+			" and were left under it. The vault's log names them"
+		if others := out.Remaining - out.Unopened; others > 0 {
+			out.Error += ". " + itoa(others) + " more are left for another reason, such as a write that held them: run the rotation again for those"
+		} else {
+			out.Error += ". Every other one was moved"
 		}
 	}
 	writeJSON(w, code, out)

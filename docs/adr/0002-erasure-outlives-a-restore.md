@@ -68,7 +68,8 @@ every retained copy. So:
   KEK's own.
 - Retained copies have a rotation of their own (`rotate -kind restricted`), or a restricted KEK
   could not go while a hold exists. A copy keeps its class, expiry and owner.
-- A copy that does not open stays under its version and is counted there; it holds up no other.
+- A key or a copy that does not open stays under its version and is counted there; it holds up
+  no other.
 - `rotation_event` has no column for the kind. The approval at `merge_commit` names
   `<vault>/restricted`, and the log has the kind.
 - Dropping an old restricted KEK does nothing for erasure in a restored database: what a

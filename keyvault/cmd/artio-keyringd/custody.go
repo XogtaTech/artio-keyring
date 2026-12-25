@@ -142,13 +142,14 @@ func reportMissingKEKs(missing []pgstore.MissingKEK, unknown []string, onSet boo
 	for _, kind := range unknown {
 		logger.Warn("kek check: NOT CHECKED, whether a row is under a KEK that is not here could not be read in time", "kind", kind)
 	}
+	var errs []error
 	if len(lacks) > 0 {
-		return fmt.Errorf("this vault was not given every KEK that its rows need: %s", strings.Join(lacks, "; "))
+		errs = append(errs, fmt.Errorf("this vault was not given every KEK that its rows need: %s", strings.Join(lacks, "; ")))
 	}
 	if len(unknown) > 0 {
-		return fmt.Errorf("whether rows need a KEK that is not here could not be read in time: %s", strings.Join(unknown, ", "))
+		errs = append(errs, fmt.Errorf("it is NOT KNOWN whether rows need a KEK that is not here, which could not be read in time: %s", strings.Join(unknown, ", ")))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // reportKEKChecks says what is known of each KEK, by kind and version. A hex

@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -75,5 +76,36 @@ func TestAnUnapprovedRotationIsRefusedOverHTTP(t *testing.T) {
 	byVersion, _ := after["keys_by_version"].(map[string]any)
 	if byVersion["1"] != float64(1) {
 		t.Errorf("a refused rotation moved rows: %v", byVersion)
+	}
+}
+
+// A caller gets a name for the place, which says nothing and is good for that rotation alone.
+func TestAPlaceInARotationIsANameOfTheVaultsOwn(t *testing.T) {
+	var p places
+	name, err := p.keep(place{kind: "operational", from: 1, after: "customer:1", unopened: 3})
+	if err != nil || len(name) != 32 || strings.Contains(name, "customer") {
+		t.Fatal(name, err)
+	}
+	if at, ok := p.find(name, "operational", 1); !ok || at.after != "customer:1" || at.unopened != 3 {
+		t.Errorf("%+v, %v", at, ok)
+	}
+	for _, other := range []struct {
+		name, kind string
+		from       int
+	}{{name, "restricted", 1}, {name, "operational", 2}, {"customer:1", "operational", 1}, {"", "operational", 1}} {
+		if _, ok := p.find(other.name, other.kind, other.from); ok {
+			t.Errorf("%+v is a place", other)
+		}
+	}
+	for range maxPlaces {
+		if _, err := p.keep(place{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := p.find(name, "operational", 1); ok || len(p.at) != maxPlaces || len(p.names) != maxPlaces {
+		t.Errorf("%d places are kept", len(p.at))
+	}
+	if code, body := call(t, testService(t), "POST", "/v1/rotate", `{"from":1,"place":"customer:1"}`, "test-cap"); code != http.StatusConflict {
+		t.Errorf("a place that the vault never gave: %d, %v", code, body)
 	}
 }

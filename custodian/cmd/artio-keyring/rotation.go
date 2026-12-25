@@ -143,11 +143,17 @@ func cmdRotate(c *client, args []string) int {
 	// work already done survives a stopped loop — each batch commits, and a
 	// row is finished when it records the current version. Interrupting this
 	// and running it again tomorrow loses nothing.
-	total := 0
+	//
+	// Among rows that do not open a call can move nothing and still have others behind them, so
+	// the vault says where it was, and is told that by the next call.
+	total, since, place := 0, 0, ""
 	for pass := 1; ; pass++ {
 		ask := map[string]any{"from": *from, "batch": *batch, "authorization": authorization}
 		if *kind != operational { // a vault of an earlier release knows one kind, and refuses the field
 			ask["kind"] = *kind
+		}
+		if place != "" {
+			ask["place"] = place
 		}
 		body, code, err := c.do(http.MethodPost, "/v1/rotate", ask, true)
 		if err != nil {
@@ -168,6 +174,7 @@ func cmdRotate(c *client, args []string) int {
 		moved := int(numberOf(body["rewrapped"]))
 		remaining := int(numberOf(body["remaining"]))
 		total += moved
+		since += moved
 		fmt.Printf("pass %d: %d keys (%d total), %d still on version %.0f\n",
 			pass, moved, total, remaining, numberOf(body["from"]))
 		if code == http.StatusUnprocessableEntity {
@@ -178,7 +185,10 @@ func cmdRotate(c *client, args []string) int {
 		if remaining == 0 {
 			return finished(c, *kind, *from)
 		}
-		if moved == 0 {
+		if place, _ = body["place"].(string); place != "" {
+			continue
+		}
+		if since == 0 {
 			// Nothing moved and something remains: rows are locked by another
 			// rotation, or hold a version this vault cannot open. Either way
 			// looping would spin.
@@ -187,6 +197,7 @@ func cmdRotate(c *client, args []string) int {
 					"or those rows record a version this vault cannot open\n", remaining)
 			return 1
 		}
+		since = 0 // from the first row again, for what others held
 	}
 }
 

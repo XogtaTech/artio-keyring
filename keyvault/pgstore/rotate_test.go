@@ -119,7 +119,7 @@ func TestRotationIsResumableAndIdempotent(t *testing.T) {
 	grow(t, s, 2)
 
 	// One batch only, as an interrupted run would manage.
-	moved, err := s.rotateBatch(ctx, 1, 2)
+	moved, _, _, err := s.rotateBatch(ctx, 1, 2, "")
 	if err != nil {
 		t.Fatal(err)
 	}

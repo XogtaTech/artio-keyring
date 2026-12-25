@@ -413,7 +413,7 @@ func main() {
 	}
 	if *matchHexFlag {
 		if lacks != nil {
-			fmt.Fprintf(os.Stderr, "the KEKs that are here match, and one that rows need is not here: %v\n", lacks)
+			fmt.Fprintf(os.Stderr, "the KEKs that are here match. %v\n", lacks)
 			os.Exit(exitLacksKEK)
 		}
 		return
