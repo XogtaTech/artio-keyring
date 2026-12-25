@@ -77,10 +77,9 @@ cat <<'GAPS'
   - Postgres. The store's tests run against whatever ARTIO_KEYRING_TEST_DSN
     names and are skipped when it names nothing, so a green run here may
     have checked the in-memory paths alone. CI sets it.
-  - Key custody outside the process. There is no HSM or cloud KMS backend:
-    KEKs are read from owner-only files (the environment only under
-    -allow-env-secrets), and what
-    protects those files is the host's, not this repository's.
+  - A KMS. The live tests of kms skip here; make test-kms runs them
+    and the daemon against a real Vault Transit and an AWS KMS emulator, and
+    CI runs that. Nothing runs against AWS itself.
   - Destruction as an operator sees it. That a shredded key is gone from the
     database is tested; that it is gone from every backup and replica is a
     property of the estate, not of this repository.

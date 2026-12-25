@@ -1,0 +1,262 @@
+# 3. KEKs are wrapped by a KMS and opened at start
+
+Proposed, 2026-12-24. Needs the owner's security review before merge.
+
+## Context
+
+A KEK is hex in an owner-only file. Whoever holds the operational KEK file and
+a copy of the `subject` table (a backup, a standby, the mapped index file) can
+decrypt every live subject offline, and nothing records it. File permissions
+and separate custodians are all that stand in the way. A bank asks for the key
+to be in a KMS or an HSM.
+
+What the design has to fit:
+
+- A load opens millions of subject keys. A KMS call takes milliseconds and is
+  rate limited, so there cannot be one per key.
+- A read-only vault on a standby must not get the restricted KEK.
+- A KEK rotation is online, by version, and approved by a merged pull request.
+- The daemon is one static Go binary, built without cgo.
+
+## Decision
+
+**The KEK is stored only as ciphertext that a key inside the KMS is needed to
+open, and is opened into the daemon's locked memory at start.** `-kek-custody`
+names the KMS; the default, `file`, is what there was. The KEK files keep their
+names and rules and hold a wrapped KEK instead of hex:
+
+```
+artio-wrapped-key-v1.<kind>.<version>.<vault id>.<sealed KEK>.<sealed data key>
+```
+
+The KMS makes a 32-byte data key. The KEK is sealed here under that data key,
+with AES-256-GCM, and the data key is stored beside it as only the KMS can open
+it. The KMS never sees a KEK.
+
+Rows, KEK versions, rotation and the read-only refusal are untouched, because
+only how a KEK file is read has changed.
+
+### Fetching is one side, using is the other
+
+This is a rule and not a description:
+
+- **Fetching** is a provider, one small package for each KMS
+  (`kms/vaulttransit`, `kms/awskms`). It authenticates, and it creates or opens
+  one data key under a named key. It knows nothing of KEKs, vaults, kinds,
+  versions, rows or files.
+- **Using** is written once (`kms/wrapped`, and the daemon): the stored form,
+  the seal and its binding, the refusals, retries and their bound, the row
+  check, the audit line, rotation, start-up, zeroing. It never asks which
+  provider it has.
+- `kms/open` turns a name into a provider and is the only place that knows the
+  names. `kms/boundary_test.go` fails when a provider imports the using side,
+  or anything else imports or names a provider.
+
+A new KMS is then a new provider that passes one conformance suite
+(`kms/kmstest`: round trip, wrong key, wrong context, a denied identity, an old
+key version after a roll-over, a server that is unreachable, slow, throttling,
+oversized or malformed, one that repeats the request back, a certificate that
+does not verify, a redirect) and one start of a vault. Nothing that has been
+reviewed changes.
+
+The packages are a module of their own, `artio-keyring/kms`, for Artio Custody
+to use as well. It depends on `artio-secrets` for the estate's link and proxy
+rules, which `keyvault` already had through `artio-obs`. It is tagged with a
+release, `kms/vX.Y.Z`, before `keyvault` requires it, as `core` is.
+
+### Alternatives
+
+- **The KMS wraps each subject key.** The KEK would never be in our memory. It
+  costs a network call per key, or per cached key, and the subject keys would
+  be in our memory all the same: root on the host would read those instead.
+  Rejected on throughput.
+- **A layer between: many intermediate keys, opened on demand.** It bounds what
+  one read of memory yields, but a bulk load touches all of them. Not worth a
+  schema change now, and nothing here prevents it later.
+- **PKCS#11.** It needs cgo and a vendor library in the process. Rejected; see
+  below.
+
+### Binding
+
+A wrapped KEK is bound to the vault (`vault_state.vault_id`, which a standby
+shares and which the daemon reads from the database), the kind and the version.
+The binding is the associated data of our own seal, so it holds in the same way
+with every KMS, one that authenticates nothing included. The same text is
+passed to the KMS where it takes additional data (`associated_data` in Transit,
+the encryption context entry `artio-context` in AWS, which CloudTrail logs).
+That is a second lock, and no argument here rests on it.
+
+The KMS key's name comes from the daemon's flags and not from the wrapped file.
+Otherwise whoever could replace the file could name a KMS key of their own.
+
+This says a file is intact and what it was wrapped as, not that it holds the
+right KEK. So the daemon also tries each KEK on up to five rows recorded under
+its version, and refuses to start if it opens none, or if a row is recorded
+under a version above the current one: the newer KEK is then missing, and new
+subjects would go back under the one it superseded. It does so under every
+custody. A KEK that opens some of its rows and not others is a warning.
+
+Neither check is enough to destroy a hex file on. They say what the daemon held
+when it started, and the file may have changed since. `-match-hex-keks` proves
+it at the moment it is asked: it opens every wrapped KEK the vault is configured
+with, through the KMS and with the vault's identity, and compares each with its
+hex file in memory. A version that is missing, extra or different is a refusal,
+and so is one whose sampled rows did not all open.
+
+What it costs a start does not depend on the size of the vault. Operational
+rows are read in the order of the index a rotation already uses
+(`subject_rotation_idx`), so no index is added. Each version has two seconds. A
+version not sampled by then is logged as `NOT CHECKED`, by kind and version, and
+the daemon starts: it is a check of what the operator did, and not worth an
+outage. Two cases can run out of time on a large vault: a version just drained
+by a rotation, until the table is vacuumed, and a version with few or no
+retained copies, which have no index by version. An index for the second would
+cost every retention hold a write for the sake of a start.
+
+The resolve index also holds a version for each key, but it is loaded after the
+KEKs and has the same rows to go through.
+
+Milliseconds on 5 million subjects and 5 million retained copies, PostgreSQL 17
+in a container on a laptop, planner statistics from before the rotation, cold
+cache then warm. "Equality" is the plain `dek_version = $1 LIMIT 5`:
+
+| | Equality | As built |
+|---|---|---|
+| Operational, 3 rows left at the end of the table | 1,064 / 437 (whole table) | 0.32 / 0.06 (4 blocks) |
+| Operational, common | 0.24 / 0.05 | 0.23 / 0.03 |
+| Operational, absent | 0.19 / 0.06 | 0.42 / 0.03 |
+| Operational, absent, generic plan | 1,327 / 404 (whole table) | 0.14 / 0.03 |
+| Operational, 3 rows left, not yet vacuumed | 1,529 / 803 | 1,900 / 123 |
+| Restricted, common | | 1.6 / 0.1 |
+| Restricted, absent | | 754 / 115 (whole table) |
+
+### Failure
+
+| When | What happens |
+|---|---|
+| At start, the KMS does not answer: a transport error, a throttle or a 5xx | The request is tried up to three times more, after 1, 2 and 4 seconds, with 15 seconds for a try and **45 seconds for the whole start**. Then the daemon logs why and exits, and the supervisor restarts it |
+| At start, the KMS refuses, its certificate does not verify, or the KEK is for something else | The daemon logs why and exits at once. There is never a fallback to a file |
+| While running, the KMS is down | Nothing. Every operation goes on, for however long; the KMS is not called again |
+| The database fails over during an outage | The primary's daemon moves to the promoted database on `SIGHUP`, with the KEKs it holds. A read-only daemon goes on resolving |
+| `SIGHUP` reaches a daemon that is still starting | It is kept, and acted on once the vault serves |
+| A subject is erased or linked while the index is loaded again after a move | The change holds: it is applied to the index being loaded as well. The listener moves to the new database before the load begins, so what other vault processes change is heard |
+| A restart during an outage | It waits for the KMS and starts by itself when the KMS is back. Until then that daemon serves nothing, so do not restart one to follow a failover |
+| The KMS key is disabled | Running daemons keep their KEK; the next start fails. To cut access now, stop the daemons too |
+| The KMS key is deleted or lost | No KEK opens again, and once the last daemon stops neither does any subject's data |
+
+**Open: the primary's host is lost during a KMS outage.** What is left is the
+read-only daemon at the other site. After its database is promoted it goes on
+resolving and refuses the rest with a 403, because it was started read-only and
+has no restricted KEK. To become the primary it has to be restarted with the
+primary's settings, which waits for the KMS. So new subjects and erasures wait
+too. Three ways to answer that:
+
+1. *As it is.* Reads survive, writes wait for the KMS.
+2. *The read-only daemon takes the primary's role on an operator's `SIGHUP`, once
+   its database is promoted, without the restricted KEK.* Its operational KEK is
+   all that resolving, minting, erasing, linking and purging need. A load that
+   names a retention class and an investigation are refused with a 503 that says
+   why, until the daemon is restarted with the primary's settings. An erasure
+   cannot skip a retained copy: the copy is made when the class is named, before
+   the data is encrypted, so a refused load leaves nothing to retain.
+3. *The other site holds the restricted KEK wrapped, and an identity that may
+   open it, used only after a promotion.* It heals by itself, and the read-only
+   site can then always open the restricted KEK, which is what it must not.
+
+The second is recommended. It changes what a read-only vault may become, so it
+is the owner's decision and is not built.
+
+Offline escrow of a KEK in the clear would cover the last row and reopen the
+gap this closes. It is the estate's decision; the product does not make copies.
+
+### The KMS key's own rotation
+
+The KMS keeps the old versions of a rolled-over key, so wrapped KEKs still open
+and nothing has to be done. `-rewrap-kek` opens a wrapped KEK and wraps it again
+under the key's current version, for when an old one is to be retired (Transit's
+`min_decryption_version`). It is the same KEK, so no row changes. The identity
+that runs it must be allowed to open as well as to create.
+
+### Providers
+
+| | Now | Why |
+|---|---|---|
+| HashiCorp Vault Transit | Yes | On-premises estates already run Vault for Artio. The data key is made here and encrypted by Transit: its own data-key endpoint takes no associated data, and this way a custodian's identity needs only `encrypt`. Tested against a real Vault |
+| AWS KMS | Yes | `GenerateDataKey` and `Decrypt`. Tested against an emulator; the request signature against AWS's published example. **Not run against AWS itself** |
+| GCP Cloud KMS, Azure Key Vault | No | Each would be a provider. Neither is claimed until it has passed the suite against the real service |
+
+Each is plain HTTPS, with the certificate verified, TLS 1.3 (`ARTIO_TLS_MIN=1.2`
+lowers it), the estate's proxy rule, and no redirect to another origin. The AWS
+SDK would add about a dozen modules to a process that holds keys, for one
+signature of some forty lines. What that gives up is IAM roles for service
+accounts (web identity) on EKS: use Pod Identity, or an instance or task role.
+
+### Reaching an HSM
+
+There is no PKCS#11 in the daemon, and this does not claim an HSM on its own.
+The key is in hardware when the KMS keeps it there:
+
+- AWS KMS keeps its keys in HSMs, and its external key store (XKS) uses a key
+  held in the customer's own HSM or key manager, outside AWS.
+- Vault Enterprise can seal itself with an HSM over PKCS#11, which protects
+  Transit's keys where they are stored; in use they are in Vault's memory. Its
+  managed keys delegate to an HSM. That key type has not been tested here.
+
+### Identities
+
+| Identity | Operational key | Restricted key |
+|---|---|---|
+| Custodians, who run `-wrap-kek` | create | create, by the restricted custodians |
+| The primary | open | open |
+| A read-only vault | open | none |
+
+To create is `encrypt` in Transit and `kms:GenerateDataKey` in AWS; to open is
+`decrypt` and `kms:Decrypt`.
+
+`-wrap-kek` is a mode of `artio-keyringd`, as `-migrate` and `-build-index` are,
+so there is one implementation, and it uses no database. The KMS enforces the
+table; the daemon cannot see its own policy.
+
+The daemon needs the KMS for a second at start, so it revokes the token of an
+AppRole or Kubernetes login as soon as the KEKs are open, or could not be. This
+is best effort and logged when it fails: the token's own lifetime is the limit
+then. A token the operator supplied is theirs and is left alone.
+
+## Moving an existing vault
+
+1. Create the two KMS keys and the identities. A Transit key keeps Vault's
+   defaults: `exportable` or `allow_plaintext_backup` would let it leave Vault,
+   which undoes this decision and cannot be reversed for that key, and
+   `deletion_allowed` would let one call lose the vault. `-wrap-kek` warns about
+   them when its identity may read the key. AWS KMS has no such export.
+2. Wrap every KEK in use, prior ones included, at the version it has now.
+3. Point the KEK files at the wrapped forms, add the flags and restart. A
+   prior list is `version:<wrapped>`. The log has a `kek check` line for each
+   kind and version.
+4. Do the same for each read-only vault, with its own identity.
+5. Copy the wrapped files somewhere else as well. Without them the KMS opens
+   nothing, and once the hex is gone they are the only form of the KEKs.
+6. Run `artio-keyringd -match-hex-keks` with the vault's settings, naming each hex
+   file by the variable of its wrapped one with `_HEX_FILE`
+   (`ARTIO_KEYRING_KEK_HEX_FILE`). When it exits 0, destroy the hex files and every
+   copy of them, at once: it speaks for the moment it ran.
+
+No row is rewritten. Before step 6, going back is the old files and no flags.
+If a copy of the hex may be out of reach, rotate the KEK afterwards.
+
+## What it does not do
+
+It does not protect a running host: the KEK is in the daemon's memory, and root
+there can read it. It does not stop whoever holds both the wrapped file and an
+identity the KMS accepts; it makes them ask, on the record, while the KMS can
+still refuse. The [threat model](../THREAT-MODEL.md#keks-in-a-kms) has the
+table.
+
+## Consequences
+
+The KMS is now needed to start, and losing its key loses the vault. A vault id
+matters more: a database rebuilt by a logical restore must keep the
+`vault_state` row, or no wrapped KEK opens for it (`UPDATE vault_state SET
+vault_id = …` puts it back). Both KEKs take `-kek-version`, so under a KMS a
+rotation wraps a new restricted KEK as well and keeps the old one as a prior
+for as long as a retained copy is under it.

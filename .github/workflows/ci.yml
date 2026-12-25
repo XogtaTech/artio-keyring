@@ -173,7 +173,7 @@ jobs:
   dr:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    name: DR topology (make test-dr, test-linked)
+    name: DR topology (make test-dr, test-linked, test-kms)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -199,6 +199,13 @@ jobs:
           # the runner's default limit.
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           make test-linked
+
+      # KEKs wrapped by a real Vault Transit (and an AWS KMS emulator): the move
+      # from hex files, wrong files, an outage, a rotation.
+      - name: make test-kms
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          make test-kms
 
       # On pairs of its own; it leaves none.
       - name: make test-older-image

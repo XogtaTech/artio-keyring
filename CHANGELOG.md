@@ -2,6 +2,51 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.7.0 (unreleased)
+
+### Added
+- KEKs can be kept in a KMS. `-kek-custody vault-transit` or `aws-kms` makes
+  the KEK files hold ciphertext that needs a key in HashiCorp Vault Transit or
+  AWS KMS to open, once per KEK at start, so the files and a copy of the table
+  no longer decrypt anything offline. `-kms-key` and `-kms-key-restricted` name
+  the keys. Each wrapped KEK is bound to its vault, kind and version. The daemon
+  refuses to start on any other, when the KMS refuses or cannot be reached, and
+  when a KEK opens none of a sample of the rows recorded under its version (a
+  version it cannot sample within two seconds is logged as `NOT CHECKED`). A KMS
+  that does not answer is tried for up to 45 seconds. The token of an AppRole or
+  Kubernetes login is revoked once the KEKs are open. Each use of a KMS key is
+  one `"msg":"key custody"` log line with the KMS's own request id where it
+  returned one. The KEK is still in the daemon's memory while it runs
+  ([ADR 0003](docs/adr/0003-keks-are-wrapped-by-a-kms.md)).
+- `artio-keyringd -wrap-kek operational|restricted` wraps a hex KEK from
+  standard input, and warns when the Transit key could leave Vault
+  (`exportable`, `allow_plaintext_backup`) or be deleted. An existing vault moves
+  by wrapping the KEKs it has; no row is re-encrypted. `-rewrap-kek` wraps one
+  again after the KMS key has rolled over.
+- `SIGHUP` makes `artio-keyringd` read its DSN file again and move to the
+  database it names, once that one shows this vault's id and, for a primary, is
+  promoted. A failover then needs no restart, and so nothing that holds the KEKs.
+- `artio-keyringd -match-hex-keks` opens every wrapped KEK a vault is configured
+  with and compares each with the hex file it came from, version by version. Its
+  exit status is what the hex files may be destroyed on.
+- `artio-keyringd -check-keks` opens every KEK a vault is configured with, checks them
+  against rows and exits: whether a start now would have its keys.
+- Module `artio-keyring/kms`: what fetches a data key from a KMS, one provider
+  for each, apart from what uses it, and a conformance suite for providers.
+
+The default is unchanged: hex KEKs in owner-only files.
+
+### Changed
+- A vault on hex KEK files makes the same checks at start: it refuses to serve
+  when a KEK opens none of a sample of the rows recorded under its version, or
+  when a row is recorded under a version above `-kek-version`.
+
+### Fixed
+- A link made while a vault process was not listening for it was not noticed: a
+  dropped connection, or a read-only vault, which hears no notification. New
+  data for that identifier went on under its own key instead of its master's.
+  Each sweep for erasures now looks for links too.
+
 ## v1.6.7 (unreleased)
 
 ### Fixed

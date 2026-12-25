@@ -34,18 +34,24 @@ the [Artio data platform](https://github.com/xogtatech/artio).
 | Read-only vault on a standby | Implemented; see the threat model for what it can read |
 | KEK rotation | Implemented: online, resumable, approved by a merged pull request |
 | Authorised reads for engines (`POST /v1/reveal/decrypt`, `POST /v1/reveal/check`, `POST /v1/reveal/export`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, optional rate, expiry) instead of the shared token and capability; a grant reveals at most `bulk_above` values in the clear per (sliding) window and one run at most `bulk_above` in all (default 10,000), beyond which values leave only as an HPKE-sealed export to a recipient key the grant names; failed reveals are refunded and bounded by `max_failed_rows`; ceilings, rate and run counts are kept in the vault's Postgres, shared by replicas and kept across restarts; an erasure waits for reveals in flight on its subject; a check answers whether a grant covers a request without charging it; every request audited without values |
-| HSM / cloud KMS custody of the KEKs | Not implemented. KEKs come from owner-only files (or, under `-allow-env-secrets`, the environment) |
+| KMS custody of the KEKs (`-kek-custody`) | Implemented for HashiCorp Vault Transit (tested against Vault 2.2.2) and AWS KMS (tested against an emulator, not yet against AWS): the KEK files hold ciphertext the KMS opens at start. The default is hex KEKs in owner-only files |
 
-The current release is v1.5.0 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
+The current release is v1.6.6 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
 records why this is a separate product from Artio Custody, and
 [docs/history/design-notes.md](docs/history/design-notes.md) holds the
 design reasoning and measurements that used to live here.
 
 ## What it does not do
 
-- **No HSM or cloud KMS backend.** KEKs come from owner-only files or the
-  environment, so whoever holds the operational KEK and a copy of the table
-  can decrypt offline. Keep their custodians separate.
+- **A KMS holds the KEKs at rest, not in use.** Under `-kek-custody` the
+  daemon asks the KMS to open each KEK at start and then keeps it in locked
+  memory, so root on a vault host can still read it there. Without
+  `-kek-custody`, KEKs are hex in owner-only files, and whoever holds the
+  operational KEK and a copy of the table can decrypt offline: keep their
+  custodians separate.
+- **No PKCS#11.** It needs cgo, and the daemon is one static Go binary. An
+  on-premises HSM is reached through a KMS that uses it
+  ([ADR 0003](docs/adr/0003-keks-are-wrapped-by-a-kms.md#reaching-an-hsm)).
 - **The read-only (cloud) vault can decrypt everything it serves.** It holds
   the operational KEK, and its standby holds every wrapped key. It cannot
   mint, erase, link or purge, refuses to start with the restricted KEK, and
@@ -127,13 +133,94 @@ in `PGPASSWORD`.
 
 | Secret | Variable (`_FILE` preferred) |
 |---|---|
-| Operational KEK, hex | `ARTIO_KEYRING_KEK` |
-| Restricted KEK, hex. Primary only: a read-only vault refuses to start with it (or its prior versions) set | `ARTIO_KEYRING_KEK_RESTRICTED` |
-| Prior KEK versions during a rotation, `version:hex` separated by commas or newlines | `ARTIO_KEYRING_KEK_PRIOR`, `ARTIO_KEYRING_KEK_RESTRICTED_PRIOR` |
+| Operational KEK, hex (or its wrapped form under `-kek-custody`) | `ARTIO_KEYRING_KEK` |
+| Restricted KEK, the same. Primary only: a read-only vault refuses to start with it (or its prior versions) set | `ARTIO_KEYRING_KEK_RESTRICTED` |
+| Prior KEK versions during a rotation, `version:KEK` separated by commas or newlines | `ARTIO_KEYRING_KEK_PRIOR`, `ARTIO_KEYRING_KEK_RESTRICTED_PRIOR` |
 | Bearer token for every data endpoint (unset refuses them all) | `ARTIO_KEYRING_API_TOKEN` |
 | Capability for decrypt, identity, erasure, rotation, holds | `ARTIO_KEYRING_RESTRICTED_CAPABILITY` |
 | Database DSN | `ARTIO_KEYRING_DSN` |
 | Opt in to reading every variable above from the plain environment, warned about (not a secret; the flag `-allow-env-secrets` is equivalent) | `ARTIO_ALLOW_ENV_SECRETS=1` |
+
+### KEKs in a KMS
+
+In Vault, create a key for each KEK with Transit's defaults:
+
+```sh
+vault write -f transit/keys/keyring-operational
+vault write -f transit/keys/keyring-restricted
+```
+
+**Never set `exportable` or `allow_plaintext_backup` on them, and leave
+`deletion_allowed` false.** Either of the first two lets the wrapping key be
+read out of Vault, after which the wrapped KEKs open offline again, and Vault
+cannot turn either off once it is on. `-wrap-kek` warns about all three when its
+identity may read the key (`read` on `transit/keys/<name>`); it does not need
+to. Keep `update` on `transit/keys/<name>/config` from the custodians and the
+daemons.
+
+```sh
+export VAULT_ADDR=https://vault.example:8200 VAULT_CACERT=/etc/ssl/vault-ca.pem
+export VAULT_ROLE_ID=… VAULT_SECRET_ID_FILE=/run/keyring/vault-secret-id
+KMS="-kek-custody vault-transit -kms-key transit/keyring-operational -kms-key-restricted transit/keyring-restricted"
+VAULT_ID=$(psql -Atc 'SELECT vault_id FROM vault_state')
+
+# As the custodian, whose Vault identity may only encrypt:
+openssl rand -hex 32 | artio-keyringd $KMS -wrap-kek operational -kek-version 1 -vault-id $VAULT_ID > kek.wrapped
+openssl rand -hex 32 | artio-keyringd $KMS -wrap-kek restricted  -kek-version 1 -vault-id $VAULT_ID > kek-restricted.wrapped
+
+# The daemon, whose identity may only decrypt, with the wrapped files as its KEK files:
+artio-keyringd $KMS -addr :18090 -tls-cert … -tls-key …
+```
+
+**An existing vault** wraps the KEKs it already has (`< /run/keyring/kek`
+instead of `openssl rand`, at the version they have now), and its prior ones
+at theirs, points `ARTIO_KEYRING_KEK_FILE` and the others at the results, and
+restarts with the flags. No row changes. Before it serves, the daemon tries each
+KEK on a sample of the rows recorded under its version, refuses to start if it
+opens none, and logs a `kek check` line for each kind and version.
+
+The hex files still decrypt the table, so they have to go, with every backup of
+them. First keep a second copy of the wrapped files, which from then on are the
+only form of the KEKs. Then run `artio-keyringd -match-hex-keks` with the vault's
+settings and the hex files named beside the wrapped ones
+(`ARTIO_KEYRING_KEK_HEX_FILE` and so on): it opens each wrapped KEK now, compares
+it with its hex file, and exits 0 only if all of them match.
+
+For AWS KMS, `-kek-custody aws-kms` and key ARNs. Credentials are the task's or
+instance's role, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY_FILE`;
+`AWS_ENDPOINT_URL_KMS` names a private or FIPS endpoint. Vault takes
+`VAULT_TOKEN_FILE`, AppRole or `VAULT_K8S_ROLE`.
+
+- **The KMS is asked when a daemon starts and never again**, so an outage of it
+  stops nothing that runs:
+
+  | While the KMS is down | Primary | Read-only vault |
+  |---|---|---|
+  | Encrypt and decrypt for known subjects | works | decrypts |
+  | New subjects | works | refused, as always |
+  | Loads naming a retention class, investigations | works | refused, as always |
+  | Erasure, links, purges, re-wrapping rows in a KEK rotation | works | refused, as always |
+  | Its database fails over | follows on `SIGHUP` and goes on | decrypts, and stays read-only |
+  | Start, restart, a new KEK version | waits for the KMS | waits for the KMS |
+
+  A daemon started in an outage tries for 45 seconds, exits and is started again
+  by its supervisor (systemd's `Restart=on-failure` with a `RestartSec` of a
+  second or more never meets its start limit), so it comes up by itself once the
+  KMS is back. One the KMS refuses exits at once.
+- **`SIGHUP` moves a daemon to the database its DSN file now names**, after
+  checking that it is this vault's and, for a primary, promoted. The KEKs stay in
+  memory. Use it, and not a restart, when the database fails over.
+- **Losing the KMS key loses the vault.** Nothing else opens the KEKs, so
+  protect the key from deletion and back up Vault as you would the database.
+- **A read-only vault** gets an identity that may decrypt with the operational
+  KEK's key only.
+- **When the KMS key rolls over**, wrapped KEKs still open. `-rewrap-kek
+  operational < kek.wrapped`, with the flags of `-wrap-kek`, wraps one again
+  under the new version.
+- **A KEK rotation** is as before, except that each new KEK is wrapped at its
+  new version. `-kek-version` applies to both KEKs, so wrap a new restricted
+  KEK too, and list the old one in `ARTIO_KEYRING_KEK_RESTRICTED_PRIOR` for as
+  long as retained copies are under it.
 
 The operator CLI `artio-keyring` reads `ARTIO_KEYRING_URI`, and reads
 `ARTIO_KEYRING_API_TOKEN` and `ARTIO_KEYRING_RESTRICTED_CAPABILITY` the same
@@ -407,6 +494,7 @@ the store and API tests run rather than skip.
 | `core/hygiene` | the memory protections a process holding keys applies |
 | `core/pgschema` | the schema, embedded so it cannot drift from the binary |
 | `core/secretenv` | secrets from owner-only `*_FILE` files, or the environment |
+| `kms` | keys that only a KMS can open: one provider for each KMS, and what uses them (a module of its own) |
 | `keyvault/pgstore` | the store, the replication gate, and the rotation |
 | `keyvault/api` | the wire surface |
 | `keyvault/cmd/artio-keyringd` | the daemon |

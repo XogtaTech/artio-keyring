@@ -4,16 +4,17 @@ PG      ?= artio-keyring-test-pg
 PGPORT  ?= 5455
 TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=disable
 
-.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked clean
+.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms clean
 
 all: fmt vet test
 
 fmt:
-	@gofmt -l -w core keyvault custodian
+	@gofmt -l -w core kms keyvault custodian
 
 vet:
 	@cd core && go vet ./...
 	@cd client && go vet ./...
+	@cd kms && go vet ./...
 	@cd keyvault && go vet ./...
 	@cd custodian && go vet ./...
 
@@ -22,11 +23,12 @@ vet:
 test:
 	@cd core && go test ./... -count=1
 	@cd client && go test ./... -count=1
+	@cd kms && go test ./... -count=1
 	@cd custodian && go build ./...
 	@cd keyvault && ARTIO_KEYRING_TEST_DSN="$(TEST_DSN)" go test ./... -count=1
 
 test-db:
-	@docker rm -f $(PG) >/dev/null 2>&1 || true
+	@docker rm -fv $(PG) >/dev/null 2>&1 || true
 	docker run -d --name $(PG) \
 		-e POSTGRES_PASSWORD=dev -e POSTGRES_DB=artio_keyring \
 		-p $(PGPORT):5432 postgres:17-alpine >/dev/null
@@ -38,7 +40,7 @@ test-db:
 	done; echo " timed out"; exit 1
 
 test-db-down:
-	@docker rm -f $(PG) >/dev/null 2>&1 || true
+	@docker rm -fv $(PG) >/dev/null 2>&1 || true
 
 # A primary with a synchronous standby — the only configuration in which
 # Artio Keyring will mint. Use this to see the replication gate refuse.
@@ -73,5 +75,11 @@ test-older-image:
 # (primary and read-only standby) and the CLI, against that pair.
 test-linked:
 	@deploy/testenv/linked.sh
+
+# KEKs kept in a KMS: a real Vault Transit and an AWS KMS emulator in
+# containers, then the daemon with Vault against that pair, whose standby it
+# promotes at the end.
+test-kms:
+	@deploy/testenv/kms.sh
 
 clean: test-db-down dr-down

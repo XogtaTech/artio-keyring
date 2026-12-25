@@ -1,0 +1,286 @@
+// Package awskms fetches data keys from AWS KMS over its JSON API, signed here
+// with Signature Version 4 rather than through the SDK: two operations do not
+// justify its modules.
+//
+// Credentials are AWS_ACCESS_KEY_ID with AWS_SECRET_ACCESS_KEY (and
+// AWS_SESSION_TOKEN) from their _FILE form, or else the container's (ECS, EKS
+// Pod Identity) or the instance's role (IMDSv2). AWS_ENDPOINT_URL_KMS names a
+// private or FIPS endpoint, AWS_CA_BUNDLE its CA. The region is the key ARN's.
+package awskms
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	secrets "github.com/xogtatech/artio-ingest/artio-secrets"
+	"github.com/xogtatech/artio-keyring/kms"
+	"github.com/xogtatech/artio-keyring/kms/internal/link"
+)
+
+// Provider is a kms.Provider. A key is named by its ARN.
+type Provider struct {
+	client   *http.Client
+	endpoint string
+	creds    credentials
+}
+
+type credentials struct{ id, secret, session string }
+
+// New reads the environment. secret reads a credential.
+func New(secret func(name string) (string, error)) (*Provider, error) {
+	p := &Provider{endpoint: strings.TrimRight(strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL_KMS")), "/")}
+	if p.endpoint != "" {
+		if err := secrets.CheckArtioEndpoint("AWS_ENDPOINT_URL_KMS", p.endpoint); err != nil {
+			return nil, err
+		}
+	}
+	var err error
+	if p.client, err = link.Client(os.Getenv("AWS_CA_BUNDLE")); err != nil {
+		return nil, err
+	}
+	p.creds.id = os.Getenv("AWS_ACCESS_KEY_ID")
+	if p.creds.secret, err = secret("AWS_SECRET_ACCESS_KEY"); err != nil {
+		return nil, err
+	}
+	if p.creds.session, err = secret("AWS_SESSION_TOKEN"); err != nil {
+		return nil, err
+	}
+	if (p.creds.id == "") != (p.creds.secret == "") {
+		return nil, errors.New("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY_FILE go together; set both, or neither to use the task's or instance's role")
+	}
+	return p, nil
+}
+
+// A key ARN and not an alias: an alias can be pointed at another key.
+var keyRE = regexp.MustCompile(`^arn:(aws|aws-us-gov|aws-cn):kms:([a-z0-9-]+):[0-9]{12}:key/[A-Za-z0-9-]+$`)
+
+// contextKey is the one entry of the encryption context, which CloudTrail logs
+// and a key policy can condition on.
+const contextKey = "artio-context"
+
+// Create implements kms.Provider with GenerateDataKey.
+func (p *Provider) Create(ctx context.Context, key, aad string) (kms.DataKey, error) {
+	var out struct{ Plaintext, CiphertextBlob []byte }
+	ref, err := p.call(ctx, "GenerateDataKey", key, map[string]any{
+		"KeyId": key, "KeySpec": "AES_256", "EncryptionContext": map[string]string{contextKey: aad},
+	}, &out)
+	if err == nil {
+		err = link.CheckDataKey(out.Plaintext)
+	}
+	if err == nil && len(out.CiphertextBlob) == 0 {
+		err = errors.New("AWS KMS GenerateDataKey: the answer holds no ciphertext")
+	}
+	if err != nil {
+		clear(out.Plaintext)
+		return kms.DataKey{}, err
+	}
+	return kms.DataKey{Key: out.Plaintext, Sealed: base64.RawURLEncoding.EncodeToString(out.CiphertextBlob), Ref: ref}, nil
+}
+
+// Open implements kms.Provider with Decrypt.
+func (p *Provider) Open(ctx context.Context, key, sealed, aad string) ([]byte, string, error) {
+	ct, err := base64.RawURLEncoding.DecodeString(sealed)
+	if err != nil {
+		return nil, "", errors.New("the sealed data key is damaged: it is not base64url")
+	}
+	var out struct{ Plaintext []byte }
+	ref, err := p.call(ctx, "Decrypt", key, map[string]any{
+		"KeyId": key, "CiphertextBlob": ct, "EncryptionContext": map[string]string{contextKey: aad},
+	}, &out)
+	if err == nil {
+		err = link.CheckDataKey(out.Plaintext)
+	}
+	if err != nil {
+		clear(out.Plaintext)
+		return nil, ref, err
+	}
+	return out.Plaintext, ref, nil
+}
+
+// Close implements kms.Provider. There is nothing to give back.
+func (p *Provider) Close(context.Context) error { return nil }
+
+func (p *Provider) call(ctx context.Context, op, key string, in, out any) (ref string, err error) {
+	m := keyRE.FindStringSubmatch(key)
+	if m == nil {
+		return "", fmt.Errorf("the AWS KMS key %q is not a key ARN (arn:aws:kms:<region>:<account>:key/<id>; an alias is refused, because it can be pointed at another key)", key)
+	}
+	creds, err := p.credentials(ctx)
+	if err != nil {
+		return "", fmt.Errorf("AWS credentials: %w", err)
+	}
+	partition, region := m[1], m[2]
+	endpoint := p.endpoint
+	if endpoint == "" {
+		endpoint = "https://kms." + region + ".amazonaws.com"
+		if partition == "aws-cn" {
+			endpoint += ".cn"
+		}
+	}
+	body, err := json.Marshal(in)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	req.Header.Set("X-Amz-Target", "TrentService."+op)
+	signV4(req, body, creds, region, "kms", time.Now())
+	raw, resp, err := link.Send(p.client, req)
+	if err != nil {
+		return "", fmt.Errorf("AWS KMS %s: %w", op, err)
+	}
+	defer clear(raw)
+	ref = resp.Header.Get("X-Amzn-Requestid")
+	if resp.StatusCode != http.StatusOK {
+		var e struct {
+			Type    string `json:"__type"`
+			Message string `json:"message"` // matched without case: KMS sends both spellings
+		}
+		_ = json.Unmarshal(raw, &e)
+		err := link.Refused(resp.StatusCode, e.Type+" "+e.Message,
+			[]byte(creds.secret), []byte(creds.session), []byte(req.Header.Get("Authorization")))
+		if strings.Contains(e.Type, "ThrottlingException") || strings.Contains(e.Type, "KMSInternalException") { // AWS throttles with a 400
+			err = kms.Unavailable(err)
+		}
+		return ref, fmt.Errorf("AWS KMS %s with %s: %w", op, key, err)
+	}
+	if json.Unmarshal(raw, out) != nil {
+		return ref, fmt.Errorf("AWS KMS %s: the answer is not the JSON expected", op)
+	}
+	return ref, nil
+}
+
+// credentials returns the configured credentials or the platform's.
+func (p *Provider) credentials(ctx context.Context) (credentials, error) {
+	if p.creds.id != "" {
+		return p.creds, nil
+	}
+	if rel := os.Getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"); rel != "" {
+		return p.roleCredentials(ctx, "http://169.254.170.2"+rel, nil)
+	}
+	if full := os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI"); full != "" {
+		// Written by the platform (EKS Pod Identity), not by the operator.
+		hdr := http.Header{}
+		if f := os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"); f != "" {
+			tok, err := os.ReadFile(f) // #nosec G304 G703 -- the path the platform's credential agent sets
+			if err != nil {
+				return credentials{}, err
+			}
+			hdr.Set("Authorization", strings.TrimSpace(string(tok)))
+		} else if tok := os.Getenv("AWS_CONTAINER_AUTHORIZATION_TOKEN"); tok != "" {
+			hdr.Set("Authorization", tok)
+		}
+		return p.roleCredentials(ctx, full, hdr)
+	}
+	// IMDSv2: a session token, the role's name, its credentials.
+	const imds = "http://169.254.169.254/latest/"
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tok, err := p.metadata(ctx, http.MethodPut, imds+"api/token", http.Header{"X-Aws-Ec2-Metadata-Token-Ttl-Seconds": {"60"}})
+	if err != nil {
+		return credentials{}, fmt.Errorf("none configured, and no instance role: %w", err)
+	}
+	hdr := http.Header{"X-Aws-Ec2-Metadata-Token": {string(tok)}}
+	const roles = imds + "meta-data/iam/security-credentials/"
+	role, err := p.metadata(ctx, http.MethodGet, roles, hdr)
+	if err != nil {
+		return credentials{}, fmt.Errorf("instance role: %w", err)
+	}
+	name, _, _ := strings.Cut(string(role), "\n")
+	return p.roleCredentials(ctx, roles+url.PathEscape(strings.TrimSpace(name)), hdr)
+}
+
+func (p *Provider) roleCredentials(ctx context.Context, from string, hdr http.Header) (credentials, error) {
+	// Plain http only where the platform's agents live, on this host.
+	u, err := url.Parse(from)
+	if err != nil || (u.Scheme != "https" && !secrets.ProxyAlwaysDirect(u.Hostname())) {
+		return credentials{}, errors.New("the credential endpoint is plain http and not on this host")
+	}
+	raw, err := p.metadata(ctx, http.MethodGet, from, hdr)
+	if err != nil {
+		return credentials{}, err
+	}
+	defer clear(raw)
+	var c struct{ AccessKeyId, SecretAccessKey, Token string }
+	if err := json.Unmarshal(raw, &c); err != nil || c.AccessKeyId == "" || c.SecretAccessKey == "" {
+		return credentials{}, errors.New("the credential endpoint returned no key")
+	}
+	return credentials{c.AccessKeyId, c.SecretAccessKey, c.Token}, nil
+}
+
+func (p *Provider) metadata(ctx context.Context, method, from string, hdr http.Header) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, from, nil) // #nosec G704 -- the platform's credential endpoint (checked in roleCredentials) or the fixed instance metadata address
+	if err != nil {
+		return nil, err
+	}
+	if hdr != nil {
+		req.Header = hdr
+	}
+	body, resp, err := link.Send(p.client, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		clear(body)
+		return nil, fmt.Errorf("%s: %w", req.URL.Host, link.Refused(resp.StatusCode, ""))
+	}
+	return body, nil
+}
+
+// signV4 signs req, whose path is "/" and which has no query, with AWS
+// Signature Version 4.
+func signV4(req *http.Request, body []byte, c credentials, region, service string, now time.Time) {
+	stamp := now.UTC().Format("20060102T150405Z")
+	req.Header.Set("X-Amz-Date", stamp)
+	if c.session != "" {
+		req.Header.Set("X-Amz-Security-Token", c.session)
+	}
+	var headers strings.Builder
+	var names []string
+	for _, h := range []string{"content-type", "host", "x-amz-date", "x-amz-security-token", "x-amz-target"} { // sorted
+		v := req.Header.Get(h)
+		if h == "host" {
+			v = req.URL.Host
+		}
+		if v != "" {
+			names = append(names, h)
+			headers.WriteString(h + ":" + v + "\n")
+		}
+	}
+	signed := strings.Join(names, ";")
+	canonical := strings.Join([]string{req.Method, "/", "", headers.String(), signed, hexSHA256(body)}, "\n")
+	scope := strings.Join([]string{stamp[:8], region, service, "aws4_request"}, "/")
+	key := []byte("AWS4" + c.secret)
+	for _, part := range strings.Split(scope, "/") {
+		key = hmacSHA256(key, part)
+	}
+	sig := hmacSHA256(key, strings.Join([]string{"AWS4-HMAC-SHA256", stamp, scope, hexSHA256([]byte(canonical))}, "\n"))
+	req.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%x", c.id, scope, signed, sig))
+}
+
+func hexSHA256(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func hmacSHA256(key []byte, msg string) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(msg))
+	return m.Sum(nil)
+}
