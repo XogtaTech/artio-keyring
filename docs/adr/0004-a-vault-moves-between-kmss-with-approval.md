@@ -14,7 +14,8 @@ be able to move the vault to a KMS of their own and lock its owner out.
 
 **Through Artio, nobody moves a vault to another KMS, or retires the previous one,
 without a signature by the approver of the KMS it leaves.** This starts once the hex
-files are destroyed: until then whoever has those has the KEKs.
+files are destroyed: until then whoever has those has the KEKs. So the vault records with
+`key-set forgotten` that they are gone, and `request-switch` refuses before that.
 
 ### Key sets
 
@@ -136,7 +137,7 @@ There is no command from a KMS to hex files.
 ### A vault whose database keeps a record of its key versions
 
 Artio Custody is one. It uses the same package and gives its command more to ask
-(`set.Command`; the Keyring sets none of these, and its command does what the table says):
+(`set.Command`; of these the Keyring has only the one about another copy):
 
 - `add` makes a version above every one the set has, had, or that the database knows of. An
   older set that was put back would else give a used number to another key.

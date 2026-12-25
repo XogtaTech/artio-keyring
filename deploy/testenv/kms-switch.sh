@@ -107,6 +107,8 @@ rm "$W/kek" "$W/restricted" # from here the KMS alone has them
 start; seal; all_open "on $FROM"
 
 say "who may move it"
+fails "the hex files they came from" key_set request-switch -base "$BASE" -dev-allow-unprotected-memory "${B[@]}"
+key_set forgotten -base "$BASE" -dev-allow-unprotected-memory || die "recording that the hex files are gone"
 key_set request-switch -base "$BASE" -dev-allow-unprotected-memory "${B[@]}" > "$W/request" || die "no request"
 fails "not an approval" prepared switch "${B[@]}" -approval "$W/request"
 fails "the approver's key" approve a "$W/request" primary

@@ -202,7 +202,8 @@ func keySetCommand(ctx context.Context, args []string) error {
 	kekVersion := 1
 	c := set.Command{
 		Program: "artio-keyringd key-set", Kinds: []string{operational, restricted}, Log: logger,
-		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+		PlainIs: "the hex files they came from",
+		Stdin:   os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Flags: func(fs *flag.FlagSet) {
 			fs.IntVar(&kekVersion, "kek-version", 1, "with init, the version of the KEK in "+OperationalKEKEnv+secretenv.FileSuffix)
 			fs.BoolVar(&unprotected, "dev-allow-unprotected-memory", unprotected, "run without the memory protections; for a development machine")

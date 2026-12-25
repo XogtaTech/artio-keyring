@@ -102,3 +102,14 @@ func TestSameKEKs(t *testing.T) {
 		}
 	}
 }
+
+// While the hex files may be there, whoever has them has the KEKs, and an approver's
+// signature would be asked for nothing. That holds on the host, whatever calls this.
+func TestNoMoveWhileTheHexFilesMayBeThere(t *testing.T) {
+	args := []string{"request-switch", "-base", t.TempDir(), "-dev-allow-unprotected-memory", "-kms", "vault-transit",
+		"-kms-key", "operational=transit/a", "-kms-key", "restricted=transit/b"}
+	err := keySetCommand(t.Context(), args)
+	if err == nil || !strings.Contains(err.Error(), "hex files") || !strings.Contains(err.Error(), "key-set forgotten") {
+		t.Errorf("err = %v", err)
+	}
+}
