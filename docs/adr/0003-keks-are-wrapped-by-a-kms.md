@@ -232,6 +232,12 @@ is the encrypted key, its IV and the name of the key version that made it.
   owner-only keytab. The KMS's `simple` mode believes whatever name it is told,
   so it is refused except for a loopback address, for tests. No delegation token
   is asked for: a start makes one or two calls.
+- **The keytab holds a random key, of AES types alone**: made with `ktadd` or
+  `-randkey`, never from a password, and with no RC4. `KRB5_CONFIG` names the KDC and is
+  not part of the place an approver signs for, because the KMS itself is held by its
+  address and its CA. A false KDC, or a false `krb5.conf`, cannot open a key. What it gets
+  is a login message to guess at offline, in the weakest type the keytab has: hopeless
+  against a random AES key, and not against a password.
 - **TLS alone proves the server.** Kerberos shows the KMS who is asking. Its
   mutual half, which would show the caller that the KMS is the `HTTP/<host>` of
   the realm, is not checked. So the certificate and the CA in
