@@ -1338,3 +1338,25 @@ func TestAfterARetirementAndARewrapTheSameIsRefused(t *testing.T) {
 		t.Error("back is on", w.at())
 	}
 }
+
+// A set remembers which versions there were through a move: the newest can be among them,
+// when it was never in use, and the database may be an older one.
+func TestAMoveKeepsWhatWasRemoved(t *testing.T) {
+	w, a, b := installed(t)
+	c := Command{New: func(string) ([]byte, error) { return key(9), nil }, Needed: unused,
+		Disposable: func(context.Context, Key) (bool, error) { return true, nil }}
+	dir, err := w.run(c, "remove", "-key", "op.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.run(c, "activate", "-prepared", dir); err != nil {
+		t.Fatal(err)
+	}
+	w.move(a, b)
+	if dir, err = w.run(c, "add", "-kind", "op", "-custodian", b.target.Custodian, "-previous-custodian", a.target.Custodian); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "current", "op.3")); err != nil {
+		t.Errorf("a new key got the number of one that was removed: %v", err)
+	}
+}

@@ -395,6 +395,13 @@ func PrepareSwitch(ctx context.Context, log *slog.Logger, base string, to Target
 		return "", err
 	}
 	d.files[approvalFile] = strings.TrimSpace(approval) + "\n"
+	removed, err := s.Current.lines(removedFile)
+	if err != nil {
+		return "", err
+	}
+	if len(removed) > 0 {
+		d.files[removedFile] = strings.Join(removed, "\n") + "\n"
+	}
 	from, err := s.digest()
 	if err != nil {
 		return "", err
