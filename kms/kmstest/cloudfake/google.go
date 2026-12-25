@@ -106,7 +106,7 @@ func (g *Google) ServiceAccountFile(email string) string {
 		"type": "service_account", "project_id": "my-project", "private_key_id": "370ab79b4513eb9bad7c9bd16a95cb76b5b2a56a",
 		"private_key":  string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
 		"client_email": email, "client_id": "113475438248934895348",
-		"auth_uri": "https://accounts.google.com/o/oauth2/auth", "token_uri": g.URL + "/token", // #nosec G101 -- addresses, of a key made for this test
+		"auth_uri": "https://accounts.google.com/o/oauth2/auth", "token_uri": g.URL + "/token",
 		"universe_domain": "googleapis.com",
 	})
 	return File(g.t, "service-account.json", string(raw))
@@ -135,7 +135,7 @@ func (g *Google) FederationFile(tokenFile, jsonField, impersonate string) string
 	if jsonField != "" {
 		source["format"] = m{"type": "json", "subject_token_field_name": jsonField}
 	}
-	c := m{"type": "external_account", "universe_domain": "googleapis.com", "audience": GooglePool,
+	c := m{"type": "external_account", "universe_domain": "googleapis.com", "audience": GooglePool, // #nosec G101 -- a configuration, with no secret in it
 		"subject_token_type": "urn:ietf:params:oauth:token-type:jwt", "token_url": g.URL + "/v1/token", "credential_source": source}
 	if impersonate != "" {
 		c["service_account_impersonation_url"] = g.URL + "/v1/projects/-/serviceAccounts/" + impersonate + ":generateAccessToken"
