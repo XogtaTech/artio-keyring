@@ -28,7 +28,7 @@ test:
 	@cd keyvault && ARTIO_KEYRING_TEST_DSN="$(TEST_DSN)" go test ./... -count=1
 
 test-db:
-	@docker rm -f $(PG) >/dev/null 2>&1 || true
+	@docker rm -fv $(PG) >/dev/null 2>&1 || true
 	docker run -d --name $(PG) \
 		-e POSTGRES_PASSWORD=dev -e POSTGRES_DB=artio_keyring \
 		-p $(PGPORT):5432 postgres:17-alpine >/dev/null
@@ -40,7 +40,7 @@ test-db:
 	done; echo " timed out"; exit 1
 
 test-db-down:
-	@docker rm -f $(PG) >/dev/null 2>&1 || true
+	@docker rm -fv $(PG) >/dev/null 2>&1 || true
 
 # A primary with a synchronous standby — the only configuration in which
 # Artio Keyring will mint. Use this to see the replication gate refuse.

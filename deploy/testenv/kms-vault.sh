@@ -71,4 +71,4 @@ kms_live_tests() {
 kms_pause() { docker pause "$VAULT" >/dev/null; }
 kms_resume() { docker unpause "$VAULT" >/dev/null; vault_ready; }
 kms_rollover() { v write -f "transit/keys/${KMS_OP#transit/}/rotate" >/dev/null; }
-kms_stop() { docker rm -f "$VAULT" "$LOCALKMS" >/dev/null 2>&1 || true; }
+kms_stop() { docker rm -fv "$VAULT" "$LOCALKMS" >/dev/null 2>&1 || true; }
