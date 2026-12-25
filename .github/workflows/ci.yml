@@ -207,6 +207,10 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           make test-kms
 
+      # On pairs of its own; it leaves none.
+      - name: make test-older-image
+        run: make test-older-image
+
       - name: Container logs on failure
         if: failure()
         run: |

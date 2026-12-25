@@ -53,7 +53,7 @@ func (r Role) String() string {
 // store is built, because the answer decides whether the process loads the
 // restricted KEK at all.
 func ProbeRole(ctx context.Context, pool *pgxpool.Pool) (Role, error) {
-	status, err := replicationStatus(ctx, pool)
+	status, err := replicationStatus(ctx, pool, &standbyProofs{})
 	if err != nil {
 		return RolePrimary, err
 	}
