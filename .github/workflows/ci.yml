@@ -251,13 +251,43 @@ jobs:
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           make test-clouds
 
+  # A vault moved between KMSs, one or both a cloud's, simulated on the runner.
+  cloud-switch:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Move ${{ matrix.moves }} (make test-cloud-switch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        moves:
+          - "vault:gcp-kms gcp-kms:vault"
+          - "vault:azure-keyvault azure-keyvault:vault"
+          - "vault:aws-kms aws-kms:vault"
+          - "aws-kms:aws-kms-elsewhere"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+
+      - name: make test-cloud-switch
+        env:
+          CLOUD_SWITCHES: ${{ matrix.moves }}
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          make test-cloud-switch
+
   # This workflow's required check (branch protection also requires the six
   # security-scan checks of security.yml). It fails unless changes
   # succeeded and every other job succeeded, or was skipped because the
   # change was Markdown alone (code=false). Cancelled or failed always fails.
   ci-required:
     name: ci-required
-    needs: [changes, check, govulncheck, dr, clouds]
+    needs: [changes, check, govulncheck, dr, clouds, cloud-switch]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
