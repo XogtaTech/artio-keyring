@@ -15,7 +15,9 @@ be able to move the vault to a KMS of their own and lock its owner out.
 **Through Artio, nobody moves a vault to another KMS, or retires the previous one,
 without a signature by the approver of the KMS it leaves.** This starts once the hex
 files are destroyed: until then whoever has those has the KEKs. So the vault records with
-`key-set forgotten` that they are gone, and `request-switch` refuses before that.
+`key-set forgotten` that they are gone, and `request-switch` and
+`switch` refuse before that. It is the operator's statement: the command sees the variables
+it was given and no backup. A first set begins without it.
 
 ### Key sets
 

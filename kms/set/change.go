@@ -105,6 +105,10 @@ func Init(ctx context.Context, log *slog.Logger, base, vault string, keys Keys, 
 	if _, err := os.Lstat(filepath.Join(base, link)); !errors.Is(err, fs.ErrNotExist) {
 		return "", fmt.Errorf("%s has a key set already", base)
 	}
+	// These keys have a plain copy, whatever was recorded of an earlier set's.
+	if err := os.Remove(filepath.Join(base, forgottenFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
 	pin, err := PinOf(to.Approver)
 	if err != nil {
 		return "", err

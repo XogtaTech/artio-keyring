@@ -48,6 +48,9 @@ type Command struct {
 	// PlainIs names what else has the vault's keys, outside any KMS, until "forgotten" is
 	// recorded. Until then no move to another KMS is taken up: that copy needs no approver.
 	PlainIs string
+	// PlainThere is an error if such a copy can be seen from here, and "forgotten" then
+	// records nothing. That there is none anywhere, nobody can see.
+	PlainThere func() error
 	// Flags adds the program's own, and Before runs once they are read.
 	Flags  func(*flag.FlagSet)
 	Before func() error
@@ -76,7 +79,8 @@ On the vault host, with -base:
   remove            prepare the sets without each -key, <kind>.<version>, that no row needs
   identity          prepare a renewed -identity, for the previous KMS with -previous
   activate          put -prepared in use
-  forgotten         record that the keys' other copy, outside any KMS, was destroyed
+  forgotten         record that the keys' other copy, outside any KMS, was destroyed, with every
+                    backup of it. You state that: no command can see it
   tidy              remove what changes left behind; after the vault was restarted
   check             open every key, or those of each -kind, through the previous KMS as well
   status            what there is, without asking a KMS
@@ -174,14 +178,18 @@ func (c Command) Run(ctx context.Context, args []string) error {
 		defer keys.Clear()
 		return prepare(Init(ctx, c.Log, *base, vault, keys, to))
 	case "forgotten":
+		if c.PlainThere != nil {
+			if err := c.PlainThere(); err != nil {
+				return fmt.Errorf("nothing was recorded: %w", err)
+			}
+		}
 		return Forgotten(*base)
 	case "request-switch":
 		if err := target(); err != nil {
 			return err
 		}
-		if _, err := os.Stat(filepath.Join(*base, forgottenFile)); err != nil && c.PlainIs != "" {
-			return fmt.Errorf("the vault's keys may still be in %s, where no approver is asked for them. Destroy that copy, record it with "+
-				"%s forgotten, and then move", c.PlainIs, c.Program)
+		if err := c.forgotten(*base); err != nil {
+			return err
 		}
 		return c.show(Request(ctx, c.Log, *base, Switch, to, *valid))
 	case "request-retire":
@@ -195,6 +203,9 @@ func (c Command) Run(ctx context.Context, args []string) error {
 			return prepare(PrepareRetire(ctx, c.Log, *base, string(b)))
 		}
 		if err := target(); err != nil {
+			return err
+		}
+		if err := c.forgotten(*base); err != nil {
 			return err
 		}
 		return prepare(PrepareSwitch(ctx, c.Log, *base, to, string(b)))
@@ -238,6 +249,15 @@ func (c Command) Run(ctx context.Context, args []string) error {
 	}
 	fmt.Fprintf(c.Stderr, usage, c.Program)
 	return fmt.Errorf("there is no command %q", args[0])
+}
+
+// forgotten refuses a move while the keys may have a copy that needs no approver.
+func (c Command) forgotten(base string) error {
+	if _, err := os.Stat(filepath.Join(base, forgottenFile)); err != nil && c.PlainIs != "" {
+		return fmt.Errorf("the vault's keys may still be in %s, where no approver is asked for them. Destroy that copy, record it with "+
+			"%s forgotten, and then move", c.PlainIs, c.Program)
+	}
+	return nil
 }
 
 func (c Command) show(raw []byte, err error) error {

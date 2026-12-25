@@ -76,16 +76,32 @@ func kekSet(keys set.Keys, kind string) (*subjectkey.Set, error) {
 	return subjectkey.NewSet(keks...)
 }
 
-// refuseHexBesideSet refuses KEKs in hex that a vault on a key set would ignore.
-func refuseHexBesideSet(env secretenv.Env) error {
+// hexNamed is the variable that gives this process a KEK in hex, or nothing.
+func hexNamed(env secretenv.Env) string {
 	for _, names := range kekEnv {
 		for _, n := range names {
 			for _, name := range []string{n, n + secretenv.FileSuffix} {
 				if v, ok := env.Lookup(name); ok && strings.TrimSpace(v) != "" {
-					return fmt.Errorf("%s is set beside -kek-set: this vault's KEKs come from one or the other", name)
+					return name
 				}
 			}
 		}
+	}
+	return ""
+}
+
+// hexIsThere is an error while this process is told of a KEK in hex.
+func hexIsThere(env secretenv.Env) error {
+	if name := hexNamed(env); name != "" {
+		return fmt.Errorf("%s is set, so the KEKs in hex are still in use or to be found. Destroy them, with every backup, and unset it", name)
+	}
+	return nil
+}
+
+// refuseHexBesideSet refuses KEKs in hex that a vault on a key set would ignore.
+func refuseHexBesideSet(env secretenv.Env) error {
+	if name := hexNamed(env); name != "" {
+		return fmt.Errorf("%s is set beside -kek-set: this vault's KEKs come from one or the other", name)
 	}
 	return nil
 }
@@ -202,8 +218,8 @@ func keySetCommand(ctx context.Context, args []string) error {
 	kekVersion := 1
 	c := set.Command{
 		Program: "artio-keyringd key-set", Kinds: []string{operational, restricted}, Log: logger,
-		PlainIs: "the hex files they came from",
-		Stdin:   os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
+		PlainIs: "the hex files they came from", PlainThere: func() error { return hexIsThere(processEnv{}) },
+		Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr,
 		Flags: func(fs *flag.FlagSet) {
 			fs.IntVar(&kekVersion, "kek-version", 1, "with init, the version of the KEK in "+OperationalKEKEnv+secretenv.FileSuffix)
 			fs.BoolVar(&unprotected, "dev-allow-unprotected-memory", unprotected, "run without the memory protections; for a development machine")

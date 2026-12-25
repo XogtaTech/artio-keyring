@@ -1171,6 +1171,12 @@ func TestNoMoveWhileAPlainCopyMayBeThere(t *testing.T) {
 	if _, err := w.run(c, args...); err == nil || !strings.Contains(err.Error(), "a safe") {
 		t.Errorf("err = %v", err)
 	}
+	still := errors.New("KEK_FILE names one")
+	c.PlainThere = func() error { return still }
+	if _, err := w.run(c, "forgotten"); !errors.Is(err, still) {
+		t.Errorf("recorded, and there is a copy: %v", err)
+	}
+	still = nil
 	for range 2 {
 		if _, err := w.run(c, "forgotten"); err != nil {
 			t.Fatal(err)
@@ -1178,6 +1184,43 @@ func TestNoMoveWhileAPlainCopyMayBeThere(t *testing.T) {
 	}
 	if _, err := w.run(c, args...); err != nil {
 		t.Error(err)
+	}
+}
+
+// However the request came about, the move itself asks as well.
+func TestNoSwitchWhileAPlainCopyMayBeThere(t *testing.T) {
+	w, a, b := installed(t)
+	approval := filepath.Join(w.dir, "approval")
+	if err := os.WriteFile(approval, []byte(a.approve(w.request(Switch, b.target))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"switch", "-approval", approval, "-kms", b.target.KMS, "-identity", b.target.Identity, "-custodian", b.target.Custodian, "-approver", b.target.Approver}
+	for kind, name := range b.target.Keys {
+		args = append(args, "-kms-key", kind+"="+name)
+	}
+	c := Command{PlainIs: "a safe"}
+	if _, err := w.run(c, args...); err == nil || !strings.Contains(err.Error(), "a safe") {
+		t.Errorf("err = %v", err)
+	}
+	if _, err := w.run(c, "forgotten"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.run(c, args...); err != nil {
+		t.Error(err)
+	}
+}
+
+// What was said of the keys of an earlier set says nothing of this one's, which come from a
+// plain copy.
+func TestTheFirstSetForgetsNothing(t *testing.T) {
+	w := newWorld(t)
+	record := filepath.Join(w.base, forgottenFile)
+	if err := os.WriteFile(record, []byte("earlier\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.must(Init(ctx, log, w.base, vaultID, plain(), w.approver("a").target))
+	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an old record of destroyed keys stays: %v", err)
 	}
 }
 

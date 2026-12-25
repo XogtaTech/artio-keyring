@@ -113,3 +113,21 @@ func TestNoMoveWhileTheHexFilesMayBeThere(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// It is recorded on the operator's word, but not against what can be seen.
+func TestTheHexFilesAreStillHere(t *testing.T) {
+	there := secretFile(t, strings.Repeat("ab", 32), 0o400)
+	for name, env := range map[string]mapEnv{
+		"a file":            {OperationalKEKEnv + "_FILE": there},
+		"a prior one":       {RestrictedPriorKEKEnv + "_FILE": there},
+		"a KEK itself":      {RestrictedKEKEnv: strings.Repeat("ab", 32)},
+		"a name of no file": {OperationalKEKEnv + "_FILE": there + ".gone"},
+	} {
+		if err := hexIsThere(env); err == nil || strings.Contains(err.Error(), "abab") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := hexIsThere(mapEnv{OperationalKEKEnv + "_FILE": ""}); err != nil {
+		t.Error(err)
+	}
+}
