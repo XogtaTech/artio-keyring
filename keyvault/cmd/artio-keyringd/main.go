@@ -43,7 +43,6 @@ import (
 
 	"github.com/xogtatech/artio-ingest/artio-obs"
 	"github.com/xogtatech/artio-keyring/core/hygiene"
-	"github.com/xogtatech/artio-keyring/core/pgschema"
 	"github.com/xogtatech/artio-keyring/core/secretenv"
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
 	"github.com/xogtatech/artio-keyring/keyvault/api"
@@ -306,8 +305,8 @@ func main() {
 	inFlight := inFlightLimit(*maxInFlight, pool.Config().MaxConns)
 
 	if *migrate {
-		if _, err := pool.Exec(ctx, pgschema.SQL); err != nil {
-			fatalf("applying schema: %v", err)
+		if err := pgstore.Migrate(ctx, pool); err != nil {
+			fatalf("%v", err)
 		}
 		infof("schema applied")
 		return

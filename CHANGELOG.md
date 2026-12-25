@@ -5,6 +5,12 @@ Earlier releases are described on the GitHub releases page.
 ## v1.7.0 (unreleased)
 
 ### Fixed
+- **Postgres's statistics held whole wrapped keys, those of erased people too.** Every `ANALYZE`,
+  which autovacuum runs by itself, copied about a hundred of `subject.dek_ct` and of
+  `retained_copy.dek_ct` into `pg_statistic`. `-migrate` clears them and turns these statistics
+  off; the vault can serve meanwhile, and no superuser is needed. On PostgreSQL 17 and before
+  it builds `subject_rotation_idx` anew, beside the vault's work. If you took a dump with
+  PostgreSQL 18's `pg_dump --statistics`, it has them as well.
 - **`rotate` said that a KEK could be retired while retained copies were under it.** It moved and
   counted the subjects' keys, which are under the operational KEK, and never looked at the copies
   retained past an erasure, which are under the restricted one. Whoever destroyed both old KEKs

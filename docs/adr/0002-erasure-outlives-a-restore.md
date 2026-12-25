@@ -87,6 +87,14 @@ and not to a key set. Open, for a later release:
 - **A command that adds a KEK that was found to a key set**, proved by the rows under it before
   it is taken.
 
+## Since: the planner's statistics
+
+`ANALYZE` copied about a hundred whole wrapped keys of `subject` and of `retained_copy` into
+`pg_statistic`, where anyone who may read those tables sees them in `pg_stats`, and an erasure
+did not touch them. `-migrate` takes them out and sets the columns' target to 0, so that none
+come back. What the files under a live database keep of an erased key is another matter, and
+open: this is about what a query can read.
+
 ## Consequences
 
 Erasure durability is a property of key lifetime, not of database retention,
