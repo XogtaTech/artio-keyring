@@ -324,7 +324,8 @@ Operational flags worth knowing:
   else.
 - **A KEK that is not there:** at every start the daemon looks for rows under a KEK it was not
   given, and logs `kek check: MISSING` with the kind, the version and how many. It serves the
-  rest. `-check-keks` ends with an error for it, `/readyz` has it under `warnings`, and
+  rest. `-check-keks` ends with an error for it, `-match-hex-keks` with status 3 when everything
+  that is here matches, `/readyz` has it under `warnings`, and
   `artio_keyring_missing_kek_versions` counts such versions.
 
 ## Authorised reads

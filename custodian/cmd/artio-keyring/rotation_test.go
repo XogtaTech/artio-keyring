@@ -34,6 +34,7 @@ type reply struct {
 	code      int
 	rewrapped int
 	remaining int
+	unopened  int
 	err       string
 }
 
@@ -44,7 +45,7 @@ func (v *vault) start() *client {
 		}
 		if r.Method == http.MethodGet {
 			w.Header().Set("content-type", "application/json")
-			_, _ = io.WriteString(w, cmp.Or(v.coverage, "{}"))
+			_ = json.NewEncoder(w).Encode(json.RawMessage(cmp.Or(v.coverage, "{}")))
 			return
 		}
 		var in struct {
@@ -70,6 +71,7 @@ func (v *vault) start() *client {
 			"remaining": next.remaining,
 			"from":      in.From,
 			"error":     next.err,
+			"unopened":  next.unopened,
 		})
 	}))
 	v.t.Cleanup(srv.Close)
@@ -338,6 +340,18 @@ func TestARotationSaysWhatTheOtherKEKStillHolds(t *testing.T) {
 	}
 	if out, _ := said(t, func() int { return cmdRotation(client, nil) }); !strings.Contains(out, "13 retained copies  (awaiting rotation)") {
 		t.Errorf("the coverage does not have the copies: %s", out)
+	}
+	// Two that do not open: the rest is moved, and nothing says that the KEK can go.
+	v = &vault{t: t, coverage: copiesLeft, replies: []reply{{code: 200, rewrapped: 20, remaining: 12, unopened: 2},
+		{code: http.StatusUnprocessableEntity, rewrapped: 10, remaining: 2, unopened: 2, err: "2 retained copies do not open"}}}
+	client = v.start()
+	stderr := quiet(t)
+	out, code = said(t, func() int {
+		return cmdRotate(client, []string{"-kind", "restricted", "-from", "1", "-authorization", file})
+	})
+	if all := out + stderr(); code != 1 || strings.Contains(all, "can be retired") || !strings.Contains(all, "10 keys (30 total)") ||
+		!strings.Contains(all, "KEEP the restricted KEK version 1") {
+		t.Errorf("copies that do not open: %d, %s", code, all)
 	}
 	if code := cmdRotate(client, []string{"-kind", "both", "-from", "1", "-authorization", file}); code != 2 {
 		t.Errorf("a kind that there is not: %d", code)

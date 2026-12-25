@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -138,7 +137,7 @@ func TestRetainedCopiesRotateByThemselves(t *testing.T) {
 	}
 	var repository string
 	if err := pool.QueryRow(ctx, `SELECT repository FROM rotation_event ORDER BY id DESC LIMIT 1`).Scan(&repository); err != nil ||
-		!strings.Contains(repository, "restricted") {
+		repository != auth.Repository {
 		t.Errorf("the record of it says %q, %v", repository, err)
 	}
 	if _, err := s.RotateKind(ctx, "other", 1, auth, 2, 0, nil); err == nil {
@@ -186,4 +185,57 @@ func TestAKEKThatIsNotHereAndRowsUnderIt(t *testing.T) {
 		t.Errorf("without the right to know of copies it lacks %s", got)
 	}
 	_ = pool
+}
+
+// One copy that does not open stays where it is and is counted; it keeps no other one there,
+// in whatever batch it stands, and a later run ends as well.
+func TestADamagedCopyKeepsNoOtherUnderTheOldKEK(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	who := heldAndErased(t, s)
+	slices.Sort(who)
+	if _, err := pool.Exec(ctx, `UPDATE retained_copy SET dek_ct = set_byte(dek_ct, 20, get_byte(dek_ct, 20) # 1) WHERE subject_id = $1`, who[0]); err != nil {
+		t.Fatal(err)
+	}
+	growRestricted(t, s, 2)
+	auth := approved(1, 2)
+	auth.Request.Vault = s.RotationScope(KindRestricted)
+	for run, moves := range []int{len(who) - 1, 0} {
+		p, err := s.RotateKind(ctx, KindRestricted, 1, auth, 1, 0, nil)
+		if err != nil || p.Rewrapped != moves || p.Remaining != 1 || p.Unopened != 1 || !slices.Equal(p.UnopenedOf, who[:1]) || p.Bounded {
+			t.Errorf("run %d: %+v, %v", run, p, err)
+		}
+	}
+	if got, err := s.RetirableOf(ctx, KindRestricted); err != nil || len(got) != 0 {
+		t.Errorf("the restricted versions %v can go, %v", got, err)
+	}
+	for _, id := range who[1:] {
+		if _, err := s.Investigate(ctx, id, "FIU", "case-1"); err != nil {
+			t.Errorf("%s: %v", id, err)
+		}
+	}
+}
+
+// What is under the operational KEK is what the vault serves by, so it does not wait for the
+// other question.
+func TestTheVaultIsReadyWithoutKnowingOfTheCopies(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	heldAndErased(t, s)
+	if _, err := pool.Exec(ctx, `ALTER TABLE retained_copy RENAME TO elsewhere`); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.CachedCoverage(ctx)
+	if err != nil || !c.Has(1) || c.Retained != nil {
+		t.Errorf("%+v, %v", c, err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE elsewhere RENAME TO retained_copy`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RefreshCoverage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := s.CachedCoverage(ctx); err != nil || !c.Retained[1] {
+		t.Errorf("asked again: %+v, %v", c, err)
+	}
 }

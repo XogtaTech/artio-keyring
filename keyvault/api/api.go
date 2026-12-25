@@ -251,7 +251,7 @@ func WatchKEKs(ctx context.Context, store *pgstore.Store, reg *metrics.Registry)
 			}
 		}
 		missing.With(pgstore.KindOperational).Set(float64(lacks))
-		if store.HoldsRestrictedKEK() {
+		if store.HoldsRestrictedKEK() && c.Retained != nil {
 			missing.With(pgstore.KindRestricted).Set(float64(len(store.UnopenableRestrictedFrom(c))))
 		}
 	}

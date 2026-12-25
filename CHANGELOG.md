@@ -16,7 +16,8 @@ Earlier releases are described on the GitHub releases page.
   copy. `retirable_restricted_kek_versions` is new.
 - A vault that lacks a KEK which rows are under says so at every start, in its health answer and
   as a metric, and `-check-keks` ends with an error. Until now only a KEK newer than the current
-  one was missed.
+  one was missed. `-match-hex-keks` ends with 3 when what is here matches and rows need a KEK
+  that is not: keep the hex files then.
 
 ### Added
 - KEKs can be kept in a KMS: HashiCorp Vault Transit, Ranger KMS (with Kerberos) or AWS

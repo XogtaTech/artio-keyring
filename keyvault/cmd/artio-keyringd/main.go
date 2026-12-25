@@ -154,6 +154,12 @@ func deterministicMode(disabled bool, rate float64) string {
 	return "unlimited"
 }
 
+// exitLacksKEK is how -match-hex-keks ends when every KEK that is here matches its twin, and
+// rows need one that is not here, or it could not be read whether they do. Making a key set of
+// what there is does no harm then. Destroying the hex files does: a KEK that is found later can
+// be added to those, and not to a key set.
+const exitLacksKEK = 3
+
 func main() {
 	hangup := catchHangup()
 	if len(os.Args) > 1 && os.Args[1] == "key-set" {
@@ -373,6 +379,7 @@ func main() {
 			return store.CheckKEKsWithin(ctx, 2*time.Minute)
 		}
 	}
+	var lacks error
 	checks, err := checkKEKs(ctx)
 	reportKEKChecks(checks)
 	// Not a reason to end a start: whatever is lost is lost already, and the rest is served.
@@ -381,7 +388,7 @@ func main() {
 		var missing []pgstore.MissingKEK
 		var unknown []string
 		if missing, unknown, err = store.MissingKEKs(ctx, missingKEKTimeout(*checkOnly || *matchHexFlag)); err == nil {
-			if lacks := reportMissingKEKs(missing, unknown, *kekSetDir != ""); *checkOnly || *matchHexFlag {
+			if lacks = reportMissingKEKs(missing, unknown, *kekSetDir != ""); *checkOnly {
 				err = lacks
 			}
 		}
@@ -405,6 +412,10 @@ func main() {
 		fatalf("%v", err)
 	}
 	if *matchHexFlag {
+		if lacks != nil {
+			fmt.Fprintf(os.Stderr, "the KEKs that are here match, and one that rows need is not here: %v\n", lacks)
+			os.Exit(exitLacksKEK)
+		}
 		return
 	}
 

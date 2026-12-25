@@ -130,6 +130,12 @@ site
 (standby -kek-set "$W/site") & PIDS+=($!); ready "$API_STANDBY"
 matches | sed 's/^/   /' || die "the KEKs in the set were not matched with the hex ones"
 matches "$W/other" >/dev/null && die "matched another KEK"
+# A copy under a KEK that nobody has any more. What is here still matches, which is another answer.
+sql "UPDATE retained_copy SET dek_version = 0 WHERE subject_id = 'customer:1'" >/dev/null
+rc=0; matches > "$W/matched" || rc=$?
+[ "$rc" = 3 ] && grep -q "restricted: 1 wrapped, each the same key" "$W/matched" && grep -q "1 rows under the restricted KEK version 0" "$W/match.log" || die "a KEK that rows need and is not here: $rc, $(cat "$W/match.log")"
+rc=0; matches "$W/other" >/dev/null || rc=$?; [ "$rc" = 1 ] || die "another KEK, and one missing: $rc"
+sql "UPDATE retained_copy SET dek_version = 1 WHERE subject_id = 'customer:1'" >/dev/null
 check_keks() { ARTIO_KEYRING_DSN_FILE="$W/dsn" "$W/artio-keyringd" -check-keks "${DEV[@]}" -kek-set "$1" 2>"$W/check.log"; }
 check_keks "$BASE/active/current" | sed 's/^/   /' || die "the vault's own identity does not open its KEKs"
 check_keks "$W/site" >/dev/null && die "a set without the restricted KEK passed for the primary"
@@ -232,7 +238,7 @@ grep -q '"msg":"kek check: MISSING.*"version":1,"rows":2' "$W/check.log" || die 
 # It starts all the same, as what is lost is lost already, and says so.
 (primary -kek-set "$W/wrong") & PIDS+=($!); ready "$API"
 grep -q 'kek check: MISSING' "$W/primary.log" || die "a start without the KEK of a retained copy says nothing"
-curl -s "http://127.0.0.1:$API/readyz" | grep -q "retained copies exist under a restricted KEK that this vault was not given" || die "nor does the health answer"
+curl -s "http://127.0.0.1:$API/readyz" | grep -q "a KEK is missing: see the log" || die "nor does the health answer"
 stop
 (primary "${SET[@]}") & PIDS+=($!); ready "$API"
 opens "$API" customer:1 "$A" "before the move"
@@ -241,6 +247,13 @@ echo "   everything opens with the operational KEK version 1 gone"
 "$W/artio-keyring" rotate -kind restricted -from 1 -authorization "$W/approval.json" 2>"$W/refused" && die "the operational KEK's approval rotated the restricted one"
 grep -q "/restricted" "$W/refused" || die "refused for another reason: $(cat "$W/refused")"
 sed 's|"Request":{|"Request":{"Vault":"/restricted",|' "$W/approval.json" > "$W/approval-restricted.json"
+# One copy is damaged: the other one moves, and the KEK stays.
+damage() { sql "UPDATE retained_copy SET dek_ct = set_byte(dek_ct, 20, get_byte(dek_ct, 20) # 1) WHERE subject_id = 'customer:1'" >/dev/null; }
+damage
+"$W/artio-keyring" rotate -kind restricted -from 1 -authorization "$W/approval-restricted.json" > "$W/rotated" 2>&1 && die "a copy that does not open, and the rotation says it is through"
+grep -q "1 keys (1 total), 1 still on version 1" "$W/rotated" && grep -q "1 retained copies do not open under version 1" "$W/rotated" &&
+  grep -q "KEEP the restricted KEK version 1" "$W/rotated" || die "a damaged copy: $(cat "$W/rotated")"
+damage # back to what it was
 "$W/artio-keyring" rotate -kind restricted -from 1 -authorization "$W/approval-restricted.json" > "$W/rotated" || die "rotating the retained copies"
 sed 's/^/   /' "$W/rotated"; grep -q "no row is under the restricted KEK version 1" "$W/rotated" || die "it does not say that they are through"
 stop

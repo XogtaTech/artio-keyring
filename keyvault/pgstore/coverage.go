@@ -40,7 +40,7 @@ type CoverageSnapshot struct {
 	Versions map[int]bool
 	At       time.Time
 	// Retained is the versions of the restricted KEK that retained copies sit under. Nil
-	// when it was not read: a vault without that KEK does not ask. That table has no index
+	// while it was not read: not yet, or by a vault without that KEK, which does not ask. That table has no index
 	// by version, so it is read less often.
 	Retained   map[int]bool
 	retainedAt time.Time
@@ -189,18 +189,23 @@ func (s *Store) RefreshCoverage(ctx context.Context) error {
 	c.mu.RLock()
 	next := CoverageSnapshot{Versions: versions, At: time.Now(), Retained: c.snap.Retained, retainedAt: c.snap.retainedAt}
 	c.mu.RUnlock()
-	if err == nil && s.restricted != nil && time.Since(next.retainedAt) > retainedCoverageEvery {
-		if next.Retained, err = s.retainedVersions(ctx); err == nil {
-			next.retainedAt = time.Now()
-		}
-	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if err != nil {
 		c.err = err
+		c.mu.Unlock()
 		return err
 	}
 	c.snap, c.have, c.err = next, true, nil
+	c.mu.Unlock()
+	// The vault serves on the part above, so it does not wait for this one, nor for one that
+	// fails: what is known of the copies stays as it was, and it is asked again next time.
+	if s.restricted != nil && time.Since(next.retainedAt) > retainedCoverageEvery {
+		if retained, err := s.retainedVersions(ctx); err == nil {
+			c.mu.Lock()
+			c.snap.Retained, c.snap.retainedAt = retained, time.Now()
+			c.mu.Unlock()
+		}
+	}
 	return nil
 }
 

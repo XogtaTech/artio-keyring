@@ -72,15 +72,21 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 	} else if coverage, cerr := s.store.CachedCoverage(r.Context()); cerr != nil {
 		out.Reasons = append(out.Reasons, "the KEK coverage could not be read")
 	} else {
+		// Anyone may read this answer, so it says that something needs a KEK, and not what.
 		for _, v := range s.store.RetirableFrom(coverage) {
-			if !coverage.Retained[v] {
+			switch {
+			case s.store.HoldsRestrictedKEK() && coverage.Retained == nil:
+				out.Warnings = append(out.Warnings, "whether anything still needs a KEK of version "+itoa(v)+" is not known yet, so it is not named as retirable")
+			case coverage.Retained[v]:
+				out.Warnings = append(out.Warnings, "a KEK of version "+itoa(v)+" is still needed, so it is not named as retirable: see `artio-keyring rotation`")
+			default:
 				out.Retirable = append(out.Retirable, v)
 			}
 		}
 		out.RetirableRestricted = s.store.RetirableRestrictedFrom(coverage)
 		// The vault serves all it can, so this does not make it unready.
 		if len(s.store.UnopenableRestrictedFrom(coverage)) > 0 {
-			out.Warnings = append(out.Warnings, "retained copies exist under a restricted KEK that this vault was not given")
+			out.Warnings = append(out.Warnings, "a KEK is missing: see the log")
 		}
 		held := map[int]bool{}
 		for _, version := range s.store.UnwrappableVersions() {

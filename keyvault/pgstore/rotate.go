@@ -66,8 +66,15 @@ type RotationProgress struct {
 	To        int
 	Rewrapped int
 	Remaining int
-	Started   time.Time
-	Elapsed   time.Duration
+	// Unopened is how many retained copies this call left because they do not open: damaged,
+	// or under another KEK of the same number. They are among those that remain. UnopenedOf
+	// is whose the first few are.
+	Unopened   int
+	UnopenedOf []string
+	// Bounded is that the call ended at its max, with more to look at.
+	Bounded bool
+	Started time.Time
+	Elapsed time.Duration
 }
 
 // Rotate re-wraps keys from one KEK version to the current one.
@@ -126,7 +133,10 @@ func (s *Store) RotateKind(
 ) (RotationProgress, error) {
 	started := time.Now()
 	progress := RotationProgress{Kind: kind, From: from, Started: started}
-	set, rotateBatch := s.op, s.rotateBatch
+	set, rotateBatch := s.op, func(ctx context.Context, from, batch int) (int, bool, error) {
+		moved, err := s.rotateBatch(ctx, from, batch)
+		return moved, moved < batch, err
+	}
 	switch kind {
 	case KindOperational:
 		if err := s.refuseWrite("rotating keys"); err != nil {
@@ -136,7 +146,14 @@ func (s *Store) RotateKind(
 		if err := s.needRestricted("rotating retained copies"); err != nil {
 			return progress, err
 		}
-		set, rotateBatch = s.restricted, s.rotateRetainedBatch
+		after := ""
+		set, rotateBatch = s.restricted, func(ctx context.Context, from, batch int) (int, bool, error) {
+			moved, last, unopened, err := s.rotateRetainedBatch(ctx, from, batch, after)
+			after = last
+			progress.Unopened += len(unopened)
+			progress.UnopenedOf = append(progress.UnopenedOf, unopened[:min(len(unopened), 10-len(progress.UnopenedOf))]...)
+			return moved, last == "", err
+		}
 	default:
 		return progress, fmt.Errorf("pgstore: there is no %q KEK; it is %s or %s", kind, KindOperational, KindRestricted)
 	}
@@ -158,7 +175,7 @@ func (s *Store) RotateKind(
 	}
 
 	for {
-		moved, err := rotateBatch(ctx, from, batch)
+		moved, done, err := rotateBatch(ctx, from, batch)
 		if err != nil {
 			return progress, err
 		}
@@ -167,10 +184,11 @@ func (s *Store) RotateKind(
 		if report != nil {
 			report(progress)
 		}
-		if moved < batch {
+		if done {
 			break
 		}
 		if max > 0 && progress.Rewrapped >= max {
+			progress.Bounded = true
 			break
 		}
 		if err := ctx.Err(); err != nil {
@@ -203,18 +221,15 @@ func (s *Store) recordRotation(
 	for _, approval := range auth.Approvals {
 		approvers = append(approvers, approval.Reviewer)
 	}
-	// Which kind it was stands with the repository: the table has no column for it.
-	repository := auth.Repository
-	if progress.Kind == KindRestricted {
-		repository += " [" + s.RotationScope(progress.Kind) + "]"
-	}
+	// The table has no column for the kind, and what stands in the others is the requester's.
+	// The approval at merge_commit names it, as RotateKind checked, and so does the log.
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO rotation_event
 			(from_version, to_version, rewrapped, remaining,
 			 repository, pull_request, merge_commit, requester, approvers)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 		progress.From, progress.To, progress.Rewrapped, progress.Remaining,
-		repository, auth.PullRequest, auth.MergeCommit, auth.Requester, approvers)
+		auth.Repository, auth.PullRequest, auth.MergeCommit, auth.Requester, approvers)
 	if err != nil {
 		return fmt.Errorf("pgstore: recording the rotation: %w", err)
 	}
@@ -310,19 +325,24 @@ func (s *Store) rotateBatch(ctx context.Context, from, batch int) (int, error) {
 
 // rotateRetainedBatch is rotateBatch for retained copies. A copy is sealed for the
 // identifier whose key it was, which can be another name of the same person, and stays so.
-func (s *Store) rotateRetainedBatch(ctx context.Context, from, batch int) (int, error) {
+//
+// It goes through the copies in the order of their subjects, beginning behind after, and
+// returns the last one it looked at, or "" at the end. One that does not open is left as it is
+// and named: ending there would keep every other one under the old KEK for good.
+func (s *Store) rotateRetainedBatch(ctx context.Context, from, batch int, after string) (moved int, last string, unopened []string, err error) {
 	s.awaitStandbys(ctx)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("pgstore: begin rotation batch: %w", err)
+		return 0, "", nil, fmt.Errorf("pgstore: begin rotation batch: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
 		SELECT subject_id, dek_ct FROM retained_copy
-		 WHERE dek_version = $1 LIMIT $2 FOR UPDATE SKIP LOCKED`, from, batch)
+		 WHERE dek_version = $1 AND subject_id > $3
+		 ORDER BY subject_id LIMIT $2 FOR UPDATE SKIP LOCKED`, from, batch, after)
 	if err != nil {
-		return 0, fmt.Errorf("pgstore: selecting retained copies to rotate: %w", err)
+		return 0, "", nil, fmt.Errorf("pgstore: selecting retained copies to rotate: %w", err)
 	}
 	var ids []string
 	var cts [][]byte
@@ -331,48 +351,55 @@ func (s *Store) rotateRetainedBatch(ctx context.Context, from, batch int) (int, 
 		var ct []byte
 		if err := rows.Scan(&id, &ct); err != nil {
 			rows.Close()
-			return 0, fmt.Errorf("pgstore: scanning a retained copy to rotate: %w", err)
+			return 0, "", nil, fmt.Errorf("pgstore: scanning a retained copy to rotate: %w", err)
 		}
 		ids, cts = append(ids, id), append(cts, ct)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return 0, "", nil, err
 	}
 	if len(ids) == 0 {
-		return 0, nil
+		return 0, "", nil, nil
+	}
+	if len(ids) == batch {
+		last = ids[batch-1]
 	}
 	// As in rotateBatch: once this is done the old KEK may be destroyed.
 	if _, err := s.durabilityGate(ctx, tx); err != nil {
-		return 0, err
+		return 0, "", nil, err
 	}
+	var opened []string
+	var news [][]byte
 	for i, id := range ids {
 		people, err := reachable(ctx, tx, []string{id})
 		if err != nil {
-			return 0, err
+			return 0, "", nil, err
 		}
 		dek, owner, err := s.openRetained(people, id, from, cts[i])
 		if err != nil {
-			return 0, fmt.Errorf("pgstore: opening the retained copy for %s under version %d: %w", id, from, err)
+			unopened = append(unopened, id)
+			continue
 		}
-		cts[i], _, err = s.restricted.Wrap(owner, dek)
+		ct, _, err := s.restricted.Wrap(owner, dek)
 		zeroBytes(dek)
 		if err != nil {
-			return 0, fmt.Errorf("pgstore: re-wrapping the retained copy for %s: %w", id, err)
+			return 0, "", nil, fmt.Errorf("pgstore: re-wrapping the retained copy for %s: %w", id, err)
 		}
+		opened, news = append(opened, id), append(news, ct)
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE retained_copy AS r
 		   SET dek_ct = u.ct, dek_version = $3
 		  FROM unnest($1::text[], $2::bytea[]) AS u(sid, ct)
 		 WHERE r.subject_id = u.sid AND r.dek_version = $4`,
-		ids, cts, s.restricted.Version(), from); err != nil {
-		return 0, fmt.Errorf("pgstore: writing re-wrapped retained copies: %w", err)
+		opened, news, s.restricted.Version(), from); err != nil {
+		return 0, "", nil, fmt.Errorf("pgstore: writing re-wrapped retained copies: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("pgstore: committing rotation batch: %w", err)
+		return 0, "", nil, fmt.Errorf("pgstore: committing rotation batch: %w", err)
 	}
-	return len(ids), nil
+	return len(opened), last, unopened, nil
 }
 
 func zeroBytes(b []byte) {

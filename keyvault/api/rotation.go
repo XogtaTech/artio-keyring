@@ -80,6 +80,8 @@ type rotateResponse struct {
 	To        int    `json:"to"`
 	Rewrapped int    `json:"rewrapped"`
 	Remaining int    `json:"remaining"`
+	Unopened  int    `json:"unopened,omitempty"`
+	Error     string `json:"error,omitempty"`
 	Elapsed   string `json:"elapsed"`
 }
 
@@ -135,9 +137,22 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 		"kind", progress.Kind, "rewrapped", progress.Rewrapped, "from", progress.From, "to", progress.To,
 		"remaining", progress.Remaining, "elapsed", progress.Elapsed)
 	s.m.rewrapped.With().Add(float64(progress.Rewrapped))
-	writeJSON(w, http.StatusOK, rotateResponse{
+	out := rotateResponse{
 		Kind: progress.Kind, From: progress.From, To: progress.To,
 		Rewrapped: progress.Rewrapped, Remaining: progress.Remaining,
-		Elapsed: progress.Elapsed.Round(1e6).String(),
-	})
+		Unopened: progress.Unopened,
+		Elapsed:  progress.Elapsed.Round(1e6).String(),
+	}
+	code := http.StatusOK
+	if progress.Unopened > 0 {
+		s.log.ErrorContext(r.Context(), "retained copies do not open under the KEK that they are recorded under, and were left as they are",
+			"version", progress.From, "copies", progress.Unopened, "first", progress.UnopenedOf)
+		// Not a refusal, and not done either. While there is more to move the caller goes on.
+		if !progress.Bounded {
+			code = http.StatusUnprocessableEntity
+			out.Error = itoa(progress.Unopened) + " retained copies do not open under version " + itoa(progress.From) +
+				" and were left under it; every other one was moved. The vault's log names them"
+		}
+	}
+	writeJSON(w, code, out)
 }

@@ -160,7 +160,7 @@ func cmdRotate(c *client, args []string) int {
 			fmt.Fprintf(os.Stderr, "refused: %v\n", body["error"])
 			return 1
 		}
-		if code != http.StatusOK {
+		if code != http.StatusOK && code != http.StatusUnprocessableEntity {
 			fmt.Fprintf(os.Stderr, "vault returned %d: %v\n", code, body["error"])
 			explainPaused(code, body)
 			return 1
@@ -170,6 +170,11 @@ func cmdRotate(c *client, args []string) int {
 		total += moved
 		fmt.Printf("pass %d: %d keys (%d total), %d still on version %.0f\n",
 			pass, moved, total, remaining, numberOf(body["from"]))
+		if code == http.StatusUnprocessableEntity {
+			fmt.Fprintf(os.Stderr, "%v\nKEEP the %s KEK version %d, and any other copy of it: those are damaged, or under another KEK of that number\n",
+				body["error"], *kind, *from)
+			return 1
+		}
 		if remaining == 0 {
 			return finished(c, *kind, *from)
 		}

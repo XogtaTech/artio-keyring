@@ -107,9 +107,6 @@ func refuseHexBesideSet(env secretenv.Env) error {
 	return nil
 }
 
-// reportKEKChecks says what is known of each KEK, by kind and version. A hex
-// KEK file may be destroyed on the strength of these lines, so one that could
-// not be checked is a warning.
 // missingKEKTimeout is how long to look for rows whose KEK is not here: a start does not wait
 // for a count, and whoever asks for this alone does.
 func missingKEKTimeout(asked bool) time.Duration {
@@ -154,6 +151,9 @@ func reportMissingKEKs(missing []pgstore.MissingKEK, unknown []string, onSet boo
 	return nil
 }
 
+// reportKEKChecks says what is known of each KEK, by kind and version. A hex
+// KEK file may be destroyed on the strength of these lines, so one that could
+// not be checked is a warning.
 func reportKEKChecks(checks []pgstore.KEKCheck) {
 	for _, c := range checks {
 		args := []any{"kind", c.Kind, "version", c.Version, "rows_tried", c.Rows, "rows_opened", c.Opened}
