@@ -28,8 +28,11 @@ const (
 
 	metadataServer = "http://metadata.google.internal"
 
-	scopeKMS   = "https://www.googleapis.com/auth/cloudkms"
-	scopeCloud = "https://www.googleapis.com/auth/cloud-platform" // what calling the IAM Credentials API needs
+	scopeKMS = "https://www.googleapis.com/auth/cloudkms"
+
+	// scopeCloud is asked of the Security Token Service, whose documentation and
+	// Google's own libraries name it. What the identity may do is up to IAM.
+	scopeCloud = "https://www.googleapis.com/auth/cloud-platform"
 )
 
 // identity gets access tokens.
@@ -213,12 +216,8 @@ func (id identity) federated(ctx context.Context) (string, time.Duration, error)
 	if subject = bytes.TrimSpace(subject); len(subject) == 0 {
 		return "", 0, fmt.Errorf("the token of workload identity federation: %s holds none", f.CredentialSource.File)
 	}
-	scope := scopeKMS
-	if f.ImpersonationURL != "" {
-		scope = scopeCloud
-	}
 	raw, err := id.ask(ctx, f.TokenURL, formType, "", []byte(url.Values{
-		"grant_type": {"urn:ietf:params:oauth:grant-type:token-exchange"}, "audience": {f.Audience}, "scope": {scope},
+		"grant_type": {"urn:ietf:params:oauth:grant-type:token-exchange"}, "audience": {f.Audience}, "scope": {scopeCloud},
 		"requested_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
 		"subject_token_type":   {f.SubjectTokenType}, "subject_token": {string(subject)},
 	}.Encode()), subject)

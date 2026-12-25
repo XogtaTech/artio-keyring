@@ -116,7 +116,7 @@ func (p *Provider) Create(ctx context.Context, key, aad string) (kms.DataKey, er
 	case err != nil:
 	case len(out.Ciphertext) == 0:
 		err = errors.New("Google Cloud KMS encrypt: the answer holds no ciphertext")
-	case !strings.HasPrefix(out.Name, p.ring+"/cryptoKeys/"+key+"/cryptoKeyVersions/"):
+	case !p.isVersionOf(out.Name, key):
 		err = fmt.Errorf("Google Cloud KMS encrypt: it used %.200q, which is no version of the key %s", out.Name, key)
 	case !out.PlaintextSum || !out.AADSum:
 		err = damaged("the data key")
@@ -128,6 +128,27 @@ func (p *Provider) Create(ctx context.Context, key, aad string) (kms.DataKey, er
 		return kms.DataKey{}, err
 	}
 	return kms.DataKey{Key: dk, Sealed: sealedPrefix + b64.EncodeToString(out.Ciphertext)}, nil
+}
+
+// isVersionOf is whether name is a version of the key. A project has an id and a
+// number, and Google's APIs are to answer with the one they were asked with
+// (https://google.aip.dev/cloud/2510). If this one gives the other, the two
+// cannot be compared, and all the rest of the name still has to be the same. Two
+// ids that differ, or two numbers, are two projects.
+func (p *Provider) isVersionOf(name, key string) bool {
+	project := func(s string) (id, rest string) {
+		s, ok := strings.CutPrefix(s, "projects/")
+		id, rest, _ = strings.Cut(s, "/")
+		if !ok || id == "" {
+			return "", ""
+		}
+		return id, rest
+	}
+	number := func(id string) bool { return strings.Trim(id, "0123456789") == "" }
+	want, wantRest := project(p.ring + "/cryptoKeys/" + key + "/cryptoKeyVersions/")
+	got, gotRest := project(name)
+	version, ok := strings.CutPrefix(gotRest, wantRest)
+	return ok && got != "" && version != "" && number(version) && (got == want || number(got) != number(want))
 }
 
 // Open implements kms.Provider. The key is named without a version: Cloud KMS

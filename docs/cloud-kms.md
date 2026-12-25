@@ -41,7 +41,7 @@ are never proxied.
 
 | Variable | What it is |
 |---|---|
-| `GOOGLE_KMS_KEY_RING` | `projects/<project>/locations/<location>/keyRings/<ring>`, required. Both keys are in it |
+| `GOOGLE_KMS_KEY_RING` | `projects/<project>/locations/<location>/keyRings/<ring>`, required. Both keys are in it. Name the project by its id: an answer that names it by the number, or the other way round, is accepted, but the two cannot be compared |
 | `GOOGLE_KMS_ENDPOINT` | A regional or Private Service Connect endpoint in place of `https://cloudkms.googleapis.com` |
 | `GOOGLE_KMS_CACERT` | A CA to verify it, and the token endpoint, with, in place of the system's |
 | `GOOGLE_APPLICATION_CREDENTIALS` | A credential file; see below |
@@ -153,6 +153,9 @@ open the restricted KEK. Use role-based access.
 - **Warned about:** disabled, not valid yet, an expiry, the wrong type,
   operations that are missing, software protection, exportable, no purge
   protection. A deleted key is not found, by every operation.
+- **A managed identity can be away for some 70 seconds** while Azure updates the
+  machine's metadata service, which is longer than the 45 a start waits: the
+  start exits, and the supervisor starts it again until it is back.
 - `kms_request_id` is a GUID made here and sent as `x-ms-client-request-id`. The
   vault's diagnostic log has it as `correlationId`.
 
@@ -162,7 +165,7 @@ open the restricted KEK. Use role-based access.
 
 | Variable | What it is |
 |---|---|
-| `AWS_ENDPOINT_URL_KMS` | A private or FIPS endpoint in place of `https://kms.<region>.amazonaws.com`. The region is the ARN's |
+| `AWS_ENDPOINT_URL_KMS` | A FIPS, dual-stack or VPC endpoint in place of `https://kms.<region>.amazonaws.com`, by the name AWS gives it; any other host is refused. The region is the ARN's |
 | `AWS_CA_BUNDLE` | A CA to verify it with, in place of the system's |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY_FILE`, `AWS_SESSION_TOKEN_FILE` | An access key |
 
@@ -211,6 +214,20 @@ make live-kms KMS=gcp-kms        KEY=keyring-live WARN_KEY=keyring-software CUST
 make live-kms KMS=azure-keyvault KEY=keyring-live WARN_KEY=keyring-software CUSTODIAN=c.env VAULT=v.env
 make live-kms KMS=aws-kms        KEY=arn:aws:kms:… WARN_KEY=arn:aws:kms:…   CUSTODIAN=c.env VAULT=v.env
 ```
+
+What the documentation does not settle, for that check to answer:
+
+| | Assumed here | If it is otherwise |
+|---|---|---|
+| AWS: the status of `AccessDeniedException` | 400, where the documentation has 403 | Nothing: either is final |
+| AWS: the name of a VPC endpoint of KMS | `vpce-….kms.<region>.vpce.amazonaws.com`; the documentation's example has `ec2` for `kms`, and both are taken | It is refused at start |
+| Google: a key ring by its project's number | The answer has the number or the id | Wrapping is refused |
+| Google: the answer for a version that is disabled or destroyed | 400, `FAILED_PRECONDITION` | Nothing, unless it is a 5xx, which is tried again |
+| Azure: whom a token for a Managed HSM is for | `https://managedhsm.azure.net`, from Microsoft's own libraries | Every request is a 401 |
+| Azure: the version of the keys API | `2025-07-01`, in every cloud and in Managed HSM | Every request is a 400 |
+| Azure: the two custom roles | Those `dataActions` are enough | A 403 that names what is missing |
+| Azure: `x-ms-client-request-id` | It is the log's `correlationId` | The request is found by identity and time |
+| TLS 1.3 at each endpoint, Microsoft Entra ID above all | Offered | A start says to set `ARTIO_TLS_MIN=1.2` |
 
 `c.env` and `v.env` are the two identities, each a file of the variables above,
 one `NAME=value` to a line, secrets in their `_FILE` form. `WARN_KEY` is a second

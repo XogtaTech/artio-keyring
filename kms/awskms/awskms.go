@@ -5,7 +5,7 @@
 // Credentials are AWS_ACCESS_KEY_ID with AWS_SECRET_ACCESS_KEY (and
 // AWS_SESSION_TOKEN) from their _FILE form, or else the container's (ECS, EKS
 // Pod Identity) or the instance's role (IMDSv2). AWS_ENDPOINT_URL_KMS names a
-// private or FIPS endpoint, AWS_CA_BUNDLE its CA. The region is the key ARN's.
+// private or FIPS endpoint of AWS KMS, AWS_CA_BUNDLE its CA. The region is the key ARN's.
 package awskms
 
 import (
@@ -35,16 +35,27 @@ type Provider struct {
 	client   *http.Client
 	endpoint string
 	creds    credentials
+
+	// Where the credential agent of an ECS task and the instance's metadata
+	// service are: fixed addresses, but in a test.
+	task, instance string
 }
 
 type credentials struct{ id, secret, session string }
 
 // New reads the environment. secret reads a credential.
 func New(secret func(name string) (string, error)) (*Provider, error) {
-	p := &Provider{endpoint: strings.TrimRight(strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL_KMS")), "/")}
+	p := &Provider{
+		endpoint: strings.TrimRight(strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL_KMS")), "/"),
+		task:     "http://169.254.170.2", instance: "http://169.254.169.254",
+	}
 	if p.endpoint != "" {
 		if err := secrets.CheckArtioEndpoint("AWS_ENDPOINT_URL_KMS", p.endpoint); err != nil {
 			return nil, err
+		}
+		if u, err := url.Parse(p.endpoint); err != nil || !endpointRE.MatchString(strings.ToLower(u.Hostname())) && !link.Loopback(u.Hostname()) {
+			return nil, fmt.Errorf("AWS_ENDPOINT_URL_KMS is %s, which is not an endpoint of AWS KMS (kms.<region>.amazonaws.com, kms-fips..., "+
+				"kms.<region>.api.aws, or a VPC endpoint's own name, vpce-...vpce.amazonaws.com)", p.endpoint)
 		}
 	}
 	var err error
@@ -68,6 +79,14 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 	}
 	return p, nil
 }
+
+// endpointRE is the names AWS gives the endpoints of KMS: with their FIPS,
+// dual-stack and China forms, https://docs.aws.amazon.com/general/latest/gr/kms.html,
+// and of a VPC endpoint, https://docs.aws.amazon.com/kms/latest/developerguide/vpce-connect.html
+// (whose example has ec2 where one expects kms). No wider: a customer of AWS can
+// have a name of their own under amazonaws.com.
+var endpointRE = regexp.MustCompile(`^(kms(-fips)?\.[a-z0-9-]+\.(amazonaws\.com(\.cn)?|api\.aws)|` +
+	`vpce-[a-z0-9-]+\.(kms|kms-fips|ec2)\.[a-z0-9-]+\.vpce\.amazonaws\.com(\.cn)?)$`)
 
 // A key ARN and not an alias: an alias can be pointed at another key.
 var keyRE = regexp.MustCompile(`^arn:(aws|aws-us-gov|aws-cn):kms:([a-z0-9-]+):[0-9]{12}:key/[A-Za-z0-9-]+$`)
@@ -237,7 +256,7 @@ func (p *Provider) credentials(ctx context.Context) (credentials, error) {
 		return p.creds, nil
 	}
 	if rel := os.Getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"); rel != "" {
-		return p.roleCredentials(ctx, "http://169.254.170.2"+rel, nil)
+		return p.roleCredentials(ctx, p.task+rel, nil)
 	}
 	if full := os.Getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI"); full != "" {
 		// Written by the platform (EKS Pod Identity), not by the operator.
@@ -254,15 +273,18 @@ func (p *Provider) credentials(ctx context.Context) (credentials, error) {
 		return p.roleCredentials(ctx, full, hdr)
 	}
 	// IMDSv2: a session token, the role's name, its credentials.
-	const imds = "http://169.254.169.254/latest/"
+	imds := p.instance + "/latest/"
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	tok, err := p.metadata(ctx, http.MethodPut, imds+"api/token", http.Header{"X-Aws-Ec2-Metadata-Token-Ttl-Seconds": {"60"}})
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w (in a container on an instance, its metadata hop limit has to be 2 or more)", err)
+		}
 		return credentials{}, fmt.Errorf("none configured, and no instance role: %w", err)
 	}
 	hdr := http.Header{"X-Aws-Ec2-Metadata-Token": {string(tok)}}
-	const roles = imds + "meta-data/iam/security-credentials/"
+	roles := imds + "meta-data/iam/security-credentials/"
 	role, err := p.metadata(ctx, http.MethodGet, roles, hdr)
 	if err != nil {
 		return credentials{}, fmt.Errorf("instance role: %w", err)

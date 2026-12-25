@@ -2,10 +2,13 @@ package awskms
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xogtatech/artio-keyring/kms"
 	"github.com/xogtatech/artio-keyring/kms/kmstest"
@@ -23,6 +26,7 @@ func fake(t *testing.T) (a *cloudfake.AWS, one, two string) {
 	for _, key := range []string{one, two} {
 		a.Allow("custodian", key, "kms:GenerateDataKey", "kms:Decrypt")
 		a.Allow(cloudfake.AWSTaskRole, key, "kms:GenerateDataKey", "kms:Decrypt")
+		a.Allow(cloudfake.AWSInstanceRole, key, "kms:GenerateDataKey", "kms:Decrypt")
 	}
 	return a, one, two
 }
@@ -85,6 +89,115 @@ func TestTheRolesCredentialsAreRenewed(t *testing.T) {
 	}
 }
 
+// Every way of being someone that is taken here, and what is asked for it.
+func TestIdentities(t *testing.T) {
+	for name, c := range map[string]struct {
+		set  func(a *cloudfake.AWS, p *Provider)
+		want []string // before each request of the KMS
+	}{
+		"temporary credentials": {set: func(a *cloudfake.AWS, p *Provider) {
+			p.creds.id, p.creds.secret, p.creds.session = a.Temporary("custodian")
+		}},
+		"an ECS task": {func(a *cloudfake.AWS, _ *Provider) {
+			t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", cloudfake.AWSTaskPath)
+		}, []string{"GET " + cloudfake.AWSTaskPath}},
+		"an instance": {func(*cloudfake.AWS, *Provider) {}, []string{"PUT /latest/api/token",
+			"GET /latest/meta-data/iam/security-credentials/", "GET /latest/meta-data/iam/security-credentials/" + cloudfake.AWSInstanceRole}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, one, _ := fake(t)
+			t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
+			p := onInstance(t, a)
+			c.set(a, p)
+			dk, err := p.Create(t.Context(), one, "x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(c.want) > 0 {
+				a.Expire() // what was given out before is not used again
+			}
+			if got, _, err := p.Open(t.Context(), one, dk.Sealed, "x"); err != nil || !bytes.Equal(got, dk.Key) {
+				t.Fatal(err)
+			}
+			once := append(c.want, "POST /")
+			if got, want := a.Requests(), append(slices.Clone(once), once...); !slices.Equal(got, want) {
+				t.Errorf("asked %q\nwant  %q", got, want)
+			}
+		})
+	}
+}
+
+// onInstance is a provider with no credential, on an instance of a.
+func onInstance(t *testing.T, a *cloudfake.AWS) *Provider {
+	t.Helper()
+	t.Setenv("AWS_ENDPOINT_URL_KMS", a.URL)
+	t.Setenv("AWS_CA_BUNDLE", a.CAFile)
+	p, err := New(kmstest.Secrets(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.task, p.instance = a.URL, a.URL
+	return p
+}
+
+// What goes wrong with an instance's metadata, and whether it is worth asking
+// again: .../instancedata-data-retrieval.html, "Considerations".
+func TestInstanceMetadataErrors(t *testing.T) {
+	a, one, _ := fake(t)
+	p := onInstance(t, a)
+	for _, c := range []struct {
+		wrong string
+		again bool
+		says  string
+	}{
+		{"off", false, "403"},
+		{"no role", false, "404"},
+		{"busy", true, "503"},
+		{"too far", true, "hop limit"},
+	} {
+		a.Instance = c.wrong
+		a.Requests()
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		_, err := p.Create(ctx, one, "x")
+		cancel()
+		if err == nil || errors.Is(err, kms.ErrUnavailable) != c.again || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: err = %v, want %q, and to be tried again: %v", c.wrong, err, c.says, c.again)
+		}
+		if got := a.Requests(); slices.Contains(got, "POST /") {
+			t.Errorf("%s: the KMS was asked with no identity: %q", c.wrong, got)
+		}
+	}
+	a.Instance, a.Keep = "", true
+	if _, err := p.Create(t.Context(), one, "x"); err != nil {
+		t.Fatal(err)
+	}
+	a.Expire()
+	if _, err := p.Create(t.Context(), one, "x"); err == nil || !strings.Contains(err.Error(), "ExpiredTokenException") {
+		t.Errorf("a role whose credentials are not renewed: err = %v", err)
+	}
+}
+
+// Only the names AWS gives the endpoints of KMS.
+func TestTheEndpointIsAWSs(t *testing.T) {
+	kmstest.ClearEnv(t)
+	for _, good := range []string{"https://kms.eu-west-1.amazonaws.com", "https://kms-fips.us-gov-west-1.amazonaws.com/", "https://kms.us-east-2.api.aws",
+		"https://kms-fips.us-east-2.api.aws", "https://kms.cn-north-1.amazonaws.com.cn", "https://127.0.0.1:8443",
+		"https://vpce-1234abcdf5678c90a-09p7654s-us-east-1a.ec2.us-east-1.vpce.amazonaws.com", "https://vpce-1234-09p7.kms.us-east-1.vpce.amazonaws.com"} {
+		t.Setenv("AWS_ENDPOINT_URL_KMS", good)
+		if _, err := New(kmstest.Secrets(nil)); err != nil {
+			t.Errorf("%s: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"https://kms.example", "https://kms.eu-west-1.amazonaws.com.evil.example", "https://evil-kms.eu-west-1.amazonaws.com",
+		"https://a1b2c3.execute-api.us-east-1.amazonaws.com", "https://kms.s3.us-east-1.amazonaws.com", "https://kms.eu-west-1.evilapi.aws",
+		"https://vpce-1234-09p7.vpce-svc-5678.us-east-1.vpce.amazonaws.com", "http://kms.eu-west-1.amazonaws.com"} {
+		t.Setenv("AWS_ENDPOINT_URL_KMS", bad)
+		if _, err := New(kmstest.Secrets(nil)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
 // EKS sets these for a pod with IAM roles for service accounts. The SDKs use
 // that role; this provider does not know how, and fell through to the node's.
 func TestAnIdentityThatIsNotTakenIsNotReplacedByAnother(t *testing.T) {
@@ -111,7 +224,8 @@ func TestDocumentedErrors(t *testing.T) {
 	}
 	kmstest.Answers(t, kmstest.Fixture{Key: arn, At: func(t *testing.T, url, ca string) kms.Provider { return newAt(t, url, ca) }}, "AAAA",
 		[]kmstest.Answer{
-			e("AccessDeniedException", 403, false),
+			e("AccessDeniedException", 400, false), // as it is seen
+			e("AccessDeniedException", 403, false), // as it is documented
 			e("ExpiredTokenException", 403, false),
 			e("UnrecognizedClientException", 403, false),
 			e("DisabledException", 400, false),

@@ -11,13 +11,14 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-// AWS is AWS KMS and, at the same address, the credential endpoint of a
-// container.
+// AWS is AWS KMS and, at the same address, the credential endpoints of a
+// container and of an ECS task, and an instance's metadata service.
 type AWS struct {
 	server
 	Region string
@@ -25,6 +26,11 @@ type AWS struct {
 	// Keep makes the credential endpoint give the same credentials again, as one
 	// that caches does.
 	Keep bool
+
+	// Instance is what is wrong with the metadata service: "" for nothing,
+	// "off", "no role", "busy", or "too far", when the answer to the PUT dies on
+	// its way because the hop limit is too low.
+	Instance string
 
 	keys        map[string]*AWSKey
 	credentials map[string]*awsCredentials
@@ -45,6 +51,10 @@ type awsCredentials struct{ ID, Secret, Session, who string }
 const (
 	// AWSTaskRole is the identity of the container.
 	AWSTaskRole = "task-role"
+	// AWSInstanceRole is the identity of the instance.
+	AWSInstanceRole = "instance-role"
+	// AWSTaskPath is an ECS task's AWS_CONTAINER_CREDENTIALS_RELATIVE_URI.
+	AWSTaskPath = "/v2/credentials/6b7f4a2e"
 	// AWSContainerToken is what the container's credential agent wants to see.
 	AWSContainerToken = "pod-identity-token"
 )
@@ -81,6 +91,14 @@ func (a *AWS) Rotate(arn string) {
 	a.keys[arn].material = append(a.keys[arn].material, randomBytes(32))
 }
 
+// Temporary makes temporary credentials of who, as AWS STS gives them.
+func (a *AWS) Temporary(who string) (id, secret, session string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c := a.credential("ASIA", who)
+	return c.ID, c.Secret, c.Session
+}
+
 // User makes one and is its access key.
 func (a *AWS) User(who string) (id, secret string) {
 	a.mu.Lock()
@@ -107,12 +125,11 @@ func (a *AWS) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		if a.last == nil || !a.Keep {
-			a.last = a.credential("ASIA", AWSTaskRole)
-		}
-		c := a.last
-		reply(w, http.StatusOK, m{"Code": "Success", "LastUpdated": "2012-04-26T16:39:16Z", "Type": "AWS-HMAC", "AccessKeyId": c.ID,
-			"SecretAccessKey": c.Secret, "Token": c.Session, "Expiration": a.tokens[c.Session].until.UTC().Format(time.RFC3339)})
+		a.role(w, AWSTaskRole)
+	case r.URL.Path == AWSTaskPath && r.Method == http.MethodGet:
+		a.role(w, AWSTaskRole)
+	case strings.HasPrefix(r.URL.Path, "/latest/"):
+		a.instance(w, r)
 	case r.URL.Path == "/" && r.Method == http.MethodPost && r.URL.RawQuery == "":
 		a.kms(w, r)
 	default:
@@ -120,9 +137,63 @@ func (a *AWS) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// role gives out credentials of a role.
+func (a *AWS) role(w http.ResponseWriter, who string) {
+	if a.last == nil || !a.Keep {
+		a.last = a.credential("ASIA", who)
+	}
+	c := a.last
+	reply(w, http.StatusOK, m{"Code": "Success", "LastUpdated": "2012-04-26T16:39:16Z", "Type": "AWS-HMAC", "AccessKeyId": c.ID,
+		"SecretAccessKey": c.Secret, "Token": c.Session, "Expiration": a.tokens[c.Session].until.UTC().Format(time.RFC3339)})
+}
+
+// instance is IMDSv2, with IMDSv1 off:
+// https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-metadata-v2-how-it-works.html
+// and the errors of .../instancedata-data-retrieval.html
+func (a *AWS) instance(w http.ResponseWriter, r *http.Request) {
+	const roles = "/latest/meta-data/iam/security-credentials/"
+	if a.Instance == "off" {
+		w.WriteHeader(http.StatusForbidden) // "The request is not allowed or the IMDS is turned off"
+		return
+	}
+	if r.URL.Path == "/latest/api/token" && r.Method == http.MethodPut {
+		ttl, err := strconv.Atoi(r.Header.Get("X-aws-ec2-metadata-token-ttl-seconds"))
+		if err != nil || ttl < 1 || ttl > 21600 {
+			a.violation(w, http.StatusBadRequest, "a session of %q seconds", r.Header.Get("X-aws-ec2-metadata-token-ttl-seconds"))
+			return
+		}
+		switch a.Instance {
+		case "too far":
+			<-r.Context().Done()
+		case "busy":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			_, _ = io.Copy(w, strings.NewReader(a.issue("session", "imds")))
+		}
+		return
+	}
+	session := a.tokens[r.Header.Get("X-aws-ec2-metadata-token")]
+	switch {
+	case r.Method != http.MethodGet || r.URL.RawQuery != "":
+		a.violation(w, http.StatusMethodNotAllowed, "%s %s", r.Method, r.URL)
+	case session == nil || session.audience != "imds" || time.Now().After(session.until):
+		a.violation(w, http.StatusUnauthorized, "metadata without a session")
+	case a.Instance == "no role":
+		w.WriteHeader(http.StatusNotFound)
+	case r.URL.Path == roles:
+		_, _ = io.Copy(w, strings.NewReader(AWSInstanceRole+"\n"))
+	case r.URL.Path == roles+AWSInstanceRole:
+		a.role(w, AWSInstanceRole)
+	default:
+		a.violation(w, http.StatusNotFound, "%s", r.URL)
+	}
+}
+
 // awsError is an error of the JSON 1.1 protocol. The codes and statuses are of
 // https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html#API_Decrypt_Errors and
-// https://docs.aws.amazon.com/kms/latest/APIReference/CommonErrors.html
+// https://docs.aws.amazon.com/kms/latest/APIReference/CommonErrors.html, but that
+// AccessDeniedException is given with a 400, as AWS's JSON services are seen to
+// do, where that page has 403.
 func awsError(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 	w.WriteHeader(status)
@@ -217,7 +288,7 @@ func (a *AWS) kms(w http.ResponseWriter, r *http.Request) {
 	k := a.keys[in.KeyID]
 	switch {
 	case !a.rights[who+" kms:"+op+" "+in.KeyID]:
-		awsError(w, http.StatusForbidden, "AccessDeniedException", "User: arn:aws:iam::111122223333:user/"+who+" is not authorized to perform: kms:"+op+" on this resource because no identity-based policy allows the kms:"+op+" action")
+		awsError(w, http.StatusBadRequest, "AccessDeniedException", "User: arn:aws:iam::111122223333:user/"+who+" is not authorized to perform: kms:"+op+" on this resource because no identity-based policy allows the kms:"+op+" action")
 		return
 	case k == nil:
 		awsError(w, http.StatusBadRequest, "NotFoundException", "Key '"+in.KeyID+"' does not exist")

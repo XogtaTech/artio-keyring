@@ -337,3 +337,38 @@ func TestALoginThatIsRefusedTellsNothing(t *testing.T) {
 		}
 	}
 }
+
+// A project goes by its id or its number, and an answer may use the other one.
+// Anything else that differs is another key.
+func TestAProjectByIDOrNumber(t *testing.T) {
+	for _, c := range []struct {
+		project, answers string
+		right            bool
+	}{
+		{"my-project", "", true}, {"my-project", "1234567890123", true}, {"my-project", "other-project", false},
+		{"1234567890123", "", true}, {"1234567890123", "my-project", true}, {"1234567890123", "3210987654321", false},
+	} {
+		g := fake(t)
+		g.Ring = "projects/" + c.project + "/locations/europe-west3/keyRings/keyring"
+		g.AnswersWith = c.answers
+		p := newAt(t, g.Ring, g.URL, g.CAFile, "", g.Token(custodian))
+		dk, err := p.Create(t.Context(), "one", "x")
+		if (err == nil) != c.right || errors.Is(err, kms.ErrUnavailable) {
+			t.Errorf("asked with %s, answered with %q: err = %v", c.project, c.answers, err)
+		}
+		if err == nil {
+			if _, _, err := p.Open(t.Context(), "one", dk.Sealed, "x"); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	p := &Provider{ring: "projects/123/locations/l/keyRings/r"}
+	for _, bad := range []string{"", "projects//locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1", "projects/p/locations/m/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1",
+		"projects/p/locations/l/keyRings/s/cryptoKeys/k/cryptoKeyVersions/1", "projects/p/locations/l/keyRings/r/cryptoKeys/j/cryptoKeyVersions/1",
+		"projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/", "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1/x",
+		"projects/p/locations/l/keyRings/r/cryptoKeys/k"} {
+		if p.isVersionOf(bad, "k") {
+			t.Errorf("%q is taken for a version of k", bad)
+		}
+	}
+}

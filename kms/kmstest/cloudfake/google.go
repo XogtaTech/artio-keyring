@@ -33,6 +33,9 @@ type Google struct {
 	// the next request instead.
 	Damage string
 
+	// AnswersWith is the project as answers name it, when not as they are asked.
+	AnswersWith string
+
 	keys     map[string]*GoogleKey
 	accounts map[string]*rsa.PublicKey
 	subjects map[string]string // a federated token, and whose it is
@@ -246,7 +249,7 @@ func (g *Google) exchange(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, "invalid_request", "Invalid value for \"audience\". This value should be the full resource name of the Identity Provider.")
 	case !known:
 		oauthError(w, "invalid_grant", "ID Token issued at 1 is stale to sign-in.")
-	case f.Get("scope") != googleKMSScope && f.Get("scope") != googleCloudScope:
+	case f.Get("scope") != googleCloudScope: // the one scope that page names
 		oauthError(w, "invalid_scope", "Invalid OAuth scope.")
 	default:
 		reply(w, http.StatusOK, m{"access_token": g.issue(who, f.Get("scope")), // #nosec G101 -- a token type's name
@@ -351,6 +354,9 @@ func (g *Google) kms(w http.ResponseWriter, r *http.Request, rest string) {
 		nonce := randomBytes(12)
 		// The version is in the ciphertext, which is opaque to the caller.
 		ct := append([]byte{byte(k.Primary)}, k.aead(k.Primary).Seal(nonce, nonce, in.Plaintext, in.AAD)...) // #nosec G115 -- a handful of versions
+		if g.AnswersWith != "" {
+			full = "projects/" + g.AnswersWith + full[strings.Index(full, "/locations/"):]
+		}
 		out := m{"name": full + "/cryptoKeyVersions/" + strconv.Itoa(k.Primary), "ciphertext": ct, "ciphertextCrc32c": crc32c(ct),
 			"verifiedPlaintextCrc32c": true, "verifiedAdditionalAuthenticatedDataCrc32c": true, "protectionLevel": k.Protection}
 		switch g.Damage {
