@@ -146,6 +146,13 @@ back and move the vault elsewhere. Which matters more is the owner's to decide.
 A read-only site has a set of its own, copied by hand for now. Retire a KMS when every
 site has left it.
 
+`tidy` cannot tell whether the vault was started again since `remove`. One that was not can
+write its first row under the old version after the database was asked. So restart first.
+Open, and planned: the database keeps the versions with a mark for a retired one, each of
+the three statements that write under a KEK has "not retired" as a condition, and `remove`
+sets the mark, waits for the writes under way, and then reads the rows. No restart has to be
+proved then. Artio Custody does this.
+
 A move needs both KMSs. It is planned work and no way out of a KMS that is lost; `back`
 is.
 
