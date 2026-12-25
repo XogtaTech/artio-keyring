@@ -189,11 +189,42 @@ func TestTheEndpointIsAWSs(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{"https://kms.example", "https://kms.eu-west-1.amazonaws.com.evil.example", "https://evil-kms.eu-west-1.amazonaws.com",
-		"https://a1b2c3.execute-api.us-east-1.amazonaws.com", "https://kms.s3.us-east-1.amazonaws.com", "https://kms.eu-west-1.evilapi.aws",
+		"https://a1b2c3.execute-api.us-east-1.amazonaws.com", "https://kms.s3.us-east-1.amazonaws.com",
+		"https://kms.s3.amazonaws.com", "https://kms.s3-us-west-2.amazonaws.com", "https://kms.s3-accelerate.amazonaws.com", "https://kms-fips.s3.amazonaws.com",
+		"https://kms.s3.amazonaws.com.cn", "https://kms.amazonaws.com", "https://vpce-1234-09p7.kms.s3.vpce.amazonaws.com", "https://kms.eu-west-1.evilapi.aws",
 		"https://vpce-1234-09p7.vpce-svc-5678.us-east-1.vpce.amazonaws.com", "http://kms.eu-west-1.amazonaws.com"} {
 		t.Setenv("AWS_ENDPOINT_URL_KMS", bad)
 		if _, err := New(kmstest.Secrets(nil)); err == nil {
 			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+// The endpoint is in the region of the key, whichever key is named, and nothing
+// is asked, not even for a credential, when it is not.
+func TestTheEndpointIsInTheKeysRegion(t *testing.T) {
+	a, _, _ := fake(t)
+	for endpoint, region := range map[string]string{"https://kms-fips.us-gov-west-1.amazonaws.com": "us-gov-west-1",
+		"https://kms.us-east-2.api.aws": "us-east-2", "https://vpce-1234-09p7.kms.us-east-1.vpce.amazonaws.com": "us-east-1"} {
+		t.Setenv("AWS_ENDPOINT_URL_KMS", endpoint)
+		p, err := New(kmstest.Secrets(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.region != region {
+			t.Errorf("%s is taken to be in %q", endpoint, p.region)
+		}
+		p.instance = a.URL
+		a.Requests()
+		_, err = p.Create(t.Context(), arn, "x") // in eu-west-1
+		_, _, err2 := p.Open(t.Context(), arn, "AAAA", "x")
+		for _, err := range []error{err, err2} {
+			if err == nil || errors.Is(err, kms.ErrUnavailable) || !strings.Contains(err.Error(), "is in eu-west-1") {
+				t.Errorf("%s: err = %v", endpoint, err)
+			}
+		}
+		if got := a.Requests(); len(got) != 0 {
+			t.Errorf("asked %q", got)
 		}
 	}
 }

@@ -165,7 +165,7 @@ open the restricted KEK. Use role-based access.
 
 | Variable | What it is |
 |---|---|
-| `AWS_ENDPOINT_URL_KMS` | A FIPS, dual-stack or VPC endpoint in place of `https://kms.<region>.amazonaws.com`, by the name AWS gives it; any other host is refused. The region is the ARN's |
+| `AWS_ENDPOINT_URL_KMS` | A FIPS, dual-stack or VPC endpoint in place of `https://kms.<region>.amazonaws.com`, by the name AWS gives it; any other host is refused, and so is one in another region than the key's |
 | `AWS_CA_BUNDLE` | A CA to verify it with, in place of the system's |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY_FILE`, `AWS_SESSION_TOKEN_FILE` | An access key |
 

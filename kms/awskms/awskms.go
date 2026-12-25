@@ -34,6 +34,7 @@ import (
 type Provider struct {
 	client   *http.Client
 	endpoint string
+	region   string // the endpoint's, when one is named; "" for a loopback address
 	creds    credentials
 
 	// Where the credential agent of an ECS task and the instance's metadata
@@ -53,7 +54,13 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 		if err := secrets.CheckArtioEndpoint("AWS_ENDPOINT_URL_KMS", p.endpoint); err != nil {
 			return nil, err
 		}
-		if u, err := url.Parse(p.endpoint); err != nil || !endpointRE.MatchString(strings.ToLower(u.Hostname())) && !link.Loopback(u.Hostname()) {
+		u, err := url.Parse(p.endpoint)
+		if err != nil {
+			return nil, errors.New("AWS_ENDPOINT_URL_KMS is not a URL")
+		}
+		if m := endpointRE.FindStringSubmatch(strings.ToLower(u.Hostname())); m != nil {
+			p.region = m[1] + m[2]
+		} else if !link.Loopback(u.Hostname()) {
 			return nil, fmt.Errorf("AWS_ENDPOINT_URL_KMS is %s, which is not an endpoint of AWS KMS (kms.<region>.amazonaws.com, kms-fips..., "+
 				"kms.<region>.api.aws, or a VPC endpoint's own name, vpce-...vpce.amazonaws.com)", p.endpoint)
 		}
@@ -84,9 +91,13 @@ func New(secret func(name string) (string, error)) (*Provider, error) {
 // dual-stack and China forms, https://docs.aws.amazon.com/general/latest/gr/kms.html,
 // and of a VPC endpoint, https://docs.aws.amazon.com/kms/latest/developerguide/vpce-connect.html
 // (whose example has ec2 where one expects kms). No wider: a customer of AWS can
-// have a name of their own under amazonaws.com.
-var endpointRE = regexp.MustCompile(`^(kms(-fips)?\.[a-z0-9-]+\.(amazonaws\.com(\.cn)?|api\.aws)|` +
-	`vpce-[a-z0-9-]+\.(kms|kms-fips|ec2)\.[a-z0-9-]+\.vpce\.amazonaws\.com(\.cn)?)$`)
+// have a name of their own under amazonaws.com, as kms.s3.amazonaws.com is the
+// bucket of whoever called one kms. The groups are the region, whose shape is
+// held here and which has to be the key's own on each use.
+var endpointRE = regexp.MustCompile(`^(?:kms(?:-fips)?\.(` + regionShape + `)\.(?:amazonaws\.com(?:\.cn)?|api\.aws)|` +
+	`vpce-[a-z0-9-]+\.(?:kms|kms-fips|ec2)\.(` + regionShape + `)\.vpce\.amazonaws\.com(?:\.cn)?)$`)
+
+const regionShape = `[a-z]{2}(?:-[a-z]+)+-[0-9]+` // eu-west-1, us-gov-west-1
 
 // A key ARN and not an alias: an alias can be pointed at another key.
 var keyRE = regexp.MustCompile(`^arn:(aws|aws-us-gov|aws-cn):kms:([a-z0-9-]+):[0-9]{12}:key/[A-Za-z0-9-]+$`)
@@ -202,11 +213,14 @@ func (p *Provider) call(ctx context.Context, op, key string, in, out any) (ref s
 	if m == nil {
 		return "", fmt.Errorf("the AWS KMS key %q is not a key ARN (arn:aws:kms:<region>:<account>:key/<id>; an alias is refused, because it can be pointed at another key)", key)
 	}
+	partition, region := m[1], m[2]
+	if p.region != "" && p.region != region {
+		return "", fmt.Errorf("the AWS KMS key %s is in %s, and AWS_ENDPOINT_URL_KMS is an endpoint in %s", key, region, p.region)
+	}
 	creds, err := p.credentials(ctx)
 	if err != nil {
 		return "", fmt.Errorf("AWS credentials: %w", err)
 	}
-	partition, region := m[1], m[2]
 	endpoint := p.endpoint
 	if endpoint == "" {
 		endpoint = "https://kms." + region + ".amazonaws.com"
