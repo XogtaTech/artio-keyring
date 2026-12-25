@@ -534,6 +534,8 @@ func main() {
 		live, erased, store.IndexMappedKeys(), keysHeld, sightingsHeld,
 		time.Since(start).Round(time.Millisecond))
 
+	go store.KeepIndexClean(ctx, logger)
+
 	if err := followOnHangup(ctx, hangup, db, store); err != nil {
 		fatalf("%v", err)
 	}

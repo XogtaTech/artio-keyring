@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -35,10 +36,29 @@ func cleanCommand(args []string) error {
 	fs.IntVar(&o.Workers, "workers", max(runtime.NumCPU()/2, 1), "how many files are searched at once")
 	fs.DurationVar(&o.Readers, "wait-readers", 10*time.Minute, "how long to wait for a transaction that can still see what was erased")
 	fs.DurationVar(&o.Log, "log-for", 10*time.Minute, "how long to go through old files of the log; the next run goes on")
-	fs.DurationVar(&o.Whole, "whole-for", 30*time.Minute, "how long to overwrite what was erased before this release, until that is done once; the next run goes on")
-	fs.DurationVar(&o.Idle, "wait-run", 2*time.Hour, "on the standby's host, how long to wait for the run to begin")
+	fs.DurationVar(&o.Pages, "pages-for", 2*time.Hour, "how long to go over the tables' pages; the next run goes on. The first run goes over all of them, later ones over those that changed")
+	fs.DurationVar(&o.Others, "wait-others", 5*time.Minute, "on the primary's host, how long to wait until this is at work on every standby's host")
+	fs.DurationVar(&o.Idle, "wait-run", 2*time.Hour, "on a standby's host, how long to wait for the run to begin")
+	elsewhere := fs.String("elsewhere", "", "replication slots, comma separated, that are no standby's: the log goes through them to a place of its own, such as an archive, which the evidence does not cover")
+	forget := fs.String("forget", "", "say that a place that an earlier run saw is no more, and end: standby:<slot> when that standby's disk is destroyed, index:<name> when that index file is deleted")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *forget != "" && o.Local != "" {
+		kind, name, ok := strings.Cut(*forget, ":")
+		if !ok || kind != "standby" && kind != "index" {
+			return errors.New("-forget is standby:<slot> or index:<name>")
+		}
+		if err := remains.Forget(context.Background(), o.Local, kind, name); err != nil {
+			return err
+		}
+		logger.Warn("from now on no run asks for it: on the operator's word it is no more", "kind", kind, "name", name)
+		return nil
+	}
+	for _, slot := range strings.Split(*elsewhere, ",") {
+		if slot = strings.TrimSpace(slot); slot != "" {
+			o.Elsewhere = append(o.Elsewhere, slot)
+		}
 	}
 	if o.DataDir == "" || o.Local == "" || fs.NArg() > 0 {
 		return errors.New("clean needs -data-dir and -local")

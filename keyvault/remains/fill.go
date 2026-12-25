@@ -21,18 +21,26 @@ type table struct {
 	zeros string
 	empty map[string]string // what the other columns are set to; the rest stays
 	fresh map[string]string // what a row of its own needs beside that
+	sizes map[string]int    // of those behind the zeros
+
+	columns int      // as the database has them
+	behind  []column // the zeros
 }
+
+type column struct{ column, size int }
 
 var tables = []table{
 	{
 		name: "subject", zeros: "key_id",
 		empty: map[string]string{"subject_id": "''", "canonical_id": "''", "dek_ct": "NULL", "dek_version": "NULL"},
 		fresh: map[string]string{"shredded_at": "NULL", "created_at": "now()", "minted_unreplicated": "false"},
+		sizes: map[string]int{"shredded_at": 8, "created_at": 8, "minted_unreplicated": 1},
 	},
 	{
 		name: "retained_copy", zeros: "class",
 		empty: map[string]string{"subject_id": "''", "dek_ct": "''", "dek_version": "0"},
 		fresh: map[string]string{"expires_at": "now()", "created_at": "now()"},
+		sizes: map[string]int{"expires_at": 8, "created_at": 8},
 	},
 }
 
@@ -42,41 +50,53 @@ var tables = []table{
 type filler struct {
 	table
 	db      *pgx.Conn
-	file    string   // the table's first file
+	dir     string
+	path    string   // the table's first file, below the data directory
 	columns []string // in the table's order
 	blocks  int64
 }
 
 func newFiller(ctx context.Context, db *pgx.Conn, dir string, t table) (*filler, error) {
-	f := &filler{table: t, db: db}
-	var file string
+	f := &filler{table: t, db: db, dir: dir}
 	if err := db.QueryRow(ctx, `SELECT pg_relation_filepath($1::text::regclass), pg_relation_size($1::text::regclass) / 8192,
 			(SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute WHERE attrelid = $1::text::regclass AND attnum > 0 AND NOT attisdropped)`,
-		t.name).Scan(&file, &f.blocks, &f.columns); err != nil {
+		t.name).Scan(&f.path, &f.blocks, &f.columns); err != nil {
 		return nil, fmt.Errorf("remains: looking at the table %s: %w", t.name, err)
 	}
-	f.file = filepath.Join(dir, file)
-	for _, c := range f.columns {
+	f.table.columns = len(f.columns)
+	for i, c := range f.columns {
 		if c != t.zeros && t.empty[c] == "" && t.fresh[c] == "" {
 			return nil, fmt.Errorf("remains: the table %s has a column %s that this release does not know", t.name, c)
+		}
+		if size := t.sizes[c]; size > 0 {
+			f.behind = append(f.behind, column{i, size})
 		}
 	}
 	return f, nil
 }
 
+// filePages is how many pages a table's file has before the next one begins.
+const filePages = 1 << 30 / pageSize
+
+// at is the file that has a block of the table, and the block's number in it.
+func (f *filler) at(block int64) (file string, in int64) {
+	file = filepath.Join(f.dir, f.path)
+	if seg := block / filePages; seg > 0 {
+		file += "." + strconv.FormatInt(seg, 10)
+	}
+	return file, block % filePages
+}
+
 // page reads a page of the table from its file.
 func (f *filler) page(block int64) ([]byte, error) {
-	name := f.file
-	if seg := block / (1 << 30 / pageSize); seg > 0 {
-		name += "." + strconv.FormatInt(seg, 10)
-	}
+	name, in := f.at(block)
 	h, err := os.Open(name) // #nosec G304 -- the table's own file
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = h.Close() }()
 	page := make([]byte, pageSize)
-	if _, err := h.ReadAt(page, block%(1<<30/pageSize)*pageSize); err != nil && !errors.Is(err, io.EOF) {
+	if _, err := h.ReadAt(page, in*pageSize); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
 	return page, nil
@@ -236,9 +256,11 @@ func (f *filler) byInsert(ctx context.Context, blocks []int64) (left []int64, er
 		least = used(least)
 		serial := 0
 		insert := func(long int) (int64, error) {
-			serial++ // a name of its own for each; as long as the empty one with its zeros beside
+			// A name of its own for each, of eight letters, and none that a person has: it
+			// begins with a character that nobody writes.
+			serial++
 			var to string
-			row := strings.Replace(f.list(long-least-8, true), f.empty["subject_id"], fmt.Sprintf("'%08d'", serial), 1)
+			row := strings.Replace(f.list(long-least-8, true), f.empty["subject_id"], fmt.Sprintf(`E'\x01%07d'`, serial), 1)
 			if err := tx.QueryRow(ctx, `INSERT INTO `+f.name+` (`+strings.Join(f.columns, ", ")+`) VALUES (`+row+`) RETURNING ctid::text`).Scan(&to); err != nil {
 				return 0, err
 			}
@@ -289,32 +311,4 @@ func (f *filler) byInsert(ctx context.Context, blocks []int64) (left []int64, er
 	}
 	slices.Sort(left)
 	return left, nil
-}
-
-// dirty is the blocks from one on, at most so many, that have anything but zeros in their
-// free space, and the block to go on at.
-func (f *filler) dirty(ctx context.Context, from int64, most int) (blocks []int64, next int64, err error) {
-	for next = from; next < f.blocks && len(blocks) < most; next++ {
-		if err := ctx.Err(); err != nil {
-			return nil, from, err
-		}
-		page, err := f.page(next)
-		if err != nil {
-			return nil, from, err
-		}
-		lower, upper, ok := header(page)
-		if !ok {
-			continue
-		}
-		if upper-lower < scrap {
-			continue
-		}
-		for i := lower; i < upper; i++ {
-			if page[i] != 0 && page[i] != '0' {
-				blocks = append(blocks, next)
-				break
-			}
-		}
-	}
-	return blocks, next, nil
 }

@@ -101,3 +101,29 @@ func TestPagesThatChangeAreLookedAtAgain(t *testing.T) {
 		t.Errorf("the second look: %v, %v, %v", found, changed, err)
 	}
 }
+
+// The number of a log file, with files of whatever size the database was made with.
+func TestTheNumberOfALogFile(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		size uint64
+		want uint64
+	}{
+		{"000000010000000000000003", 16 << 20, 3},
+		{"0000000A00000002000000FF", 16 << 20, 2*256 + 255},
+		{"000000010000000200000003", 1 << 30, 2*4 + 3},
+		{"000000010000000100000FFF.partial", 1 << 20, 4096 + 4095},
+	} {
+		if !logName.MatchString(c.name) {
+			t.Errorf("%s is not taken for a log file", c.name)
+		}
+		if got, err := number(c.name, c.size); err != nil || got != c.want {
+			t.Errorf("%s: %d, %v, want %d", c.name, got, err, c.want)
+		}
+	}
+	for _, no := range []string{"00000002.history", "archive_status", "000000010000000000000003.backup"} {
+		if logName.MatchString(no) {
+			t.Errorf("%s is taken for a log file", no)
+		}
+	}
+}

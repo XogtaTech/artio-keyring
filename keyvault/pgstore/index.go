@@ -693,8 +693,9 @@ func noteErased(set *shardSet, mapped *shardidx.Reader, subjects []string, at ti
 	// Zero the records after the tombstones are in place, so there is no moment
 	// at which neither refuses the subject. The tombstone is what refuses; this
 	// is so the wrapped key does not outlive the erasure in the file, which the
-	// shred schedule treats as one of the three places key material lives. A
-	// file opened read-only cannot be zeroed and is cleared by the next build.
+	// shred schedule treats as one of the three places key material lives. One
+	// that fails here, a file opened read-only, and one that has been replaced
+	// since are found by the next run of artio-keyringd clean (indexfile.go).
 	if mapped != nil && mapped.Writable() {
 		for _, s := range subjects {
 			_, _ = mapped.Erase(s)

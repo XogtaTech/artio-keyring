@@ -15,7 +15,7 @@ import (
 const stretch = 12
 
 // scrap is the shortest piece of a wrapped key that has a whole stretch in it wherever it is
-// from. A shorter one is not found, and is no key: it has 22 bytes of 60 at most.
+// from. A shorter one is not found, and is no key: at most 22 of its 60 bytes, in one piece.
 const scrap = 2*stretch - 1
 
 // Marks are one-way fingerprints of a wrapped key's separate stretches: of nonce, ciphertext

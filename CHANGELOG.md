@@ -5,11 +5,12 @@ Earlier releases are described on the GitHub releases page.
 ## v1.8.0 (unreleased)
 
 ### Added
-- **`artio-keyringd clean`: an erased key leaves Postgres's own files and log**, on both hosts of a
+- **`artio-keyringd clean`: an erased key leaves Postgres's own files and log**, on every host of a
   vault, and the erasure's record says when that was proved (`erasure_event.live_store_gone_at`).
   Until now the wrapped key stayed there until something was written over it. ADR 0005 has how,
   README what it needs. `artio_keyring_erasures_waiting` and `..._oldest_seconds` say what waits for
-  a run. The schema has new tables: run `-migrate`.
+  a run. A daemon with `-index` clears erased people from the file on disk at each run, also
+  when `-build-index` put a new one there. The schema has new tables: run `-migrate`.
 
 ### Changed
 - A load with a retention class leaves a retained copy as it is when it has the person's present key,

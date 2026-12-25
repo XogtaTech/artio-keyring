@@ -323,21 +323,33 @@ Operational flags worth knowing:
   under that version **of that KEK**: an erased person's retained copy is opened by nothing
   else.
 - **Erased keys in Postgres's files:** an erased key is gone for every query, and its bytes stay in
-  the table's files and the log until they are written over. `artio-keyringd clean` does that on both
+  the table's files and the log until they are written over. `artio-keyringd clean` does that on all
   hosts, and records for each erasure when it was proved to be gone (ADR 0005). Run it once a day,
-  after the day's erasures, on **both** hosts at about the same time; each finds out what its part is.
+  after the day's erasures, on the hosts of the primary **and of
+  every standby** at about the same time; each finds out what its part is.
 
       artio-keyringd clean -data-dir /var/lib/postgresql/17/main \
         -local "host=/var/run/postgresql dbname=keyring" -primary-dsn-file /etc/keyring/clean-dsn
 
   It runs as the account that Postgres runs as. It exits 0 when nothing waits, and 3 when something does;
   `clean_run.why` and its log say what. It needs:
-  - in `postgresql.conf` on both hosts, behind every other line that sets `wal_keep_size` or
+  - in `postgresql.conf` on each host, behind every other line that sets `wal_keep_size` or
     `wal_recycle`: `include_if_exists = '/run/artio-keyring-clean/postgresql.conf'`, and that
-    directory, writable for that account. Neither setting may be made with `ALTER SYSTEM`;
-  - a synchronous standby that uses a replication slot, and no slot that nobody uses;
-  - on the standby's host, a DSN of the primary for a login that may do one thing:
-    `GRANT EXECUTE ON FUNCTION clean_answered(bigint, int, text, text, pg_lsn, jsonb) TO <login>`.
+    directory, writable for that account. Neither setting may be made with `ALTER SYSTEM`.
+    A run that is killed leaves that file, and the server keeps no log beyond its slots' until the
+    next run or a restart of the host: look for it when no run is at work;
+  - a synchronous standby, a replication slot of its own for each standby, and no slot that nobody uses.
+    Name one that feeds an archive with `-elsewhere <slot>`;
+  - on each standby's host, a DSN of the primary for a login that may do one thing, over the
+    address that the replication comes from:
+    `GRANT EXECUTE ON FUNCTION clean_answered(bigint, int, text, text, text, pg_lsn, jsonb) TO <login>`,
+    and `REVOKE TEMPORARY ON DATABASE <vault> FROM PUBLIC`.
+
+  Each daemon with `-index` has to be running: it cleans its file and says so. A standby or an index file
+  that a run has seen is asked for in each later one. When its disk is destroyed, or the file deleted,
+  say so on the primary's host: `clean -local ... -forget standby:<slot>` or `-forget index:<name>`.
+  For somebody with a retained copy the date says that no other form of the key is left; the copy stays
+  until it is purged.
 - **A KEK that is not there:** at every start the daemon looks for rows under a KEK it was not
   given, and logs `kek check: MISSING` with the kind, the version and how many. It serves the
   rest. `-check-keks` ends with an error for it, `-match-hex-keks` with status 3 when everything

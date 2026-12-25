@@ -76,12 +76,14 @@ test-older-image:
 test-linked:
 	@deploy/testenv/linked.sh
 
-# KEKs kept in a KMS: a real Vault Transit and an AWS KMS emulator in
-# containers, then the daemon with Vault against that pair, whose standby it
-# promotes at the end.
+# What is left of erased keys goes from the files and the log of that pair, and the
+# evidence is true. It promotes the standby at the end. CASES="late second" runs some alone.
 test-clean:
 	@deploy/testenv/clean.sh
 
+# KEKs kept in a KMS: a real Vault Transit and an AWS KMS emulator in
+# containers, then the daemon with Vault against that pair, whose standby it
+# promotes at the end.
 test-kms:
 	@deploy/testenv/kms.sh
 

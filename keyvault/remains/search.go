@@ -10,13 +10,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 )
-
-const pageSize = 8192
 
 // Found is a page that has something of an erased key.
 type Found struct {
@@ -221,41 +218,6 @@ func (r *reader) steady(ctx context.Context, file string, at int64, size int) ([
 	return pages, nil
 }
 
-// tableFile is the name of a file with pages, of a table, an index or a map of either. Others
-// in the same directories have something else where a page has its place in the log.
-var tableFile = regexp.MustCompile(`^[0-9]+(_[a-z]+)?([.][0-9]+)?$`)
-
-// lsnOf is the place in the log of a page's last change, or 0 for what is no page.
-func lsnOf(page []byte) uint64 {
-	if len(page) < pageSize {
-		return 0
-	}
-	return uint64(binary.LittleEndian.Uint32(page))<<32 | uint64(binary.LittleEndian.Uint32(page[4:]))
-}
-
-// header is what the head of a table's page says: the free space is from lower to upper.
-func header(page []byte) (lower, upper int, ok bool) {
-	if len(page) < 24 {
-		return 0, 0, false
-	}
-	lower, upper = int(binary.LittleEndian.Uint16(page[12:])), int(binary.LittleEndian.Uint16(page[14:]))
-	return lower, upper, lower >= 24 && lower <= upper && upper <= pageSize && binary.LittleEndian.Uint16(page[16:]) == pageSize
-}
-
-func rowAt(page []byte, at int) int {
-	lower, _, ok := header(page)
-	if !ok || len(page) < pageSize {
-		return -1
-	}
-	for i, n := 24, 1; i+4 <= lower; i, n = i+4, n+1 {
-		p := binary.LittleEndian.Uint32(page[i:])
-		if off, size := int(p&0x7fff), int(p>>17); size > 0 && at >= off && at < off+size {
-			return n
-		}
-	}
-	return 0
-}
-
 // block splits a found page's file into the table's first file and the block in the table.
 func (f Found) block() (first string, block int64, err error) {
 	first, block = f.File, f.Block
@@ -265,7 +227,62 @@ func (f Found) block() (first string, block int64, err error) {
 		if err != nil {
 			return "", 0, fmt.Errorf("remains: %s is no file of a table: %w", f.File, err)
 		}
-		first, block = f.File[:cut], block+seg*(1<<30/pageSize)
+		first, block = f.File[:cut], block+seg*filePages
 	}
 	return first, block, nil
+}
+
+// search looks in all of this side's files for what the notes say, and again at the pages that
+// changed meanwhile, each time after a checkpoint, until none did or it has been four times.
+// Nothing hides in those that are left: what is in a page's free space is not moved, so a look
+// that reads the page whole finds it unless it was written over; and it is in no row, as the
+// pass before this found none that VACUUM had left.
+func (s *side) search(ctx context.Context) (out Findings, err error) {
+	var marks []int64
+	if err := s.db.QueryRow(ctx, `SELECT coalesce(array_agg(m), '{}') FROM erased_note, unnest(marks) m WHERE run IS NOT NULL`).Scan(&marks); err != nil {
+		return out, fmt.Errorf("remains: reading the notes: %w", err)
+	}
+	out.Marks = len(marks)
+	set := newMarkSet(marks)
+	all := map[Found]bool{}
+	var again []place
+	for round := 0; round < 4 && (round == 0 || len(again) > 0); round++ {
+		// The place first and then the checkpoint, so that all up to it is in the files. A
+		// standby makes one only when it has replayed one of the primary's since its last:
+		// the primary made one just before it asked.
+		var since int64
+		if err := s.db.QueryRow(ctx, `SELECT ((CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_insert_lsn() END) - '0/0')::bigint`).Scan(&since); err != nil {
+			return out, err
+		}
+		if _, err := s.db.Exec(ctx, `CHECKPOINT`); err != nil {
+			return out, err
+		}
+		var found []Found
+		if round == 0 {
+			var files []string
+			if files, err = databaseFiles(s.DataDir, s.database); err != nil {
+				return out, err
+			}
+			found, again, err = search(ctx, s.DataDir, files, set, s.Workers, uint64(since)) // #nosec G115 -- a place in the log is not negative
+		} else {
+			found, again, err = searchPlaces(ctx, s.DataDir, again, pageSize, set, s.Workers, uint64(since)) // #nosec G115 -- as above
+		}
+		if err != nil {
+			return out, err
+		}
+		s.log.Info("searched", "round", round+1, "found", len(found), "changed_meanwhile", len(again))
+		for _, f := range found {
+			all[f] = true
+		}
+	}
+	for f := range all {
+		out.Found = append(out.Found, f)
+	}
+	return out, nil
+}
+
+// FileHas is whether a file has anything of the wrapped keys that the marks are of.
+func FileHas(ctx context.Context, file string, marks []int64) (bool, error) {
+	found, _, err := search(ctx, "/", []string{file}, newMarkSet(marks), 1, 0)
+	return len(found) > 0, err
 }
