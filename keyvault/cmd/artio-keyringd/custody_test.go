@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/core/hygiene"
 	"github.com/xogtatech/artio-keyring/kms/set"
 )
 
@@ -108,6 +109,11 @@ func TestSameKEKs(t *testing.T) {
 func TestNoMoveWhileTheHexFilesMayBeThere(t *testing.T) {
 	args := []string{"request-switch", "-base", t.TempDir(), "-dev-allow-unprotected-memory", "-kms", "vault-transit",
 		"-kms-key", "operational=transit/a", "-kms-key", "restricted=transit/b"}
+	// Where memory can be locked it has to be, whatever that flag says. deploy/testenv/kms-switch.sh
+	// asks the real program there.
+	if _, err := hygiene.MustApply(true); err != nil {
+		t.Skip(err)
+	}
 	err := keySetCommand(t.Context(), args)
 	if err == nil || !strings.Contains(err.Error(), "hex files") || !strings.Contains(err.Error(), "key-set forgotten") {
 		t.Errorf("err = %v", err)
