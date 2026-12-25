@@ -31,6 +31,8 @@ Earlier releases are described on the GitHub releases page.
 - `artio-keyringd -match-hex-keks` opens every wrapped KEK a vault is configured
   with and compares each with the hex file it came from, version by version. Its
   exit status is what the hex files may be destroyed on.
+- `artio-keyringd -check-keks` opens every KEK a vault is configured with, checks them
+  against rows and exits: whether a start now would have its keys.
 - Module `artio-keyring/kms`: what fetches a data key from a KMS, one provider
   for each, apart from what uses it, and a conformance suite for providers.
 
