@@ -507,9 +507,7 @@ func main() {
 	// processes. Without it a second process would go on serving keys for
 	// people this one has erased — and attested to erasing.
 	go func() {
-		if err := store.Listen(ctx, slog.NewLogLogger(logger.Handler(), slog.LevelInfo)); err != nil {
-			infof("listener stopped: %v", err)
-		}
+		keepListening(ctx, func() error { return store.Listen(ctx, slog.NewLogLogger(logger.Handler(), slog.LevelInfo)) }, time.Second)
 	}()
 
 	cap, err := secretString(processEnv{}, RestrictedCapabilityEnv)

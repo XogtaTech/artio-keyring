@@ -131,3 +131,21 @@ func followOnHangup(ctx context.Context, hangup <-chan os.Signal, d *database, s
 	}()
 	return nil
 }
+
+// keepListening runs listen until ctx ends. It ends for no other reason, and if it
+// ever does this vault no longer hears what others erase: that is an error, said
+// each time, and it is started again.
+func keepListening(ctx context.Context, listen func() error, pause time.Duration) {
+	for {
+		err := listen()
+		if ctx.Err() != nil {
+			return
+		}
+		logger.Error("the listener for other processes' erasures ended, and is started again", "error", fmt.Sprint(err))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(pause):
+		}
+	}
+}
