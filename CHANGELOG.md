@@ -25,6 +25,21 @@ Earlier releases are described on the GitHub releases page.
   KMS, needs a signature by the approver of the KMS it leaves, whose key is on no vault
   host. While the previous KMS is kept a new KEK is wrapped under both, or not made
   ([ADR 0004](docs/adr/0004-a-vault-moves-between-kmss-with-approval.md)).
+- Module `kms/set` serves a vault whose database keeps a record of its key versions, as
+  Artio Custody's does: a number is never used for a second key, and the database is asked
+  again when a prepared set is put in use. A start
+  follows the link to the set in use once, so a change in between cannot give it half of
+  each. For the Keyring's own command one
+  thing is new: no move to another KMS before `key-set forgotten` has recorded that the hex
+  files are destroyed.
+- Two more KMSs, `gcp-kms` and `azure-keyvault`: the KEKs in Google Cloud KMS, or in
+  Azure Key Vault or Managed HSM, with the platform's own identity, workload
+  identity federation, or a credential file. The settings and the exact rights of
+  each identity are in [docs/cloud-kms.md](docs/cloud-kms.md). Google Cloud KMS,
+  Azure Key Vault and AWS KMS are tested against simulated servers and not yet
+  against the real services. `make live-kms` is the check to run against those.
+- `key-set` warns about an AWS KMS key that is not enabled, is scheduled for
+  deletion, is of the wrong type, or has imported key material.
 - `SIGHUP` makes `artio-keyringd` read its DSN file again and move to the
   database it names, once that one shows this vault's id and, for a primary, is
   promoted. A failover then needs no restart, and so nothing that holds the KEKs.
@@ -42,6 +57,13 @@ The default is unchanged: hex KEKs in owner-only files.
 - A vault on hex KEK files makes the same checks at start: it refuses to serve
   when a KEK opens none of a sample of the rows recorded under its version, or
   when a row is recorded under a version above `-kek-version`.
+
+- AWS KMS: an answer that names another key than the one asked for is refused; a
+  408 is tried again; and a pod with IAM roles for service accounts is refused at
+  start, where it would have used the node's role.
+  `AWS_ENDPOINT_URL_KMS` has to be a name AWS gives an endpoint of KMS, and the
+  container credential agent has to be on the machine. Keys of the AWS European Sovereign
+  Cloud (`aws-eusc`) are taken.
 
 ### Fixed
 - A link made while a vault process was not listening for it was not noticed: a

@@ -14,7 +14,10 @@ be able to move the vault to a KMS of their own and lock its owner out.
 
 **Through Artio, nobody moves a vault to another KMS, or retires the previous one,
 without a signature by the approver of the KMS it leaves.** This starts once the hex
-files are destroyed: until then whoever has those has the KEKs.
+files are destroyed: until then whoever has those has the KEKs. So the vault records with
+`key-set forgotten` that they are gone, and `request-switch` and
+`switch` refuse before that. It is the operator's statement: the command sees the variables
+it was given and no backup. A first set begins without it.
 
 ### Key sets
 
@@ -132,6 +135,20 @@ vault's own identity and compares it. `activate` is where a change happens.
 | `check`, `status`, `digest` | nothing | | they change nothing |
 
 There is no command from a KMS to hex files.
+
+### A vault whose database keeps a record of its key versions
+
+Artio Custody is one. It uses the same package and gives its command more to ask
+(`set.Command`; of these the Keyring has only the one about another copy):
+
+- `add` makes a version above every one the set has, had, or that the database knows of. An
+  older set that was put back would else give a used number to another key.
+- `activate` tells the database first which keys come and which go, and stops if it objects.
+- `remove` takes the newest version as well, if the database says that it was never in use.
+  The last key of a kind stays.
+- No move to another KMS begins while the keys have another copy outside any KMS, which no
+  approver is asked for. `forgotten` records that it was destroyed.
+- `check -kind` opens one kind of key, where each service has a login for its own.
 
 ## What it does not do
 

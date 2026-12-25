@@ -4,7 +4,7 @@ PG      ?= artio-keyring-test-pg
 PGPORT  ?= 5455
 TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=disable
 
-.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms test-ranger test-kms-switch clean
+.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms test-ranger test-kms-switch test-clouds test-cloud-switch live-kms clean
 
 all: fmt vet test
 
@@ -87,8 +87,32 @@ test-kms:
 test-ranger:
 	@KMS=ranger-kms deploy/testenv/kms.sh
 
-# A vault moved between two real KMSs: FROM and TO are vault or ranger-kms.
+# A vault moved between two real KMSs: FROM and TO are vault or ranger-kms,
+# or a cloud's name for one simulated on this machine (kms/testenv).
 test-kms-switch:
 	@FROM=$(or $(FROM),vault) TO=$(or $(TO),vault) deploy/testenv/kms-switch.sh
+
+# The daemon with each cloud's KMS, as kms/kmstest/cloudfake plays them on this
+# machine: no cloud is asked. CLOUDS=<name> runs one of them.
+CLOUDS ?= gcp-kms azure-keyvault aws-kms
+test-clouds:
+	@for c in $(CLOUDS); do $(MAKE) --no-print-directory dr-up && KMS=$$c deploy/testenv/kms.sh || exit 1; done
+
+# A vault moved between KMSs, one of them or both a cloud's, simulated: from Vault to
+# each cloud and back, and from one AWS account and region to another.
+CLOUD_SWITCHES ?= vault:gcp-kms gcp-kms:vault vault:azure-keyvault azure-keyvault:vault \
+	vault:aws-kms aws-kms:vault aws-kms:aws-kms-elsewhere
+test-cloud-switch:
+	@for s in $(CLOUD_SWITCHES); do $(MAKE) --no-print-directory dr-up && \
+		FROM=$${s%:*} TO=$${s#*:} deploy/testenv/kms-switch.sh || exit 1; done
+
+# One check of a real cloud KMS, with a key that exists. It creates and deletes
+# nothing there. docs/cloud-kms.md has what each variable is:
+#   make live-kms KMS=gcp-kms KEY=... WARN_KEY=... CUSTODIAN=<dir> VAULT=<dir>
+live-kms:
+	@test -n "$(KMS)" || { echo "KMS=gcp-kms, azure-keyvault or aws-kms is needed" >&2; exit 2; }
+	@cd kms && KMS_LIVE="$(KMS)" KMS_LIVE_KEY="$(KEY)" KMS_LIVE_WARN_KEY="$(WARN_KEY)" \
+		KMS_LIVE_CUSTODIAN="$(abspath $(CUSTODIAN))" KMS_LIVE_VAULT="$(abspath $(VAULT))" \
+		go test ./open -run '^TestRealService$$' -v -count=1
 
 clean: test-db-down dr-down

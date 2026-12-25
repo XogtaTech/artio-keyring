@@ -173,7 +173,7 @@ func TestClose(t *testing.T) {
 		case "/v1/auth/token/revoke-self":
 			w.WriteHeader(http.StatusNoContent)
 		default:
-			_, _ = io.WriteString(w, `{"data":{"ciphertext":"vault:v1:x"}}`)
+			_, _ = io.WriteString(w, `{"data":{"ciphertext":"vault:v1:eA=="}}`)
 		}
 	}))
 	defer srv.Close()
@@ -198,5 +198,34 @@ func TestClose(t *testing.T) {
 	}
 	if err := theirs.Close(context.Background()); err != nil || asked != nil {
 		t.Errorf("gave back a token the operator supplied: %v %v", asked, err)
+	}
+}
+
+// Transit's ciphertext has one spelling, and Vault is asked about no other.
+func TestTheSealedFormHasOneSpelling(t *testing.T) {
+	kmstest.ClearEnv(t)
+	asked := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked++
+		_, _ = io.Copy(w, strings.NewReader(`{"data":{"plaintext":"`+strings.Repeat("A", 43)+`="}}`))
+	}))
+	defer srv.Close()
+	t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "1")
+	t.Setenv("VAULT_ADDR", srv.URL)
+	p, err := New(kmstest.Secrets{"VAULT_TOKEN": "tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const good = "vault:v1:AQ=="
+	if _, _, err := p.Open(context.Background(), "transit/k", good, "x"); err != nil || asked != 1 {
+		t.Fatalf("%v, asked %d times", err, asked)
+	}
+	for _, other := range append(kmstest.Spellings("vault:v1:AQ"), "vault:v1:AR==", "vault:v1:AQ", "vault:v01:AQ==", "vault:v0:AQ==", "vault:v1:AQ==\n", "vault:v1:A\nQ==", "gcp:AQ") {
+		if _, _, err := p.Open(context.Background(), "transit/k", other, "x"); err == nil {
+			t.Errorf("opened %q", other)
+		}
+	}
+	if asked != 1 {
+		t.Errorf("Vault was asked %d times", asked)
 	}
 }

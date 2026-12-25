@@ -9,14 +9,18 @@ import (
 
 	"github.com/xogtatech/artio-keyring/kms"
 	"github.com/xogtatech/artio-keyring/kms/awskms"
+	"github.com/xogtatech/artio-keyring/kms/azurekv"
+	"github.com/xogtatech/artio-keyring/kms/gcpkms"
 	"github.com/xogtatech/artio-keyring/kms/rangerkms"
 	"github.com/xogtatech/artio-keyring/kms/vaulttransit"
 )
 
 var providers = map[string]func(kms.Settings) (kms.Provider, error){
-	"vault-transit": func(s kms.Settings) (kms.Provider, error) { return vaulttransit.New(s) },
-	"ranger-kms":    func(s kms.Settings) (kms.Provider, error) { return rangerkms.New(s) },
-	"aws-kms":       func(s kms.Settings) (kms.Provider, error) { return awskms.New(s) },
+	"vault-transit":  func(s kms.Settings) (kms.Provider, error) { return vaulttransit.New(s) },
+	"ranger-kms":     func(s kms.Settings) (kms.Provider, error) { return rangerkms.New(s) },
+	"aws-kms":        func(s kms.Settings) (kms.Provider, error) { return awskms.New(s) },
+	"gcp-kms":        func(s kms.Settings) (kms.Provider, error) { return gcpkms.New(s) },
+	"azure-keyvault": func(s kms.Settings) (kms.Provider, error) { return azurekv.New(s) },
 }
 
 // Names lists the providers, for a flag's help and its error.

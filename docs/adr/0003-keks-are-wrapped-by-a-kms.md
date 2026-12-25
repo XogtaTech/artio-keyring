@@ -43,7 +43,7 @@ only where a KEK is read from has changed.
 This is a rule and not a description:
 
 - **Fetching** is a provider, one small package for each KMS
-  (`kms/vaulttransit`, `kms/rangerkms`, `kms/awskms`). It authenticates, and it creates or opens
+  (`kms/vaulttransit`, `kms/rangerkms`, `kms/awskms`, `kms/gcpkms`, `kms/azurekv`). It authenticates, and it creates or opens
   one data key under a named key. It knows nothing of KEKs, vaults, kinds,
   versions, rows or files.
 - **Using** is written once (`kms/wrapped`, and the daemon): the stored form,
@@ -186,14 +186,29 @@ row changes.
 |---|---|---|
 | HashiCorp Vault Transit | Yes | On-premises estates already run Vault for Artio. The data key is made here and encrypted by Transit: its own data-key endpoint takes no associated data, and this way a custodian's identity needs only `encrypt`. Tested against a real Vault |
 | Ranger KMS | Yes | The key server a Cloudera estate already has. [Below](#ranger-kms). Tested against a real one, 2.9.0, with Kerberos and Ranger's policies |
-| AWS KMS | Yes | `GenerateDataKey` and `Decrypt`. Tested against an emulator; the request signature against AWS's published example. **Not run against AWS itself** |
-| GCP Cloud KMS, Azure Key Vault | No | Each would be a provider. Neither is claimed until it has passed the suite against the real service |
+| AWS KMS | Yes | `GenerateDataKey` and `Decrypt`. Tested against an emulator and against a server written from AWS's documentation; the request signature against AWS's published example. **Not run against AWS itself** |
+| Google Cloud KMS | Yes | The data key is made here and encrypted there. Tested against a server written from Google's documentation. **Not run against Google Cloud itself** |
+| Azure Key Vault, Managed HSM | Yes | The data key is made here and wrapped there, with one pinned algorithm for each kind of key. Tested against a server written from Microsoft's documentation. **Not run against Azure itself** |
+
+None of the three clouds is claimed until `make live-kms` has passed against the
+real service ([docs/cloud-kms.md](../cloud-kms.md), which also has the identities
+and the rights).
 
 Each is plain HTTPS, with the certificate verified, TLS 1.3 (`ARTIO_TLS_MIN=1.2`
 lowers it), the estate's proxy rule, and no redirect to another origin. The AWS
 SDK would add about a dozen modules to a process that holds keys, for one
 signature of some forty lines. What that gives up is IAM roles for service
-accounts (web identity) on EKS: use Pod Identity, or an instance or task role.
+accounts (web identity) on EKS, which is refused rather than passed over for the
+node's role: use Pod Identity, or an instance or task role.
+
+For the same reason Google Cloud KMS and Azure Key Vault are spoken to over their
+REST APIs. Measured with Go 1.26.12 on a program that makes one call, stripped:
+Google's client library adds 33 modules, gRPC among them, and 11.0 MB; Azure's
+two add 14 modules and 3.2 MB. The two providers here add no module, and 85 kB to
+the daemon. What it costs is that logging in is written here: five ways for
+Google, five for Azure, each tested. The libraries' default credential chains
+would also look in a home directory and in the environment by themselves, which
+two KMSs in one process must not.
 
 ### Ranger KMS
 
@@ -217,6 +232,12 @@ is the encrypted key, its IV and the name of the key version that made it.
   owner-only keytab. The KMS's `simple` mode believes whatever name it is told,
   so it is refused except for a loopback address, for tests. No delegation token
   is asked for: a start makes one or two calls.
+- **The keytab holds a random key, of AES types alone**: made with `ktadd` or
+  `-randkey`, never from a password, and with no RC4. `KRB5_CONFIG` names the KDC and is
+  not part of the place an approver signs for, because the KMS itself is held by its
+  address and its CA. A false KDC, or a false `krb5.conf`, cannot open a key. What it gets
+  is a login message to guess at offline, in the weakest type the keytab has: hopeless
+  against a random AES key, and not against a password.
 - **TLS alone proves the server.** Kerberos shows the KMS who is asking. Its
   mutual half, which would show the caller that the KMS is the `HTTP/<host>` of
   the realm, is not checked. So the certificate and the CA in
@@ -279,6 +300,11 @@ The daemon needs the KMS for a second at start, so it revokes the token of an
 AppRole or Kubernetes login as soon as the KEKs are open, or could not be. This
 is best effort and logged when it fails: the token's own lifetime is the limit
 then. A token the operator supplied is theirs and is left alone.
+
+In Google Cloud KMS the two rights are `useToEncrypt` and `useToDecrypt`, and in
+Azure `wrap` and `unwrap`. With an RSA key in Azure, whoever may read the key has
+its public half and needs no right to wrap: see
+[docs/cloud-kms.md](../cloud-kms.md#azure-key-vault-and-managed-hsm).
 
 ## Moving an existing vault
 

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -85,6 +86,24 @@ func Send(c *http.Client, req *http.Request) ([]byte, *http.Response, error) {
 	return body, resp, nil
 }
 
+// Origin is an address as one place is always written: https://host[:port], in lower
+// case, without the port that https has anyway or a slash at the end. A path is
+// refused.
+func Origin(name, raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "", errors.New(name + " is not a URL")
+	}
+	if strings.Trim(u.Path, "/") != "" {
+		return "", errors.New(name + " is an address alone, without a path")
+	}
+	scheme, host := strings.ToLower(u.Scheme), strings.ToLower(u.Host)
+	if scheme == "https" {
+		host = strings.TrimSuffix(host, ":443")
+	}
+	return scheme + "://" + host, nil
+}
+
 // Refused is the error for an answer with a status that is not success, with
 // what the KMS said. said is the server's text, so anything secret that this
 // client sent is taken out of it, in case the server sent it back.
@@ -93,12 +112,12 @@ func Refused(status int, said string, sent ...[]byte) error {
 		if len(s) == 0 {
 			continue
 		}
-		for _, form := range []string{string(s), base64.StdEncoding.EncodeToString(s), base64.RawURLEncoding.EncodeToString(s)} {
+		for _, form := range []string{string(s), base64.RawStdEncoding.EncodeToString(s), base64.RawURLEncoding.EncodeToString(s), url.QueryEscape(string(s))} {
 			said = strings.ReplaceAll(said, form, "[removed]")
 		}
 	}
 	err := fmt.Errorf("status %d: %.300s", status, strings.Join(strings.Fields(said), " "))
-	if status == http.StatusTooManyRequests || status >= 500 {
+	if status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500 {
 		return kms.Unavailable(err)
 	}
 	return err

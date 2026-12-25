@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,7 +18,7 @@ const module = "github.com/xogtatech/artio-keyring"
 // are, by import or by name, and a provider knows nothing of what a data key
 // is for. A new provider is added to the list below and to package open.
 func TestFetchingAndUsingStayApart(t *testing.T) {
-	providers := []string{"vaulttransit", "rangerkms", "awskms"}
+	providers := []string{"vaulttransit", "rangerkms", "awskms", "gcpkms", "azurekv"}
 	names := []string{"vault-transit", "aws-kms", "ranger-kms", "gcp-kms", "azure-keyvault"}
 	isProvider := func(path string) bool {
 		for _, p := range providers {
@@ -54,6 +55,15 @@ func TestFetchingAndUsingStayApart(t *testing.T) {
 			case isProvider(to) && pkg != module+"/kms/open":
 				t.Errorf("%s: imports the provider %s; only kms/open may", file, to)
 			}
+		}
+		if isProvider(pkg) {
+			// Two providers in one process have two sets of settings (kms.Settings).
+			ast.Inspect(f, func(n ast.Node) bool {
+				if s, ok := n.(*ast.SelectorExpr); ok && slices.Contains([]string{"Getenv", "LookupEnv", "Environ", "UserHomeDir"}, s.Sel.Name) {
+					t.Errorf("%s: a provider reads the environment itself (%s)", file, s.Sel.Name)
+				}
+				return true
+			})
 		}
 		if pkg != module+"/kms/open" {
 			ast.Inspect(f, func(n ast.Node) bool {

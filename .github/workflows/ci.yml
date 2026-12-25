@@ -224,13 +224,40 @@ jobs:
           docker logs --tail 80 artio-keyring-pg-primary || true
           docker logs --tail 80 artio-keyring-pg-standby || true
 
+  # The same daemon test with each cloud's KMS, simulated on the runner
+  # (kms/kmstest/cloudfake). No cloud is asked, and none is proved by it.
+  clouds:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Simulated ${{ matrix.cloud }} (make test-clouds)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        cloud: [gcp-kms, azure-keyvault, aws-kms]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+
+      - name: make test-clouds
+        env:
+          CLOUDS: ${{ matrix.cloud }}
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          make test-clouds
+
   # This workflow's required check (branch protection also requires the six
   # security-scan checks of security.yml). It fails unless changes
   # succeeded and every other job succeeded, or was skipped because the
   # change was Markdown alone (code=false). Cancelled or failed always fails.
   ci-required:
     name: ci-required
-    needs: [changes, check, govulncheck, dr]
+    needs: [changes, check, govulncheck, dr, clouds]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

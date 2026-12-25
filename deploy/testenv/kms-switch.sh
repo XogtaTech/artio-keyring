@@ -51,6 +51,7 @@ docker exec "$PRIMARY" createdb -U postgres "$DB"
 echo "postgres://postgres:dev@127.0.0.1:$PORT/$DB?sslmode=disable&pool_max_conns=8" > "$W/dsn"
 for s in kek restricted token capability; do openssl rand -hex 32 > "$W/$s"; done
 export ARTIO_KEYRING_API_TOKEN_FILE="$W/token" ARTIO_KEYRING_RESTRICTED_CAPABILITY_FILE="$W/capability" ARTIO_KEYRING_DSN_FILE="$W/dsn"
+export ARTIO_ALLOW_LOOPBACK_HTTP=1 # a cloud simulated here is on a loopback address
 DEV=(-dev-allow-plaintext -dev-allow-unprotected-memory)
 BASE=$W/vault; mkdir "$BASE"
 
@@ -106,6 +107,8 @@ rm "$W/kek" "$W/restricted" # from here the KMS alone has them
 start; seal; all_open "on $FROM"
 
 say "who may move it"
+fails "the hex files they came from" key_set request-switch -base "$BASE" -dev-allow-unprotected-memory "${B[@]}"
+key_set forgotten -base "$BASE" -dev-allow-unprotected-memory || die "recording that the hex files are gone"
 key_set request-switch -base "$BASE" -dev-allow-unprotected-memory "${B[@]}" > "$W/request" || die "no request"
 fails "not an approval" prepared switch "${B[@]}" -approval "$W/request"
 fails "the approver's key" approve a "$W/request" primary

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xogtatech/artio-keyring/kms"
 	"github.com/xogtatech/artio-keyring/kms/wrapped"
 )
 
@@ -22,7 +23,7 @@ import (
 // an Ed25519 key whose private half only their identity in that KMS opens, on their
 // own machine. The public half is pinned in every key of the vault (wrapped.Pins).
 
-var b64 = base64.RawURLEncoding.Strict()
+var b64 = base64.RawURLEncoding
 
 // approverKey is what an approver's key is wrapped as. It is of no vault: one
 // approver can answer for several.
@@ -91,8 +92,8 @@ func PinOf(approver string) (string, error) {
 }
 
 func verify(pin, text, signature string) bool {
-	pub, err1 := b64.DecodeString(pin)
-	sig, err2 := b64.DecodeString(signature)
+	pub, err1 := kms.Decode64(b64, pin)
+	sig, err2 := kms.Decode64(b64, signature)
 	return err1 == nil && err2 == nil && len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, []byte(text), sig)
 }
 
@@ -244,7 +245,7 @@ func approved(approval, pin string) (Statement, []byte, error) {
 	if len(f) != 3 || f[0] != approvalIs {
 		return Statement{}, nil, errors.New("not an approval (" + approvalIs + "...)")
 	}
-	request, err := b64.DecodeString(f[1])
+	request, err := kms.Decode64(b64, f[1])
 	if err != nil {
 		return Statement{}, nil, errors.New("the approval is damaged")
 	}

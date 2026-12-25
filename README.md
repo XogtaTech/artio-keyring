@@ -34,7 +34,7 @@ the [Artio data platform](https://github.com/xogtatech/artio).
 | Read-only vault on a standby | Implemented; see the threat model for what it can read |
 | KEK rotation | Implemented: online, resumable, approved by a merged pull request |
 | Authorised reads for engines (`POST /v1/reveal/decrypt`, `POST /v1/reveal/check`, `POST /v1/reveal/export`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, optional rate, expiry) instead of the shared token and capability; a grant reveals at most `bulk_above` values in the clear per (sliding) window and one run at most `bulk_above` in all (default 10,000), beyond which values leave only as an HPKE-sealed export to a recipient key the grant names; failed reveals are refunded and bounded by `max_failed_rows`; ceilings, rate and run counts are kept in the vault's Postgres, shared by replicas and kept across restarts; an erasure waits for reveals in flight on its subject; a check answers whether a grant covers a request without charging it; every request audited without values |
-| KMS custody of the KEKs (`-kek-set`) | Implemented for HashiCorp Vault Transit (tested against Vault 2.2.2), Ranger KMS (tested against 2.9.0) and AWS KMS (tested against an emulator, not yet against AWS): the vault's key set holds ciphertext the KMS opens at start. A vault moves from one to another with the approval of the one it leaves. The default is hex KEKs in owner-only files |
+| KMS custody of the KEKs (`-kek-set`) | Implemented for HashiCorp Vault Transit (tested against Vault 2.2.2) and Ranger KMS (tested against 2.9.0) and, tested against simulated servers and not yet against the real services, for AWS KMS, Google Cloud KMS and Azure Key Vault with Managed HSM ([docs/cloud-kms.md](docs/cloud-kms.md)): the vault's key set holds ciphertext the KMS opens at start. A vault moves from one to another with the approval of the one it leaves. The default is hex KEKs in owner-only files |
 
 The current release is v1.6.6 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
 records why this is a separate product from Artio Custody, and
@@ -204,7 +204,8 @@ The hex files still decrypt the table, so they have to go, with every backup of 
 First keep a second copy of `$B/active`, from then on the only form of the KEKs. Then
 run `artio-keyringd -kek-set $B/active/current -match-hex-keks` with the variables of
 the hex files: it opens each wrapped KEK now, compares it with its hex file, and exits
-0 only if all of them match.
+0 only if all of them match. When they are destroyed, record it with `key-set forgotten`:
+until then no move to another KMS begins, as nobody has to approve what those files open.
 
 **Moving to another KMS, or giving one up, needs the approver of the KMS in use.** The
 request says on their screen what it is for; the vault goes on meanwhile, and can go
@@ -217,9 +218,10 @@ For Ranger KMS, `-kms ranger-kms` and the names of 256-bit keys, with
 Ranger KMS should have its master key in an HSM, are in
 [ADR 0003](docs/adr/0003-keks-are-wrapped-by-a-kms.md#ranger-kms).
 
-For AWS KMS, `-kms aws-kms` and key ARNs. Credentials are the task's or
-instance's role, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY_FILE`;
-`AWS_ENDPOINT_URL_KMS` names a private or FIPS endpoint. Vault takes
+For a cloud's KMS, `-kms gcp-kms`, `azure-keyvault` or `aws-kms`. The
+settings, the identities and the exact rights of each are in
+[docs/cloud-kms.md](docs/cloud-kms.md). The three are tested against simulated
+servers and not yet against the real services. HashiCorp Vault takes
 `VAULT_TOKEN_FILE`, AppRole or `VAULT_K8S_ROLE`.
 
 - **The KMS is asked when a daemon starts and never again**, so an outage of it

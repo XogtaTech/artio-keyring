@@ -192,6 +192,10 @@ What remains:
   ([ADR 0003](adr/0003-keks-are-wrapped-by-a-kms.md#ranger-kms)). A copy of that
   database is close to a copy of its keys: keep it, and its backups, away from
   whoever can copy ours.
+- **With an RSA key in Azure, reading the key is enough to wrap.** Its public
+  half makes data keys that the vault opens, with no call to log. Give the right
+  to read it to the custodians alone, or use an AES key in a Managed HSM
+  ([docs/cloud-kms.md](cloud-kms.md#azure-key-vault-and-managed-hsm)).
 - **A KEK the daemon could not check is logged, not refused.** Its sample of rows
   is bounded in time, and a version it could not sample is a `kek check: NOT
   CHECKED` warning.
@@ -214,7 +218,8 @@ What remains:
 
 Every use of a KMS key is a log line, `"msg":"key custody"`, with `op`,
 `kms_key`, `vault_id`, `kind`, `version`, `outcome` and `kms_request_id`, which
-finds the same call in Vault's audit log or CloudTrail (Ranger KMS names no
+finds the same call in Vault's audit log, CloudTrail or Azure Key Vault's
+diagnostic log (Ranger KMS and Google Cloud KMS name no
 request: look for the principal, the key and the time). It is a log line and
 not a row because a read-only vault cannot write one, and because the KMS's own
 log is the record its operators hold.
