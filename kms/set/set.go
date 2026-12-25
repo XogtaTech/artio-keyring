@@ -290,7 +290,30 @@ func build(base string, current *draft, currentAsIs, previous *Set) (dir string,
 	if err == nil {
 		err = own(base, dir)
 	}
+	if err == nil {
+		err = syncTree(dir)
+	}
 	return dir, err
+}
+
+// syncDir puts a directory's entries on the disk. A variable for the test.
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir) // #nosec G304 -- the vault's own key directory
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+// syncTree makes a new directory survive a power cut before the link names it: its
+// files were synced as they were written, and here every directory's entries are.
+func syncTree(dir string) error {
+	return filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if err != nil || !e.IsDir() {
+			return err
+		}
+		return syncDir(p)
+	})
 }
 
 func (d *draft) write(dir string) error {
@@ -377,14 +400,13 @@ func flip(base, dir string) error {
 	if err := os.Symlink(filepath.Base(dir), next); err != nil {
 		return err
 	}
+	if err := syncDir(base); err != nil { // the new directory's own entry, too
+		return err
+	}
 	if err := os.Rename(next, filepath.Join(base, link)); err != nil {
 		return err
 	}
-	d, err := os.Open(base) // #nosec G304 -- as above
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
+	return syncDir(base)
 }
 
 // tidy removes the directories the link does not name: what a change that broke off

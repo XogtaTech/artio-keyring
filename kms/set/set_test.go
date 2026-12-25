@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -582,5 +583,37 @@ func TestDerive(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, "res.1")); err == nil {
 		t.Error("it has a key it does not use")
+	}
+}
+
+// Every directory of a new set is on the disk before the link names it, or a power cut
+// could leave the vault with a link to files that are not there.
+func TestANewSetIsSyncedBeforeItIsUsed(t *testing.T) {
+	w, a, b := installed(t)
+	was := syncDir
+	t.Cleanup(func() { syncDir = was })
+	var synced []string
+	syncDir = func(dir string) error {
+		at, _ := os.Readlink(filepath.Join(w.base, link))
+		rel, _ := filepath.Rel(w.base, dir)
+		synced = append(synced, at+" "+rel)
+		return was(dir)
+	}
+	old, _ := os.Readlink(filepath.Join(w.base, link))
+	dir, err := PrepareSwitch(ctx, log, w.base, b.target, a.approve(w.request(Switch, b.target)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Activate(w.base, dir); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(dir)
+	for _, d := range []string{name, name + "/current", name + "/current/identity", name + "/previous", name + "/previous/identity", "."} {
+		if !slices.Contains(synced, old+" "+d) {
+			t.Errorf("%s was not synced while the old set was in use: %q", d, synced)
+		}
+	}
+	if synced[len(synced)-1] != name+" ." {
+		t.Errorf("the last sync was %q, want the directory with the new link", synced[len(synced)-1])
 	}
 }

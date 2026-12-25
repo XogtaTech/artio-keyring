@@ -248,6 +248,9 @@ func (c Command) approver(ctx context.Context, what string, to Target, keyFile, 
 		if err := writeFile(keyFile, []byte(form+"\n")); err != nil {
 			return err
 		}
+		if err := syncDir(filepath.Dir(keyFile)); err != nil {
+			return err
+		}
 		return c.pin(approver)
 	}
 	form, err := os.ReadFile(keyFile) // #nosec G304 -- the file the approver names
