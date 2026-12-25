@@ -11,8 +11,12 @@ Earlier releases are described on the GitHub releases page.
   README what it needs. `artio_keyring_erasures_waiting` and `..._oldest_seconds` say what waits for
   a run. A daemon with `-index` clears erased people from the file on disk at each run, also
   when `-build-index` put a new one there. The schema has new tables: run `-migrate`.
+  **At the upgrade build each index file anew, or delete it**: one that no daemon opens is known to
+  nobody.
 
 ### Changed
+- `-build-index` is refused at a standby's database: that the file exists has to be written down. Build
+  it with the primary's DSN; a daemon that serves the standby can use it.
 - A load with a retention class leaves a retained copy as it is when it has the person's present key,
   and only moves its expiry. It used to make it anew each time.
 

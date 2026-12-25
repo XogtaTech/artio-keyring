@@ -15,6 +15,7 @@ func randomKey(t *testing.T) []byte {
 	if _, err := rand.Read(k); err != nil {
 		t.Fatal(err)
 	}
+	k[0], k[len(k)-1] = k[0]|0x80, k[len(k)-1]|0x80 // neither end looks like a blank
 	return k
 }
 

@@ -43,7 +43,7 @@ func (s *Store) RecordKEKs(ctx context.Context) error {
 		}
 		for kind, set := range map[string][]int{KindOperational: s.op.Versions(), KindRestricted: s.restrictedVersions()} {
 			for _, v := range set {
-				if _, err := tx.Exec(ctx, `INSERT INTO vault_kek (kind, version) VALUES ($1, $2)`, kind, v); err != nil {
+				if _, err := tx.Exec(ctx, `INSERT INTO vault_kek (kind, version, system_id) SELECT $1, $2, system_identifier::text FROM pg_control_system()`, kind, v); err != nil {
 					return fmt.Errorf("pgstore: recording the KEKs that are held: %w", err)
 				}
 			}

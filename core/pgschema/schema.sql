@@ -436,7 +436,8 @@ CREATE TABLE IF NOT EXISTS clean_run (
     system_id   text        NOT NULL,
     timeline    text        NOT NULL,
     outcome     text        CHECK (outcome IN ('clean', 'pending')),
-    why         text        NOT NULL DEFAULT ''
+    why         text        NOT NULL DEFAULT '',
+    relied_on   jsonb       -- what an operator said (clean_word) that the evidence of this run needs
 );
 
 -- What the primary's host asks of the standbys' during a run, and what those answer.
@@ -463,6 +464,9 @@ CREATE TABLE IF NOT EXISTS clean_answer (
 -- in from_*, and becomes done_* when the last page is through.
 CREATE TABLE IF NOT EXISTS clean_pass (
     of_table   text   PRIMARY KEY,
+    -- The database, timeline, file and servers that all this is of. A dump brings the rest of
+    -- it into another database, whose log begins lower: every page would look unchanged.
+    origin     text   NOT NULL DEFAULT '',
     done_run   bigint NOT NULL DEFAULT 0,     -- erasures that this run saw, or an earlier one, are covered
     done_lsn   pg_lsn NOT NULL DEFAULT '0/0', -- a page not changed since is clean
     from_run   bigint,
@@ -471,27 +475,50 @@ CREATE TABLE IF NOT EXISTS clean_pass (
     next_block bigint NOT NULL DEFAULT 0
 );
 
--- Every other place that has had a copy: a standby, or a daemon's index file. One that a run
--- has seen has to answer in each run after it, until an operator says that it is no more.
+-- Every place that has had a copy: a server's disk, whether it was a primary or a standby, or
+-- a daemon's index file. One that has been seen has to answer in each run after it, until an
+-- operator says that it is no more. The names are made once and kept in the place itself, so a
+-- failover does not change them; a dump brings those of the servers that it was taken on.
 CREATE TABLE IF NOT EXISTS clean_place (
-    kind      text        NOT NULL CHECK (kind IN ('standby', 'index')),
+    kind      text        NOT NULL CHECK (kind IN ('server', 'index')),
     name      text        NOT NULL,
+    system_id text        NOT NULL,
+    about     text        NOT NULL DEFAULT '', -- for whoever has to find it
     last_seen timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (kind, name)
 );
 
+-- What an operator said, as no program can find it out: that a place is no more, or that a
+-- replication slot feeds something that the evidence does not cover.
+CREATE TABLE IF NOT EXISTS clean_word (
+    id           bigserial   PRIMARY KEY,
+    what         text        NOT NULL CHECK (what IN ('forgotten', 'elsewhere')),
+    name         text        NOT NULL,
+    about        text        NOT NULL DEFAULT '',
+    system_id    text        NOT NULL,
+    confirmed    boolean     NOT NULL DEFAULT false, -- of a slot: said twice, as a standby may be behind it
+    said_by      text        NOT NULL,
+    os_user      text        NOT NULL,
+    said_at      timestamptz NOT NULL DEFAULT now(),
+    withdrawn_by text,
+    withdrawn_at timestamptz
+);
+
 -- The versions of each KEK that the vault holds, written by it at each start. While an older
--- one is held, a form of a key from before a rotation could still be opened.
+-- one is held, a form of a key from before a rotation could still be opened. Of this database:
+-- what a dump brings says nothing of the vault that it is read into.
 CREATE TABLE IF NOT EXISTS vault_kek (
-    kind    text        NOT NULL,
-    version int         NOT NULL,
-    seen_at timestamptz NOT NULL DEFAULT now(),
+    kind      text        NOT NULL,
+    version   int         NOT NULL,
+    system_id text        NOT NULL,
+    seen_at   timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (kind, version)
 );
 
 ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS noted boolean; -- that this erasure wrote its notes; one of an earlier release did not
 ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_gone_at timestamptz;
 ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_run bigint; -- the first run that saw it
+ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_relied_on jsonb; -- as clean_run.relied_on, for this person's key
 CREATE INDEX IF NOT EXISTS erasure_event_waiting_idx ON erasure_event (erased_at) WHERE live_store_gone_at IS NULL;
 
 -- The only thing that a standby's host may do here. An answer counts for the run at work, of

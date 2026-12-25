@@ -2,6 +2,7 @@ package pgstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/xogtatech/artio-keyring/keyvault/remains"
 )
 
 // ErrLinkRefused means an identity cannot absorb or be absorbed.
@@ -217,6 +220,10 @@ type Attestation struct {
 	// would be a false statement: operational access is gone, but the data is
 	// not beyond reach, and the person asking has a right to be told which.
 	Retained *RetainedCopy
+
+	// OperatorsWord is what an operator has said of places that no run of artio-keyringd clean
+	// can look into, as JSON: the proof that this key is gone will rely on it.
+	OperatorsWord json.RawMessage
 }
 
 // RetainedCopy is what survives an erasure under a legal obligation.
@@ -450,6 +457,9 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	}
 	if err := writeNotes(ctx, tx, &event, notes); err != nil {
 		return nil, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT coalesce(`+remains.Words("$1::text[]")+`, '[]')`, att.Identities).Scan(&att.OperatorsWord); err != nil {
+		return nil, fmt.Errorf("pgstore: reading what an operator said: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

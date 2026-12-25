@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -54,6 +55,7 @@ type filler struct {
 	path    string   // the table's first file, below the data directory
 	columns []string // in the table's order
 	blocks  int64
+	origin  string
 }
 
 func newFiller(ctx context.Context, db *pgx.Conn, dir string, t table) (*filler, error) {
@@ -121,94 +123,115 @@ func used(row int) int { return (row + 7) &^ 7 }
 func fits(room int) int { return (room - 4) &^ 7 }
 
 // fill overwrites the free space of the blocks named, and says of which ones it could not:
-// they are for another run. The files have to be as the last checkpoint left them.
+// they are for another run. The files have to be as the last checkpoint left them. A page that
+// needs a second look waits for the others, so that one checkpoint is for all of them.
 func (f *filler) fill(ctx context.Context, blocks []int64) (left []int64, err error) {
-	var rowless []int64
-	for _, b := range blocks {
-		done, row, err := f.byUpdate(ctx, b)
-		switch {
-		case err != nil:
+	left = blocks
+	for round := range 5 {
+		if round > 0 {
+			if _, err := f.db.Exec(ctx, `CHECKPOINT`); err != nil {
+				return nil, err
+			}
+		}
+		var again, rowless []int64
+		for _, b := range left {
+			done, row, err := f.byUpdate(ctx, b)
+			switch {
+			case err != nil:
+				return nil, err
+			case !row:
+				rowless = append(rowless, b)
+			case !done:
+				again = append(again, b)
+			}
+		}
+		more, err := f.byInsert(ctx, rowless)
+		if err != nil {
 			return nil, err
-		case !row:
-			rowless = append(rowless, b)
-		case !done:
-			left = append(left, b)
+		}
+		if left = append(again, more...); len(left) == 0 {
+			break
 		}
 	}
-	more, err := f.byInsert(ctx, rowless)
-	return append(left, more...), err
+	return left, nil
 }
 
 // byUpdate fills a page that has a row: the row becomes one of zeros as long as the free space
 // is, for as long as the transaction lasts. Where there is less than a row's room, a row moves
-// to another page first, for good, and what it leaves is room as well.
+// to another page first, for good, and what it leaves is room as well. That is filled at once:
+// people who write to the page would soon have a row there again, and leave the same gap.
 func (f *filler) byUpdate(ctx context.Context, block int64) (done, row bool, err error) {
-	for range 4 {
-		var room int
-		if room, err = f.room(block); err != nil {
-			return false, true, err
-		}
-		if room < scrap {
-			return true, true, nil
-		}
-		var tid string
-		var moved bool
-		err = pgx.BeginFunc(ctx, f.db, func(tx pgx.Tx) error {
-			// Of a row that somebody has locked, it takes the next one.
-			if err := tx.QueryRow(ctx, `SELECT ctid::text FROM `+f.name+` WHERE ctid = ANY (ARRAY(
-					SELECT ('(' || $1::bigint || ',' || g || ')')::tid FROM generate_series(1, 291) g)) LIMIT 1 FOR UPDATE SKIP LOCKED`,
-				block).Scan(&tid); err != nil {
-				return err
-			}
-			size := func(n int) (long int, err error) {
-				err = tx.QueryRow(ctx, `SELECT pg_column_size(ROW(`+f.list(n, false)+`)::`+f.name+`) FROM `+f.name+` WHERE ctid = $1::text::tid`, tid).Scan(&long)
-				return long, err
-			}
-			least, err := size(0)
-			if err != nil {
-				return err
-			}
-			if used(least) > fits(room) {
-				moved = true // too little room for any row
-				_, err := tx.Exec(ctx, `UPDATE `+f.name+` SET `+f.zeros+` = `+f.zeros+` WHERE ctid = $1::text::tid`, tid)
-				return err
-			}
-			// The length goes up with the zeros in steps of 8, so this is exact.
-			n := fits(room) - used(least)
-			var set []string
-			for c, v := range f.empty {
-				set = append(set, c+` = `+v)
-			}
-			slices.Sort(set)
-			var to string
-			if err := tx.QueryRow(ctx, `UPDATE `+f.name+` SET `+f.zeros+` = repeat('0', $1), `+strings.Join(set, ", ")+` WHERE ctid = $2::text::tid RETURNING ctid::text`,
-				n, tid).Scan(&to); err != nil {
-				return err
-			}
-			done = strings.HasPrefix(to, "("+strconv.FormatInt(block, 10)+",")
-			return errTakeBack
-		})
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			return false, false, nil
-		case errors.Is(err, errTakeBack) && done:
-			return true, true, nil
-		case err != nil && !errors.Is(err, errTakeBack):
-			return false, true, fmt.Errorf("remains: overwriting block %d of %s: %w", block, f.name, err)
-		}
-		if moved {
-			// A scan that comes over a page with so little room tidies it, and then the row's
-			// place is free. Fetching a row by its place does not.
-			if _, err := f.db.Exec(ctx, `SELECT 1 FROM `+f.name+` WHERE ctid >= ('(' || $1::bigint || ',0)')::tid AND ctid < ('(' || $1::bigint + 1 || ',0)')::tid`, block); err != nil {
+	room, err := f.room(block)
+	if err != nil {
+		return false, true, err
+	}
+	if room < scrap {
+		return true, true, nil
+	}
+	done, row, freed, err := f.byRow(ctx, block, room, true)
+	for i := 0; freed > 0 && !done && err == nil && i < 4; i++ {
+		// A scan that comes over a page with so little room tidies it, and then the row's
+		// place is free. Fetching a row by its place does not. It does so only once no
+		// transaction is left that could see the row, so a moment later for the second time.
+		if i > 0 {
+			if err := pause(ctx, 3*time.Millisecond); err != nil {
 				return false, true, err
 			}
 		}
-		// Somebody else wrote into the page, or it has changed by what was just done.
-		if _, err := f.db.Exec(ctx, `CHECKPOINT`); err != nil {
+		if _, err := f.db.Exec(ctx, `SELECT 1 FROM `+f.name+` WHERE ctid >= ('(' || $1::bigint || ',0)')::tid AND ctid < ('(' || $1::bigint + 1 || ',0)')::tid`, block); err != nil {
 			return false, true, err
 		}
+		done, row, _, err = f.byRow(ctx, block, room+freed, false)
 	}
-	return false, true, nil
+	return done, row, err
+}
+
+// byRow does it with one row of the page, for so much room. Where that is too little for any,
+// the row may move, and freed is how much room that gives.
+func (f *filler) byRow(ctx context.Context, block int64, room int, move bool) (done, row bool, freed int, err error) {
+	err = pgx.BeginFunc(ctx, f.db, func(tx pgx.Tx) error {
+		// Of a row that somebody has locked, it takes the next one.
+		var tid string
+		if err := tx.QueryRow(ctx, `SELECT ctid::text FROM `+f.name+` WHERE ctid = ANY (ARRAY(
+				SELECT ('(' || $1::bigint || ',' || g || ')')::tid FROM generate_series(1, 291) g)) LIMIT 1 FOR UPDATE SKIP LOCKED`,
+			block).Scan(&tid); err != nil {
+			return err
+		}
+		var least, long int
+		if err := tx.QueryRow(ctx, `SELECT pg_column_size(ROW(`+f.list(0, false)+`)::`+f.name+`), pg_column_size(`+f.name+`) FROM `+f.name+` WHERE ctid = $1::text::tid`, tid).Scan(&least, &long); err != nil {
+			return err
+		}
+		if used(least) > fits(room) {
+			if !move {
+				return errTakeBack
+			}
+			freed = used(long)
+			_, err := tx.Exec(ctx, `UPDATE `+f.name+` SET `+f.zeros+` = `+f.zeros+` WHERE ctid = $1::text::tid`, tid)
+			return err
+		}
+		// The length goes up with the zeros in steps of 8, so this is exact.
+		n := fits(room) - used(least)
+		var set []string
+		for c, v := range f.empty {
+			set = append(set, c+` = `+v)
+		}
+		slices.Sort(set)
+		var to string
+		if err := tx.QueryRow(ctx, `UPDATE `+f.name+` SET `+f.zeros+` = repeat('0', $1), `+strings.Join(set, ", ")+` WHERE ctid = $2::text::tid RETURNING ctid::text`,
+			n, tid).Scan(&to); err != nil {
+			return err
+		}
+		// Not when somebody else wrote into the page since the checkpoint.
+		done = strings.HasPrefix(to, "("+strconv.FormatInt(block, 10)+",")
+		return errTakeBack
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return false, false, 0, nil
+	case err != nil && !errors.Is(err, errTakeBack):
+		return false, true, 0, fmt.Errorf("remains: overwriting block %d of %s: %w", block, f.name, err)
+	}
+	return done, true, freed, nil
 }
 
 var errTakeBack = errors.New("remains: to be taken back")

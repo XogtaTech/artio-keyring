@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -152,6 +153,9 @@ func (s *side) step(ctx context.Context, run int64, what string, arg []byte) (ou
 	switch what {
 	case "hello":
 		err = s.db.QueryRow(ctx, `SELECT coalesce(array_agg(n), '{}') FROM (SELECT DISTINCT application_name FROM pg_stat_replication) x(n)`).Scan(&out.Feeds)
+		if err == nil {
+			out.Server, err = OwnName(filepath.Join(s.DataDir, serverName))
+		}
 	case "search":
 		out, err = s.search(ctx)
 	case "pages":

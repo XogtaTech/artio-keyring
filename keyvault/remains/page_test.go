@@ -3,6 +3,7 @@ package remains
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"testing"
 )
 
@@ -57,18 +58,70 @@ func TestOnlyWhatWasThereCounts(t *testing.T) {
 	if len(had) != 1 || !bytes.Contains(had[0].bytes, k[:59]) {
 		t.Fatalf("a key in the free space: %d remnants", len(had))
 	}
-	if !still(page, had) {
+	if still(page, had) == nil {
 		t.Error("it is there still, and is said to be gone")
 	}
 	copy(page[24+1001:], other[:37]) // all but the last 23 bytes
-	if !still(page, had) {
+	if still(page, had) == nil {
 		t.Error("23 bytes are there still, and are said to be gone")
 	}
 	copy(page[24+1001:], other[:38])
-	if still(page, had) {
+	page[24+1001+37] = ^k[37]
+	if still(page, had) != nil {
 		t.Error("something else is there now, and is taken for it")
+	}
+	// The same bytes again, in the same place, after a look at which they were others.
+	copy(page[24+1001:], k)
+	had = dirty(page, &tables[0])
+	zero := bytes.Clone(page)
+	clear(zero[24+1001:][:60])
+	if had = still(zero, had); still(page, had) != nil {
+		t.Error("what came later in the same place is taken for what was there")
 	}
 	if dirty(aPage(bytes.Repeat([]byte{'0'}, 4000)), &tables[0]) != nil {
 		t.Error("zeros are taken for something")
+	}
+}
+
+// The rows of zeros that this package writes are no remnant, nor is one that is half written
+// over. A key beside one is.
+func TestRowsOfZerosAreNoRemnant(t *testing.T) {
+	subject := tables[0]
+	subject.columns = 8
+	// As PostgreSQL 17 wrote one: transactions, place, flags, a name, an empty one, 1280 zeros.
+	row, err := hex.DecodeString("e8010000" + "00000000" + "cc020000" + "0000d9010a00" + "0800030a18c7" + "130130303030373137" + "03000050140000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row = append(row, bytes.Repeat([]byte{'0'}, 1296)...)
+	row = append(row, 0xe4, 0xab, 3, 0, 0x54, 0xd9, 5, 0, 1, 0, 0, 0)
+	k := randomKey(t)
+	for name, c := range map[string]struct {
+		key, cut int
+		dirty    bool
+	}{
+		"whole":                      {0, len(row), false},
+		"its beginning":              {0, 300, false},
+		"nothing but its beginning":  {0, 48, false},
+		"cut within its name":        {0, 30, false},
+		"behind it a key":            {len(row), len(row), true},
+		"a key over its middle":      {304, len(row), true},
+		"a key behind its beginning": {48, 48, true},
+	} {
+		free := make([]byte, 4000)
+		copy(free, row[:c.cut])
+		if c.key > 0 {
+			copy(free[c.key:], k)
+		}
+		if got := dirty(aPage(free), &subject); (got != nil) != c.dirty {
+			t.Errorf("%s: %x", name, got)
+		}
+	}
+	// A key that ends right where such a row begins.
+	free := make([]byte, 4000)
+	copy(free[40:], k[:56])
+	copy(free[96:], row)
+	if dirty(aPage(free), &subject) == nil {
+		t.Error("a key before a row of zeros is not seen")
 	}
 }

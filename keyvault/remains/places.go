@@ -3,8 +3,11 @@ package remains
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Where copies are, beside the primary's own files: on every standby's host, and in the index
@@ -15,16 +18,15 @@ import (
 // name of its slot.
 const answering = "artio-keyringd clean "
 
-// gather finds out which standbys there are, and waits for the programs on their hosts.
+// gather finds out which standbys there are, waits for the programs on their hosts, and asks
+// every server for its own name.
 func (r *run) gather(ctx context.Context) error {
-	var err error
-	if r.standbys, err = r.present(ctx); err != nil {
+	own, err := r.enter(ctx, "the primary on timeline "+r.timeline)
+	if err != nil {
 		return err
 	}
-	for _, name := range r.standbys {
-		if err := r.seen(ctx, "standby", name); err != nil {
-			return err
-		}
+	if r.standbys, err = r.present(ctx); err != nil {
+		return err
 	}
 	deadline := time.Now().Add(r.Others)
 	for _, name := range r.standbys {
@@ -45,37 +47,72 @@ func (r *run) gather(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	r.servers = []string{own}
 	for i, a := range there {
 		if len(a.Feeds) > 0 {
 			return pending("standby %s has standbys of its own, which cannot be asked from here: %s", r.standbys[i], some(a.Feeds))
 		}
+		if a.Server == "" || slices.Contains(r.servers, a.Server) {
+			return pending("standby %s has the name of another server, %q, as after an image of its whole disk: delete %s in its data directory, and it makes one of its own", r.standbys[i], a.Server, serverName)
+		}
+		r.servers = append(r.servers, a.Server)
+		if err := r.seen(ctx, "server", a.Server, "the standby of slot "+r.standbys[i]+" on timeline "+r.timeline); err != nil {
+			return err
+		}
+	}
+	slices.Sort(r.servers)
+	missing, err := r.silent(ctx, "server", r.servers)
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		return pending("a server that was here before is away, and its disk may still have what was erased: %s. If that is destroyed, or was made anew: artio-keyringd clean -forget server:<name> -by <who>", some(missing))
 	}
 	return nil
 }
 
+// enter writes down that this server has a copy.
+func (r *run) enter(ctx context.Context, about string) (name string, err error) {
+	if name, err = OwnName(filepath.Join(r.DataDir, serverName)); err != nil {
+		return "", err
+	}
+	return name, r.seen(ctx, "server", name, about)
+}
+
+// silent is the places of a kind that have been seen and are not among those that answered.
+func (r *run) silent(ctx context.Context, kind string, answered []string) (missing []string, err error) {
+	err = r.db.QueryRow(ctx, `
+		SELECT coalesce(array_agg(format('%s (%s, last seen %s%s)', name, about, last_seen::timestamptz(0),
+		                  CASE WHEN system_id <> $3 AND kind = 'server' THEN ', of the database that this one was restored from' END) ORDER BY last_seen), '{}')
+		  FROM clean_place WHERE kind = $1 AND name <> ALL ($2)`, kind, answered, r.system).Scan(&missing)
+	return missing, err
+}
+
 // present is the slots of the standbys that there are now, sorted. It is pending when one of
-// them, or any that a run has seen before, is not there with its slot in use, or when
-// something takes the log without a slot; and when no commit waits for any of them.
+// them is not there with its slot in use, when something takes the log without a slot, or when
+// a standby is behind a slot of which an operator said otherwise; and when no commit waits for
+// any of them.
 func (r *run) present(ctx context.Context) ([]string, error) {
-	var there, away, slotless, unknown []string
+	var there, away, slotless, unlike []string
 	var synchronous bool
 	if err := r.db.QueryRow(ctx, `
-		WITH s AS (SELECT slot_name::text AS name, p.pid IS NOT NULL AND p.state = 'streaming' AS there, p.sync_state IN ('sync', 'quorum') AS sync
+		WITH w AS (SELECT name, confirmed FROM clean_word WHERE what = 'elsewhere' AND withdrawn_at IS NULL AND system_id = $1),
+		     s AS (SELECT slot_name::text AS name, p.pid IS NOT NULL AND p.state = 'streaming' AS there, p.sync_state IN ('sync', 'quorum') AS sync, p.replay_lsn IS NOT NULL AS replays
 		             FROM pg_replication_slots s LEFT JOIN pg_stat_replication p ON p.pid = s.active_pid
-		            WHERE slot_type = 'physical' AND slot_name <> ALL ($1::text[]) AND NOT s.temporary)
-		SELECT coalesce((SELECT array_agg(name ORDER BY name) FROM s WHERE there), '{}'),
-		       coalesce((SELECT array_agg(name ORDER BY name) FROM s WHERE NOT there), '{}'),
+		            WHERE slot_type = 'physical' AND NOT s.temporary)
+		SELECT coalesce((SELECT array_agg(name ORDER BY name) FROM s WHERE there AND name NOT IN (SELECT name FROM w)), '{}'),
+		       coalesce((SELECT array_agg(name ORDER BY name) FROM s WHERE NOT there AND name NOT IN (SELECT name FROM w)), '{}'),
 		       coalesce((SELECT array_agg(format('%s from %s', application_name, coalesce(host(client_addr), 'this host'))) FROM pg_stat_replication p
 		                  WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots s WHERE s.active_pid = p.pid AND NOT s.temporary)), '{}'),
-		       coalesce((SELECT array_agg(name ORDER BY name) FROM clean_place c WHERE kind = 'standby' AND NOT EXISTS (SELECT 1 FROM s WHERE s.name = c.name)), '{}'),
-		       coalesce((SELECT bool_or(sync AND there) FROM s), false)`, append([]string{}, r.Elsewhere...)).Scan(&there, &away, &slotless, &unknown, &synchronous); err != nil {
+		       coalesce((SELECT array_agg(name ORDER BY name) FROM s JOIN w USING (name) WHERE replays AND NOT confirmed), '{}'),
+		       coalesce((SELECT bool_or(sync AND there) FROM s), false)`, r.system).Scan(&there, &away, &slotless, &unlike, &synchronous); err != nil {
 		return nil, fmt.Errorf("remains: looking for the standbys: %w", err)
 	}
 	switch {
 	case len(away) > 0:
 		return nil, pending("a standby is away, and its disk still has what was erased: slot %s is not in use", some(away))
-	case len(unknown) > 0:
-		return nil, pending("a standby that was there before has no slot any more, and its disk may still have what was erased: %s. If that is destroyed: artio-keyringd clean -forget standby:<name>", some(unknown))
+	case len(unlike) > 0:
+		return nil, pending("an operator said that this slot feeds an archive, and a standby is behind it now: %s. Take it back: artio-keyringd clean -withdraw <slot> -by <who>", some(unlike))
 	case len(slotless) > 0:
 		return nil, pending("something takes a copy of the log or of the files without a replication slot of its own, and cannot be asked: %s", some(slotless))
 	case !synchronous:
@@ -111,24 +148,21 @@ func (r *run) atWork(ctx context.Context, name string) error {
 	return nil
 }
 
-func (r *run) seen(ctx context.Context, kind, name string) error {
-	_, err := r.db.Exec(ctx, `INSERT INTO clean_place (kind, name) VALUES ($1, $2) ON CONFLICT (kind, name) DO UPDATE SET last_seen = now()`, kind, name)
-	return err
+func (r *run) seen(ctx context.Context, kind, name, about string) error {
+	return Seen(ctx, r.db, kind, name, about)
 }
 
-// Forget is an operator's word that a place is no more: a standby whose disk was destroyed, or
-// an index file that was deleted.
-func Forget(ctx context.Context, local, kind, name string) error {
-	return withDB(ctx, local, func(s *side) error {
-		tag, err := s.db.Exec(ctx, `DELETE FROM clean_place WHERE kind = $1 AND name = $2`, kind, name)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return fmt.Errorf("remains: no %s of the name %s has been seen", kind, name)
-		}
-		return nil
-	})
+// Seen writes down that a place has a copy, or may have.
+func Seen(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, kind, name, about string) error {
+	_, err := db.Exec(ctx, `
+		INSERT INTO clean_place AS p (kind, name, about, system_id) SELECT $1, $2, $3, system_identifier::text FROM pg_control_system()
+		ON CONFLICT (kind, name) DO UPDATE SET last_seen = now(), system_id = EXCLUDED.system_id, about = coalesce(nullif(EXCLUDED.about, ''), p.about)`, kind, name, about)
+	if err != nil {
+		return fmt.Errorf("remains: writing down which places have a copy: %w", err)
+	}
+	return nil
 }
 
 // Indexes is what the daemons that keep an index file say of it.

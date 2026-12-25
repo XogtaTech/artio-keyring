@@ -9,9 +9,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 PRIMARY=${PRIMARY:-artio-keyring-pg-primary} STANDBY=${STANDBY:-artio-keyring-pg-standby} PORT=${PORT:-5456} API=${API:-18093}
-NET=${NET:-artio-keyring-dr} IMAGE=${IMAGE:-postgres:17-alpine} OTHER=${OTHER:-artio-keyring-pg-other}
+NET=${NET:-artio-keyring-dr} IMAGE=${IMAGE:-postgres:17-alpine} OTHER=${OTHER:-${PRIMARY%-primary}-other} PORT_STANDBY=${PORT_STANDBY:-5457}
 DATA=/var/lib/postgresql/data CONF=/run/artio-keyring-clean/postgresql.conf
-ALL="hold simple purge load late second other pinned index early rolledback forged alone pending cuts unnoted kek answers failover"
+ALL="hold simple purge load late second other pinned index early rolledback forged alone pending cuts unnoted kek answers failover restored"
+PRIMARY_FIRST=$PRIMARY STANDBY_FIRST=$STANDBY KEK_VERSION=1
 W=$(mktemp -d); PID=""
 local_commit() { docker exec -e PGOPTIONS="-c synchronous_commit=local" "$PRIMARY" "$@" >/dev/null 2>&1 || true; }
 trap '[ -z "$PID" ] || kill "$PID" 2>/dev/null; docker rm -fv "$OTHER" >/dev/null 2>&1 || true
@@ -55,9 +56,11 @@ erase() { # erase <number>...: again for a while, as it is paused until a standb
   done; }
 
 # A server: the file for the log's settings, the programs, and for a standby the login that answers.
-docker exec "$PRIMARY" psql -U postgres -qc "CREATE ROLE $DB LOGIN PASSWORD 'answers' CONNECTION LIMIT 4" -c "REVOKE TEMPORARY ON DATABASE $DB FROM PUBLIC"
-q "GRANT EXECUTE ON FUNCTION clean_answered(bigint, int, text, text, text, pg_lsn, jsonb) TO $DB"
-echo "postgres://$DB:answers@$PRIMARY:5432/$DB?sslmode=disable" >"$W/answer"
+login() {
+  docker exec "$PRIMARY" psql -U postgres -qc "CREATE ROLE $DB LOGIN PASSWORD 'answers' CONNECTION LIMIT 4" -c "REVOKE TEMPORARY ON DATABASE $DB FROM PUBLIC"
+  q "GRANT EXECUTE ON FUNCTION clean_answered(bigint, int, text, text, text, pg_lsn, jsonb) TO $DB"; }
+answers_at() { echo "postgres://$DB:answers@$1:5432/$DB?sslmode=disable" >"$W/answer"; chmod 600 "$W/answer"; }
+login; answers_at "$PRIMARY"
 server() { # server <container>
   docker exec -u root "$1" sh -c "mkdir -p /run/artio-keyring-clean && chown postgres /run/artio-keyring-clean && rm -f $CONF
     grep -q artio-keyring-clean $DATA/postgresql.conf || printf \"wal_compression = off\nwal_keep_size = 64MB\nmin_wal_size = 512MB\ninclude_if_exists = '$CONF'\n\" >>$DATA/postgresql.conf"
@@ -65,6 +68,14 @@ server() { # server <container>
   docker exec -u root "$1" sh -c 'chown postgres /tmp/answer; chmod 600 /tmp/answer'
   docker exec -u postgres "$1" psql -U postgres -qAtc "SELECT pg_reload_conf()" >/dev/null; }
 server "$PRIMARY"; server "$STANDBY"
+forget() { side "$PRIMARY" -forget "$1" -by "the test" >"$W/forget.log" 2>&1 || die "forgetting $1: $(tail -n 1 "$W/forget.log")"; }
+place() { q "SELECT kind || ':' || name FROM clean_place WHERE kind = '$1' AND about LIKE '%$2%'"; }
+relied() { # relied <number> <words>...: the evidence for that erasure names what an operator said
+  local got w; got=$(q "SELECT coalesce(live_store_relied_on::text, 'nothing') FROM erasure_event WHERE '$(id "$1")' = ANY (identities)")
+  for w in "${@:2}"; do grep -q -- "$w" <<<"$got" || die "the evidence for $(id "$1") does not say that it relied on '$w': $got"; done; }
+new_standby() { # one more standby, $OTHER, of what is the primary now
+  docker run -d --name "$OTHER" --network "$NET" -e PGPASSWORD=dev --user root --entrypoint sh "$IMAGE" -c "[ -e $DATA/PG_VERSION ] || { mkdir -p $DATA && chown -R postgres $DATA && chmod 700 $DATA && su postgres -c \"rm -rf $DATA/* && pg_basebackup -h $PRIMARY -U postgres -D $DATA -c fast -Fp -Xs -R -S other -C\" && echo \"primary_conninfo = 'host=$PRIMARY user=postgres password=dev application_name=other'\" >>$DATA/postgresql.auto.conf; }; mkdir -p /var/run/postgresql && chown postgres /var/run/postgresql && exec su postgres -c \"postgres -D $DATA\"" >/dev/null
+  for _ in $(seq 100); do [ "$(q "SELECT count(*) FROM pg_stat_replication WHERE application_name = 'other' AND state = 'streaming'")" = 1 ] && return; sleep 0.5; done; die "the new standby does not come"; }
 
 side() { docker exec -u postgres "$1" keyring-clean clean -data-dir $DATA -local "host=/var/run/postgresql user=postgres dbname=$DB" -primary-dsn-file /tmp/answer -settings $CONF "${@:2}"; }
 ALSO="" # more standbys
@@ -190,16 +201,31 @@ case_second() {
 
 case_other() {
   say "a second standby, asynchronous"
-  docker run -d --name "$OTHER" --network "$NET" -e PGPASSWORD=dev --user root --entrypoint sh "$IMAGE" -c "mkdir -p $DATA && chown -R postgres $DATA && chmod 700 $DATA && su postgres -c \"rm -rf $DATA/* && pg_basebackup -h $PRIMARY -U postgres -D $DATA -Fp -Xs -R -S other -C\" && echo \"primary_conninfo = 'host=$PRIMARY user=postgres password=dev application_name=other'\" >>$DATA/postgresql.auto.conf && mkdir -p /var/run/postgresql && chown postgres /var/run/postgresql && exec su postgres -c \"postgres -D $DATA\"" >/dev/null
-  for _ in $(seq 100); do [ "$(q "SELECT count(*) FROM pg_stat_replication WHERE application_name = 'other' AND state = 'streaming'")" = 1 ] && break; sleep 0.5; done
+  new_standby
   remember subject "$(some 310 311 312)"; ALSO=$OTHER; server "$OTHER"; erase 310 311 312; sees
   ALSO=""; pends "with nobody on its host" "not at work on the host of standby other" -wait-others 3s; waits 310 311 312
   ALSO=$OTHER; cleans "with one on each host"; clear_of "after"; gone "with a second standby"
   remember subject "$(some 313)"; erase 313; docker stop "$OTHER" >/dev/null; ALSO=""
   pends "with it away" "slot other is not in use"
-  docker rm -fv "$OTHER" >/dev/null; q "SELECT pg_drop_replication_slot('other')" >/dev/null
-  pends "with its slot gone" "has no slot any more"; waits 313
-  side "$PRIMARY" -forget standby:other >/dev/null 2>&1 || die "forgetting it"; cleans "forgotten"; clear_of "forgotten"; }
+  docker start "$OTHER" >/dev/null; docker exec -u root "$OTHER" sh -c 'mkdir -p /run/artio-keyring-clean && chown postgres /run/artio-keyring-clean'
+  for _ in $(seq 100); do [ "$(q "SELECT count(*) FROM pg_stat_replication WHERE application_name = 'other' AND state = 'streaming'")" = 1 ] && break; sleep 0.5; done
+  side "$PRIMARY" -elsewhere other -by "the test" >"$W/said.log" 2>&1 && die "a standby was taken for an archive"; grep -q "say it again with -confirm other" "$W/said.log" || die "refused with other words: $(tail -n 1 "$W/said.log")"
+  side "$PRIMARY" -elsewhere other -confirm other >"$W/said.log" 2>&1 && die "it was not asked who says so"
+  side "$PRIMARY" -elsewhere other -confirm other -by "the test" >"$W/said.log" 2>&1 || die "saying it twice: $(tail -n 1 "$W/said.log")"
+  pends "said to be elsewhere, and seen before" "a server that was here before is away"; waits 313; forget "$(place server 'slot other')"; cleans "elsewhere"; relied 313 '"elsewhere"' '"forgotten"' '"by": "the test"' '"confirmed": true'
+  [ "$(q "SELECT relied_on IS NOT NULL FROM clean_run ORDER BY id DESC LIMIT 1")" = t ] || die "the run does not say what it relied on"
+  erase 314; grep -q '"operators_word":\[{.*"said":"elsewhere"\|"operators_word":\[{.*"said": *"elsewhere"' "$W/erased" || die "the answer to an erasure does not say what an operator said: $(cat "$W/erased")"
+  side "$PRIMARY" -withdraw other -by "the test" >"$W/said.log" 2>&1 || die "taking it back"; pends "taken back" "not at work on the host of standby other" -wait-others 3s; waits 314
+  docker rm -fv "$OTHER" >/dev/null; q "SELECT pg_drop_replication_slot('other')" >/dev/null; cleans "without it"; relied 314 '"elsewhere"'
+  # An archive of the log says how far it is only every ten seconds.
+  docker exec -u postgres "$PRIMARY" sh -c 'rm -rf /tmp/archive; mkdir /tmp/archive; pg_receivewal -U postgres -D /tmp/archive -S archive --create-slot'; docker exec -d -u postgres "$PRIMARY" pg_receivewal -U postgres -D /tmp/archive -S archive; sleep 1
+  side "$PRIMARY" -elsewhere archive -by "the test" >"$W/said.log" 2>&1 || die "an archive: $(tail -n 1 "$W/said.log")"; remember subject "$(some 317)"; erase 317; sees; cleans "with an archive"; clear_of "with an archive"; relied 317 '"archive"' '"confirmed": false'
+  docker exec "$PRIMARY" pkill pg_receivewal; sleep 1; q "SELECT pg_drop_replication_slot('archive')" >/dev/null; side "$PRIMARY" -withdraw archive -by "the test" >/dev/null 2>&1 || die "taking it back"
+  # Its server has not answered since it was forgotten, so nothing asks for it.
+  new_standby; ALSO=$OTHER; server "$OTHER"; remember subject "$(some 315)"; erase 315; sees; cleans "with a new one"; clear_of "with a new one"
+  ALSO=""; docker rm -fv "$OTHER" >/dev/null; q "SELECT pg_drop_replication_slot('other')" >/dev/null
+  erase 316; pends "with its slot gone" "a server that was here before is away"; waits 316
+  forget "$(place server 'slot other')"; cleans "forgotten"; relied 316 '"forgotten"' 'slot other'; gone "forgotten"; }
 
 pin() { # pin <container's file name>: readers that keep the page of a person in use
   local blk; blk=$(q "SELECT split_part(trim('()' from ctid::text), ',', 1) FROM subject WHERE subject_id = '$(id "$1")'")
@@ -210,20 +236,23 @@ P
 unpin() { docker exec "$PRIMARY" touch /tmp/pinstop; sleep 1; }
 forget_notes() { q "UPDATE erasure_event SET noted = NULL WHERE live_store_gone_at IS NULL"; q "DELETE FROM erased_note"; q "DELETE FROM clean_pass"; }
 
-case_pinned() {
+case_pinned() { pinned 5100; }
+pinned() { # pinned <number>
   say "readers that have a page in use whenever VACUUM comes by"
-  remember subject "$(some 5100)"; pin 5100; erase 5100; forget_notes; sees
+  remember subject "$(some "$1")"; pin "$1"; erase "$1"; forget_notes; sees
   local rc=0; clean -pages-for 8s || rc=$?; unpin
-  if [ $rc = 0 ]; then clear_of "it got through"; else echo "   pending: $(why | cut -c1-170)"; why | grep -q "VACUUM left" || die "pending for another reason: $(why)"; waits 5100; cleans "without them"; clear_of "without them"; fi; gone "readers"; }
+  if [ $rc = 0 ]; then clear_of "it got through"; else echo "   pending: $(why | cut -c1-170)"; why | grep -q "VACUUM left" || die "pending for another reason: $(why)"; waits "$1"; cleans "without them"; clear_of "without them"; fi; gone "readers"; }
 
 case_index() {
   say "the daemon's index file"
   bi() { "$W/artio-keyringd" -dev-allow-unprotected-memory -index "$W/idx/resolve.idx" -build-index >>"$W/b.log" 2>&1 || { tail -n 3 "$W/b.log"; die "building the index"; }; }
   sees_index() { "$W/looks" "$W/idx" "$W/keys"; }
-  mkdir -p "$W/idx"; stop; bi; start -index "$W/idx/resolve.idx"; bi # beside a daemon that serves from the first one
+  mkdir -p "$W/idx"; bi; remember subject "$(some 209)"; erase 209; [ "$(sees_index)" != "$NONE" ] || die "the key is not in the file: this shows nothing"
+  pends "a file that was built, and that no daemon has served" "index file of a daemon"; waits 209
+  stop; start -index "$W/idx/resolve.idx"; cleans "with a daemon that serves it"; [ "$(sees_index)" = "$NONE" ] || die "the key is in the index file"; bi # beside a daemon that serves from the first one
   remember subject "$(some 210)"; erase 210; [ "$(sees_index)" != "$NONE" ] || die "the key is not in the new file: this shows nothing"
   touch "$W/idx/resolve.idx.building" "$W/idx/.shardidx-blob-1"; cat "$W/keys" >"$W/hex"; xxd -r -p "$W/hex" >"$W/idx/.shardidx-keyed-2"
-  cleans "with an index file"; echo "   in the index's directory: $(sees_index), $(find "$W/idx" -type f | wc -l | tr -d ' ') file"; [ "$(sees_index)" = "$NONE" ] || die "the key is in the index file"; clear_of "after"
+  cleans "with an index file"; echo "   in the index's directory: $(sees_index), $(find "$W/idx" -type f | wc -l | tr -d ' ') files"; [ "$(sees_index)" = "$NONE" ] || die "the key is in the index file"; clear_of "after"
   remember subject "$(some 211)"; erase 211; bi; remember subject "$(some 212)"; stop; start -index "$W/idx/resolve.idx"; chmod 400 "$W/idx/resolve.idx"; erase 212
   clean || true; if [ "$(sees_index)" != "$NONE" ]; then waits 212; fi; echo "   a file that cannot be written: $(why | cut -c1-150)"; chmod 600 "$W/idx/resolve.idx"
   remember subject "$(some 213)"; erase 213; stop; pends "with the daemon away" "index file of a daemon"; waits 213
@@ -235,7 +264,7 @@ case_index() {
   q "SELECT application_name FROM pg_stat_activity a JOIN pg_locks l USING (pid) WHERE usename = '$DB' AND locktype = 'advisory'" | grep -q "index $f" || die "the login does not speak for the file: $(cat "$W/speaks.log")"
   pends "another login speaks for the file" "index file of a daemon"; waits 215; docker exec "$PRIMARY" psql -U postgres -qAtc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '$DB'" >/dev/null
   start; remember subject "$(some 214)"; erase 214; pends "without the index" "index file of a daemon"; rm -r "$W/idx"
-  side "$PRIMARY" -forget "index:$(q "SELECT name FROM clean_place WHERE kind = 'index'")" >/dev/null 2>&1 || die "forgetting it"; cleans "forgotten"; }
+  forget "$(place index resolve.idx)"; cleans "forgotten"; relied 214 '"forgotten"' resolve.idx; }
 
 case_early() {
   say "an earlier form of a retained copy, which no note is of"
@@ -311,7 +340,7 @@ case_unnoted() {
 case_kek() {
   say "a KEK from before a rotation"
   local k a; stop; for k in kek restricted; do echo "1:$(cat "$W/$k")" >"$W/$k-prior"; openssl rand -hex 32 >"$W/$k"; chmod 600 "$W/$k" "$W/$k-prior"; done
-  export ARTIO_KEYRING_KEK_PRIOR_FILE="$W/kek-prior" ARTIO_KEYRING_KEK_RESTRICTED_PRIOR_FILE="$W/restricted-prior"; start -kek-version 2
+  export ARTIO_KEYRING_KEK_PRIOR_FILE="$W/kek-prior" ARTIO_KEYRING_KEK_RESTRICTED_PRIOR_FILE="$W/restricted-prior"; KEK_VERSION=2; start -kek-version 2
   cat >"$W/approval" <<'JSON'
 {"Request":{"From":1,"To":2},"Repository":"example/ops","PullRequest":1,"Requester":"alice","Merged":true,"MergeCommit":"9f3ac40b9f3ac40b9f3ac40b9f3ac40b9f3ac40b",
  "Approvals":[{"Reviewer":"bob","Commit":"9f3ac40b9f3ac40b9f3ac40b9f3ac40b9f3ac40b"},{"Reviewer":"carol","Commit":"9f3ac40b9f3ac40b9f3ac40b9f3ac40b9f3ac40b"}]}
@@ -339,13 +368,55 @@ case_answers() {
   says "$PRIMARY" "does not come from the standby standby1" "$run" 1 standby1 "$sys" "'00000001'" "$now"
   docker exec -e PGPASSWORD=answers "$STANDBY" psql "host=$PRIMARY user=$DB dbname=$DB" -qAtXc "SELECT count(*) FROM subject" >/dev/null 2>&1 && die "the login that answers may read people" || true; }
 
-case_failover() { # the last one: it leaves two primaries
+unmarked() { q "SELECT count(*) FROM generate_series(0, pg_relation_size('subject') / 8192 - 1) b, LATERAL heap_page_items(get_raw_page('subject', b::int)) i WHERE lp_len > 0 AND t_infomask & 256 = 0"; }
+
+case_failover() {
   say "a failover in the middle"
+  # Rows that the standby has only from the log, on pages that everybody sees whole.
+  people 40000 60000; q "CREATE EXTENSION IF NOT EXISTS pageinspect"; q "VACUUM subject"; level
   remember subject "$(some 800)"; erase 800; begin; until_says '"msg":"searched"' || die "it ended before: $(why)"
   docker exec "$STANDBY" psql -U postgres -qAtc "SELECT pg_promote()" >/dev/null
   local rc=0; wait "$HERE" || rc=$?; wait "${OTHERS[0]}" && die "the standby's side did not notice"
   [ $rc != 0 ] || die "evidence, across a failover"; waits 800; [ "$(r "SELECT live_store_gone_at IS NULL FROM erasure_event WHERE subject_id = '$(id 800)'")" = t ] || die "evidence on the new primary"
-  echo "   no evidence: $(why | cut -c1-150)"; }
+  echo "   no evidence: $(why | cut -c1-150)"
+
+  say "after it: the standby is the primary, with a new standby, and the old primary is away"
+  stop; docker stop "$PRIMARY" >/dev/null; PRIMARY=$STANDBY STANDBY=$OTHER
+  docker exec "$PRIMARY" sh -c "grep -q 'host replication all all' $DATA/pg_hba.conf || echo 'host replication all all scram-sha-256' >>$DATA/pg_hba.conf"
+  docker exec "$PRIMARY" psql -U postgres -qAt -c "ALTER SYSTEM SET synchronous_standby_names = 'other'" -c "SELECT pg_reload_conf()" >/dev/null; docker exec "$PRIMARY" rm -f $CONF
+  new_standby; answers_at "$PRIMARY"; server "$PRIMARY"; server "$STANDBY"
+  # Before the daemon starts here, which reads every row and marks it. One that only follows the database does not.
+  local n; n=$(unmarked); [ "$n" -gt 10000 ] || die "only $n rows without the mark that they were committed: this shows nothing"; echo "   $n rows without the mark that they were committed"
+  pends "the old primary is away" "the primary on timeline 00000001"; waits 800; forget "$(place server 'the primary on timeline 00000001')"
+  # With them a dead row, on a page in use, that looks no different.
+  local blk; blk=$(q "SELECT split_part(trim('()' from ctid::text), ',', 1) FROM subject WHERE subject_id = '$(id 45000)'")
+  remember subject "$(some 45000)"; pin 45000; q "UPDATE subject SET dek_ct = NULL, dek_version = NULL, shredded_at = now() WHERE subject_id = '$(id 45000)'"
+  local rc=0; clean -pages-for 15s || rc=$?; unpin; grep -q "pages of subject have rows that VACUUM left" "$W/primary.log" || die "no page was left: this shows nothing"
+  if [ $rc = 0 ]; then clear_of "it got through"; else echo "   pending: $(why | cut -c1-190)"; why | grep -q "$blk\$" || die "pending for another page than $blk: $(why)"; waits 800; cleans "without them"; clear_of "without them"; fi
+  [ "$(q "SELECT live_store_gone_at IS NOT NULL FROM erasure_event WHERE subject_id = '$(id 800)'")" = t ] || die "no evidence after a failover"
+  echo "postgres://postgres:dev@127.0.0.1:$PORT_STANDBY/$DB?sslmode=disable&pool_max_conns=8" >"$W/dsn"; start -kek-version $KEK_VERSION
+  relied 800 '"forgotten"' "the primary on timeline 00000001"; grep -q "a pass over every page" "$W/primary.log" || q "SELECT origin FROM clean_pass" | grep -q " 00000002 " || die "the pass is of another timeline"
+  remember subject "$(some 801)"; erase 801; sees; cleans "the next day"; clear_of "the next day"; gone "after a failover"; }
+
+case_restored() { # the last one: it makes a new pair
+  say "a vault restored from a dump, on servers whose log is at a lower place"
+  local was now n; for _ in $(seq 40); do q "SELECT pg_logical_emit_message(false, 'test', 'x'), pg_switch_wal()" >/dev/null; done
+  erase 50; cleans "before the dump"; was=$(q "SELECT min(done_lsn) FROM clean_pass")
+  docker exec "$PRIMARY" pg_dump -Fc -U postgres --exclude-table-data=erased_note "$DB" >"$W/dump"; stop; docker rm -fv "$OTHER" >/dev/null 2>&1 || true
+  PRIMARY=$PRIMARY_FIRST STANDBY=$STANDBY_FIRST; export PRIMARY STANDBY NET PORT PORT_STANDBY IMAGE; deploy/testenv/up.sh >"$W/up.log" 2>&1 || { tail -n 5 "$W/up.log"; die "a new pair"; }
+  docker exec "$PRIMARY" createdb -U postgres "$DB"; docker exec -i "$PRIMARY" pg_restore -U postgres --no-privileges -d "$DB" <"$W/dump" || die "restoring"
+  echo "postgres://postgres:dev@127.0.0.1:$PORT/$DB?sslmode=disable&pool_max_conns=8" >"$W/dsn"
+  "$W/artio-keyringd" -migrate >"$W/migrate.log" 2>&1 || { cat "$W/migrate.log"; die "the schema"; }
+  login; answers_at "$PRIMARY"; server "$PRIMARY"; server "$STANDBY"
+  # A form that nobody noted, on a page that the old server's place in the log calls unchanged.
+  openssl rand -hex 60 >"$W/keys"; q "BEGIN; UPDATE retained_copy SET dek_ct = decode('$(cat "$W/keys")', 'hex') WHERE subject_id = '$(id 22250)'; ROLLBACK"; level
+  now=$(q "SELECT pg_current_wal_lsn()"); [ "$(q "SELECT '$was'::pg_lsn > '$now'::pg_lsn")" = t ] || die "the log is at $now already, beyond $was: this shows nothing"; echo "   the pass that came along is up to $was, and the log here at $now"
+  start -kek-version $KEK_VERSION; erase 22250; sees
+  pends "the old servers" "of the database that this one was restored from"; waits 22250
+  for n in $(q "SELECT kind || ':' || name FROM clean_place WHERE system_id <> (SELECT system_identifier::text FROM pg_control_system())"); do forget "$n"; done
+  # What the dump says of KEKs is of the vault that was.
+  q "UPDATE vault_kek SET system_id = '1'"; pends "no word of the KEKs here" "has not said which it holds"; waits 22250; stop; start -kek-version $KEK_VERSION
+  cleans "after a restore"; clear_of "after a restore"; gone "after a restore"; relied 22250 '"forgotten"'; }
 
 for c in ${CASES:-$ALL}; do "case_$c"; done
 stop

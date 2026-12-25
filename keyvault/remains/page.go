@@ -105,25 +105,23 @@ func dirty(page []byte, t *table) (out []remnant) {
 	if !ok {
 		return nil
 	}
-	free := page[lower:upper]
 	blank := func(b byte) bool { return b == 0 || b == '0' }
-	for i := 0; i < len(free); {
-		if blank(free[i]) {
+	for i := lower; i < upper; {
+		if blank(page[i]) {
 			i++
 			continue
 		}
-		// Rows begin at multiples of 8 of the page.
-		at := (lower+i)&^7 - lower
-		if at >= 0 {
-			if end := t.filled(free[at:]); end > 0 {
-				i = at + end
-				continue
-			}
+		if end := t.filled(page, i&^7, upper); end > i {
+			i = end
+			continue
 		}
-		// Anything else goes on until there are eight blanks.
+		// Anything else goes on until there are eight blanks, or one of those rows begins.
 		end, blanks := i, 0
-		for end < len(free) && blanks < 8 {
-			if blank(free[end]) {
+		for end < upper && blanks < 8 {
+			if end > i && end%8 == 0 && t.filled(page, end, upper) > end {
+				break
+			}
+			if blank(page[end]) {
 				blanks++
 			} else {
 				blanks = 0
@@ -131,70 +129,95 @@ func dirty(page []byte, t *table) (out []remnant) {
 			end++
 		}
 		if end-blanks-i >= scrap {
-			out = append(out, remnant{lower + i, bytes.Clone(free[i : end-blanks])})
+			out = append(out, remnant{i, bytes.Clone(page[i : end-blanks])})
 		}
 		i = end
 	}
 	return out
 }
 
-// still is whether a piece of what the free space had is there yet. Nothing moves what is
-// there: it is written over, or is in the same place. So whatever else has come meanwhile, on a
-// page that people are writing to, is not taken for it.
-func still(page []byte, had []remnant) bool {
+// still is what of it the free space has yet, in pieces of the length that matters. Nothing
+// moves what is there: it is written over, or is in the same place. A byte that was another one
+// at any look is gone for good, so each look goes on with what the one before it left: on a page
+// that people write to, a new copy of a row can come to lie exactly where an old one was.
+func still(page []byte, had []remnant) (out []remnant) {
 	lower, upper, ok := header(page)
 	if !ok {
-		return false
+		return nil
 	}
 	for _, r := range had {
-		same := 0
-		for i, b := range r.bytes {
-			if at := r.at + i; at < lower || at >= upper || page[at] != b {
-				same = 0
-			} else if same++; same >= scrap {
-				return true
+		from := 0
+		for i := 0; i <= len(r.bytes); i++ {
+			if at := r.at + i; i < len(r.bytes) && at >= lower && at < upper && page[at] == r.bytes[i] {
+				continue
 			}
+			if i-from >= scrap {
+				out = append(out, remnant{r.at + from, r.bytes[from:i]})
+			}
+			from = i + 1
 		}
 	}
-	return false
+	return out
 }
 
-// filled is how long the row of zeros is that these bytes begin with, one of those that fill
-// wrote, or 0 when it is none. The free space can end within it.
-func (t *table) filled(b []byte) int {
+// filled is where the row of zeros ends that begins at a place in the page, one of those that
+// fill wrote, or 0 when it is none. Of one that another was written over later, or that the
+// free space ends within, it is as far as the zeros go.
+//
+// Such a row has written over all that was there. Another that came to lie over its first
+// bytes alone, as rows can that end there, has no part of a key in them: behind the key are
+// at least a number and a time.
+func (t *table) filled(page []byte, at, upper int) int {
+	b := page[at:upper]
 	if len(b) < 24 || int(binary.LittleEndian.Uint16(b[18:])&0x07ff) != t.columns || (b[22] != 24 && b[22] != 32) {
 		return 0
 	}
 	nulls := binary.LittleEndian.Uint16(b[20:])&1 != 0
 	is := func(column int) bool { return !nulls || b[23+column/8]&(1<<(column%8)) != 0 }
-	// Before the zeros are a name of no or of eight letters and columns with nothing in them.
-	for _, o := range []int{4, 8, 12, 16} {
-		o += int(b[22])
-		if o+4 > len(b) {
-			break
-		}
+	o := int(b[22])
+	// Its name is empty, or eight letters of which the first is one that nobody writes.
+	if o+10 > len(b) {
+		return 0
+	}
+	switch {
+	case b[o] == 3: // the length of a short value, itself included, twice and one more
+		o++
+	case b[o] == 2*9+1 && b[o+1] == 1:
+		o += 9
+	default:
+		return 0
+	}
+	// Up to here it is one, whatever has been written over the rest of it.
+	named := at + o
+	// The other columns before the zeros are empty or a number that is 0, and then there is
+	// how many zeros there are: four bytes, four times the length with them.
+	for o%4 != 0 && o < len(b) && (b[o] == 3 || b[o] == 0) {
+		o++
+	}
+	if o%4 != 0 {
+		return named
+	}
+	for ; o+4 <= len(b) && o < int(b[22])+24; o += 4 {
 		size := binary.LittleEndian.Uint32(b[o:])
-		if size%4 != 0 || size < 16 || size > pageSize*4 {
+		if size == 0 || size == 3 {
 			continue
+		}
+		if size%4 != 0 || size < 16 || size > pageSize*4 {
+			return named
 		}
 		o += 4
 		end := o + int(size/4) - 4
-		all := true
 		for i := o; i < min(end, len(b)); i++ {
 			if b[i] != '0' {
-				all = false
-				break
+				return at + i
 			}
-		}
-		if !all {
-			continue
 		}
 		for _, c := range t.behind {
 			if is(c.column) {
 				end = (end+c.size-1)/c.size*c.size + c.size
 			}
 		}
-		return min((end+7)&^7, len(b))
+		return at + min((end+7)&^7, len(b))
 	}
-	return 0
+	return named
 }

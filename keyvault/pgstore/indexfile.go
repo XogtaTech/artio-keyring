@@ -46,11 +46,19 @@ func (s *Store) KeepIndexClean(ctx context.Context, log *slog.Logger) {
 }
 
 func (s *Store) keepIndexClean(ctx context.Context, log *slog.Logger, path string) error {
-	c, err := s.namedConn(ctx, remains.IndexKeeper+indexName(path))
+	name := indexName(path)
+	c, err := s.namedConn(ctx, remains.IndexKeeper+name)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = c.Close(context.WithoutCancel(ctx)) }()
+	// Known from now on, and not from the first run that this daemon happens to be up for. One
+	// that serves a standby cannot write, and is known from such a run.
+	if s.Role() != RoleReadOnly {
+		if err := s.enterIndex(ctx, name, path); err != nil {
+			return err
+		}
+	}
 	var done int64
 	for {
 		// The run at work, once it asks for this and nobody is building a file: one that is
@@ -150,17 +158,38 @@ func removeUnfinished(path string) error {
 	return nil
 }
 
-// indexName is an index file's, for a run and an operator: its host, and a word for its path.
+// indexName is an index file's own name, which is kept beside it: hosts and containers change
+// theirs. Where nothing can be written, it is made of the host's name and the path.
 func indexName(path string) string {
+	if name, err := remains.OwnName(path + ".name"); err == nil {
+		return name
+	}
+	host, abs := whereIs(path)
+	sum := sha256.Sum256([]byte(host + "\x00" + abs))
+	return hex.EncodeToString(sum[:8])
+}
+
+func whereIs(path string) (host, abs string) {
 	host, err := os.Hostname()
 	if err != nil {
-		host = "unknown"
+		host = "a host without a name"
 	}
-	if abs, err := filepath.Abs(path); err == nil {
-		path = abs
+	if abs, err = filepath.Abs(path); err != nil {
+		abs = path
 	}
-	sum := sha256.Sum256([]byte(host + "\x00" + path))
-	return host[:min(len(host), 28)] + "/" + hex.EncodeToString(sum[:6])
+	return host, abs
+}
+
+// enterIndex writes down that there is an index file. It waits for no standby: the evidence
+// comes later in the log, and whoever has that has this.
+func (s *Store) enterIndex(ctx context.Context, name, path string) error {
+	host, abs := whereIs(path)
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = local`); err != nil {
+			return err
+		}
+		return remains.Seen(ctx, tx, "index", name, abs+" on "+host)
+	})
 }
 
 // namedConn is a connection beside the pool's, to the database that the pool is on now.

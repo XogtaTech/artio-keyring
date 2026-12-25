@@ -24,9 +24,6 @@ type Options struct {
 	Primary  func() (string, error)
 	Settings string // the file that this side's server includes if it is there
 	Workers  int
-	// Elsewhere are replication slots that are no standby's: the log goes through them to a
-	// place of its own, which the evidence does not cover.
-	Elsewhere []string
 	// How long a run waits for the other hosts' programs, and for a transaction that still sees
 	// what was erased; and spends on files of the log, and on pages. The next run goes on.
 	Others, Readers, Log, Pages time.Duration
@@ -51,7 +48,8 @@ type side struct {
 	system   string
 	database uint32
 	logSize  uint64
-	had      map[int64][]remnant // in the pages last asked about
+	had      map[int64][]remnant // in the pages last asked about, from the first time on
+	hadOf    string              // which pages
 }
 
 // Run does this host's part: it leads on the primary's, and answers on a standby's.
@@ -105,7 +103,13 @@ type run struct {
 	timeline string
 	step     int
 	standbys []string // by their slots
+	servers  []string // all of them by their own names, sorted
 	fillers  []*filler
+	place    string // in the log, before xid
+	xid      string // older transactions are over, once nobodySees has said so
+	// everyPage is the tables where VACUUM has to go to every page.
+	everyPage map[string]bool
+	anew      []int64 // the pages because of which
 }
 
 // lead is the primary's part, and the order of the whole.
@@ -115,7 +119,7 @@ func (s *side) lead(ctx context.Context, hold *pgx.Conn) (err error) {
 	if _, err := s.db.Exec(ctx, `SET synchronous_commit = local`); err != nil {
 		return err
 	}
-	r := &run{side: s, hold: hold}
+	r := &run{side: s, hold: hold, everyPage: map[string]bool{}}
 	// In one commit, or a standby's side sees no run at work in between and goes home. What it
 	// is about is what it sees now, by name: something with a lower number can be on its way.
 	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
@@ -179,8 +183,10 @@ func (r *run) nothing(ctx context.Context) (bool, error) {
 // tables overwrites what is left in the tables, and searches every file of the database until
 // no side finds any of it.
 func (r *run) tables(ctx context.Context) error {
-	began, err := r.nobodySees(ctx)
-	if err != nil {
+	if err := r.begin(ctx); err != nil {
+		return err
+	}
+	if err := r.nobodySees(ctx); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(r.Pages)
@@ -192,11 +198,15 @@ func (r *run) tables(ctx context.Context) error {
 			if try == 1 {
 				how = `(INDEX_CLEANUP ON) `
 			}
+			if r.everyPage[t.name] {
+				how = `(DISABLE_PAGE_SKIPPING) `
+				delete(r.everyPage, t.name)
+			}
 			if _, err := r.db.Exec(ctx, `VACUUM `+how+t.name); err != nil {
 				return fmt.Errorf("remains: VACUUM of %s: %w", t.name, err)
 			}
 		}
-		again, err := r.locked(ctx, began, deadline)
+		again, err := r.locked(ctx, deadline)
 		if p := (&Pending{}); errors.As(err, &p) && last != "" {
 			return pending("%s; before that: %s", p.Why, last)
 		}
@@ -218,7 +228,7 @@ func (r *run) tables(ctx context.Context) error {
 // locked is the part of tables during which nothing takes a row to another page: no VACUUM,
 // and no rewrite. The lock is in nobody's way who reads or writes, and its transaction sees
 // nothing that it would keep. again is what another VACUUM may help with.
-func (r *run) locked(ctx context.Context, began string, deadline time.Time) (again string, err error) {
+func (r *run) locked(ctx context.Context, deadline time.Time) (again string, err error) {
 	if _, err := r.hold.Exec(ctx, `BEGIN; LOCK TABLE subject, retained_copy IN SHARE UPDATE EXCLUSIVE MODE`); err != nil {
 		return "", fmt.Errorf("remains: keeping VACUUM away: %w", err)
 	}
@@ -232,7 +242,7 @@ func (r *run) locked(ctx context.Context, began string, deadline time.Time) (aga
 		r.fillers = append(r.fillers, f)
 	}
 	for _, f := range r.fillers {
-		if again, err := r.pass(ctx, f, began, deadline); err != nil || again != "" {
+		if again, err := r.pass(ctx, f, deadline); err != nil || again != "" {
 			return again, err
 		}
 	}
@@ -331,12 +341,8 @@ func some[T any](all []T) string {
 
 // nobodySees waits until no transaction is left that began before this run. One that reads
 // could still see what was erased, and VACUUM leaves those rows whole; one that has written and
-// is not done can still leave a form of a key behind, by being rolled back. It returns this
-// run's own number among the transactions, which those before it are older than.
-func (r *run) nobodySees(ctx context.Context) (now string, err error) {
-	if err := r.db.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&now); err != nil {
-		return "", err
-	}
+// is not done can still leave a form of a key behind, by being rolled back.
+func (r *run) nobodySees(ctx context.Context) error {
 	deadline := time.Now().Add(r.Readers)
 	for {
 		var who string
@@ -347,17 +353,17 @@ func (r *run) nobodySees(ctx context.Context) (now string, err error) {
 				UNION ALL SELECT format('standby %s, which reads', application_name) FROM pg_stat_replication WHERE backend_xmin IS NOT NULL AND age(backend_xmin) > age($1::text::xid8::xid)
 				UNION ALL SELECT format('replication slot %s', slot_name) FROM pg_replication_slots WHERE xmin IS NOT NULL AND age(xmin) > age($1::text::xid8::xid)
 				UNION ALL SELECT format('prepared transaction %s', gid) FROM pg_prepared_xacts WHERE age(transaction) > age($1::text::xid8::xid)
-			) x(w)`, now).Scan(&who); err != nil {
-			return "", fmt.Errorf("remains: looking for old transactions: %w", err)
+			) x(w)`, r.xid).Scan(&who); err != nil {
+			return fmt.Errorf("remains: looking for old transactions: %w", err)
 		}
 		if who == "" {
-			return now, nil
+			return nil
 		}
 		if time.Now().After(deadline) {
-			return "", pending("a transaction from before this run is still open, and can see what was erased or leave something behind: %s", who)
+			return pending("a transaction from before this run is still open, and can see what was erased or leave something behind: %s", who)
 		}
 		if err := pause(ctx, time.Second); err != nil {
-			return "", err
+			return err
 		}
 	}
 }
@@ -370,38 +376,25 @@ func (r *run) indexes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	clean, not := map[string]bool{}, []string{}
+	clean, not := []string{}, []string{}
 	for _, a := range append(there, Findings{Indexes: here}) {
-		for _, n := range a.Clean {
-			clean[n] = true
-		}
-		not = append(not, a.Not...)
+		clean, not = append(clean, a.Clean...), append(not, a.Not...)
 	}
-	for n := range clean {
-		if err := r.seen(ctx, "index", n); err != nil {
+	for _, n := range append(slices.Clone(clean), not...) {
+		if err := r.seen(ctx, "index", n, ""); err != nil {
 			return err
 		}
 	}
-	for _, n := range not {
-		delete(clean, n) // one of the same name on another side says otherwise
-		if err := r.seen(ctx, "index", n); err != nil {
-			return err
-		}
-	}
-	var known []string
-	if err := r.db.QueryRow(ctx, `SELECT coalesce(array_agg(name ORDER BY name), '{}') FROM clean_place WHERE kind = 'index'`).Scan(&known); err != nil {
+	// One of the same name on another side may say otherwise.
+	clean = slices.DeleteFunc(clean, func(n string) bool { return slices.Contains(not, n) })
+	missing, err := r.silent(ctx, "index", clean)
+	if err != nil {
 		return err
 	}
-	var missing []string
-	for _, n := range known {
-		if !clean[n] {
-			missing = append(missing, n)
-		}
-	}
 	if len(missing) > 0 {
-		return pending("the index file of a daemon can still have an erased key: %s. A daemon that serves from it says so when it is clean; where there is none any more, delete the file and run: artio-keyringd clean -forget index:<name>", some(missing))
+		return pending("the index file of a daemon can still have an erased key: %s. A daemon that serves from it says so when it is clean; where there is none any more, delete the file and run: artio-keyringd clean -forget index:<name> -by <who>", some(missing))
 	}
-	r.log.Info("every index file is clean", "run", r.id, "files", len(known))
+	r.log.Info("every index file is clean", "run", r.id, "files", len(clean))
 	return nil
 }
 
@@ -448,6 +441,21 @@ func (r *run) logs(ctx context.Context) error {
 		}
 		if time.Now().After(deadline) {
 			return pending("%d files of old log are still to go through; the next run goes on", last-at/r.logSize+1)
+		}
+	}
+	// A checkpoint leaves what a slot still needs, and whoever is behind one says only every ten
+	// seconds how far it is, unless a commit waits for it. A slot that stays behind shows below.
+	for range 60 {
+		var passed bool
+		if err := r.db.QueryRow(ctx, `SELECT coalesce(bool_and((restart_lsn - '0/0') >= $1::numeric), true) FROM pg_replication_slots WHERE restart_lsn IS NOT NULL`,
+			fmt.Sprint((last+1)*r.logSize)).Scan(&passed); err != nil {
+			return err
+		}
+		if passed {
+			break
+		}
+		if err := pause(ctx, time.Second); err != nil {
+			return err
 		}
 	}
 	// Each side's checkpoint removes what is older than the one before it on the other.
@@ -516,22 +524,27 @@ func (r *run) evidence(ctx context.Context) error {
 		// over both tables has begun since. A form of the key from before a rotation is of no use
 		// without the KEK of that time, so that one has to be gone too.
 		const covered = `(SELECT count(*) = $2 AND coalesce(min(done_run), 0) >= x.run FROM clean_pass)`
-		tag, err := tx.Exec(ctx, `
-			DELETE FROM erased_note x WHERE x.run <= $1 AND `+covered+`
-			   AND EXISTS (SELECT 1 FROM vault_kek k WHERE k.kind = x.kek)
-			   AND NOT EXISTS (SELECT 1 FROM vault_kek k WHERE k.kind = x.kek AND k.version < x.kek_version)`, r.id, len(tables))
-		if err != nil {
+		var noted []int64
+		if err := tx.QueryRow(ctx, `
+			WITH done AS (DELETE FROM erased_note x WHERE x.run <= $1 AND `+covered+`
+			   AND EXISTS (SELECT 1 FROM vault_kek k WHERE k.kind = x.kek AND k.system_id = $3)
+			   AND NOT EXISTS (SELECT 1 FROM vault_kek k WHERE k.kind = x.kek AND k.system_id = $3 AND k.version < x.kek_version) RETURNING coalesce(erasure_id, 0) AS e)
+			SELECT coalesce(array_agg(e), '{}') FROM done`, r.id, len(tables), r.system).Scan(&noted); err != nil {
 			return err
 		}
-		r.log.Info("notes done with", "run", r.id, "notes", tag.RowsAffected())
-		if tag, err = tx.Exec(ctx, `
-			UPDATE erasure_event e SET live_store_gone_at = now()
+		r.log.Info("notes done with", "run", r.id, "notes", len(noted))
+		// What an operator said counts for a person whose key was there at the time, or came
+		// later. One without a note is of an earlier release, or came with a dump that left the
+		// notes out.
+		tag, err := tx.Exec(ctx, `
+			UPDATE erasure_event e SET live_store_gone_at = now(), live_store_relied_on = `+Words("e.identities")+`
 			  FROM (SELECT id, live_store_run AS run FROM erasure_event WHERE live_store_gone_at IS NULL AND live_store_run <= $1) x
 			 WHERE e.id = x.id AND `+covered+`
 			   AND NOT EXISTS (SELECT 1 FROM erased_note n WHERE n.erasure_id = e.id)
-			   AND (e.noted OR EXISTS (SELECT 1 FROM vault_kek) AND NOT EXISTS (
-			        SELECT 1 FROM vault_kek a JOIN vault_kek b ON a.kind = b.kind AND a.version < b.version WHERE a.kind = 'operational'))`,
-			r.id, len(tables)); err != nil {
+			   AND (e.id = ANY ($4) OR EXISTS (SELECT 1 FROM vault_kek WHERE system_id = $3) AND NOT EXISTS (
+			        SELECT 1 FROM vault_kek a JOIN vault_kek b ON a.kind = b.kind AND a.version < b.version WHERE a.kind = 'operational' AND a.system_id = $3 AND b.system_id = $3))`,
+			r.id, len(tables), r.system, noted)
+		if err != nil {
 			return err
 		}
 		gone = tag.RowsAffected()
@@ -539,7 +552,13 @@ func (r *run) evidence(ctx context.Context) error {
 			r.id).Scan(&held, &waiting); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE clean_run SET ended_at = now(), outcome = 'clean', why = '' WHERE id = $1`, r.id)
+		_, err = tx.Exec(ctx, `
+			UPDATE clean_run SET ended_at = now(), outcome = 'clean', why = '', relied_on = (
+			       SELECT jsonb_agg(`+wordJSON+` ORDER BY w.id) FROM clean_word w
+			        WHERE w.what = 'elsewhere' AND w.withdrawn_at IS NULL AND w.system_id = $2
+			           OR EXISTS (SELECT 1 FROM erasure_event e, jsonb_array_elements(e.live_store_relied_on) o
+			                       WHERE e.live_store_gone_at = now() AND (o->>'id')::bigint = w.id))
+			 WHERE id = $1`, r.id, r.system)
 		return err
 	})
 	if err != nil {
@@ -589,6 +608,8 @@ type Findings struct {
 	Indexes
 	// Feeds are standbys of the standby.
 	Feeds []string `json:"feeds,omitempty"`
+	// Server is that side's own name.
+	Server string `json:"server,omitempty"`
 	// Why is what keeps that side from an answer.
 	Why string `json:"why,omitempty"`
 }

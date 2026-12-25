@@ -41,6 +41,11 @@ import (
 // mapped a half-written file would answer confidently about a subject whose
 // record was never flushed.
 func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err error) {
+	// The file has everybody's wrapped key, and a standby has no way to write down that it
+	// exists.
+	if s.Role() == RoleReadOnly {
+		return 0, fmt.Errorf("%w: build the index with the primary's DSN; a daemon that serves a standby can use the file", ErrReadOnly)
+	}
 	// Held to the end, on a session of its own: a file that is built from what the database had
 	// before an erasure, and gets its name after it, has the erased key. A run of artio-keyringd
 	// clean waits until none is being built.
@@ -53,6 +58,15 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 		return 0, fmt.Errorf("pgstore: asking whether another index is being built: %w", err)
 	}
 	if err := removeUnfinished(path); err != nil {
+		return 0, err
+	}
+	// Before there is anything of it: no run says of an erased key that it is gone until a
+	// daemon has looked into this file, or an operator says that it is deleted.
+	name, err := remains.OwnName(path + ".name")
+	if err != nil {
+		return 0, err
+	}
+	if err := s.enterIndex(ctx, name, path); err != nil {
 		return 0, err
 	}
 

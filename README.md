@@ -325,8 +325,8 @@ Operational flags worth knowing:
 - **Erased keys in Postgres's files:** an erased key is gone for every query, and its bytes stay in
   the table's files and the log until they are written over. `artio-keyringd clean` does that on all
   hosts, and records for each erasure when it was proved to be gone (ADR 0005). Run it once a day,
-  after the day's erasures, on the hosts of the primary **and of
-  every standby** at about the same time; each finds out what its part is.
+  after the day's erasures, on the hosts of the primary **and of every standby** at about the same
+  time; each finds out what its part is.
 
       artio-keyringd clean -data-dir /var/lib/postgresql/17/main \
         -local "host=/var/run/postgresql dbname=keyring" -primary-dsn-file /etc/keyring/clean-dsn
@@ -339,15 +339,20 @@ Operational flags worth knowing:
     A run that is killed leaves that file, and the server keeps no log beyond its slots' until the
     next run or a restart of the host: look for it when no run is at work;
   - a synchronous standby, a replication slot of its own for each standby, and no slot that nobody uses.
-    Name one that feeds an archive with `-elsewhere <slot>`;
+    Of one that feeds an archive say so once: `clean -local ... -elsewhere <slot> -by <who>`;
   - on each standby's host, a DSN of the primary for a login that may do one thing, over the
     address that the replication comes from:
     `GRANT EXECUTE ON FUNCTION clean_answered(bigint, int, text, text, text, pg_lsn, jsonb) TO <login>`,
     and `REVOKE TEMPORARY ON DATABASE <vault> FROM PUBLIC`.
 
-  Each daemon with `-index` has to be running: it cleans its file and says so. A standby or an index file
-  that a run has seen is asked for in each later one. When its disk is destroyed, or the file deleted,
-  say so on the primary's host: `clean -local ... -forget standby:<slot>` or `-forget index:<name>`.
+  Each daemon with `-index` has to be running: it cleans its file and says so. Every server and index file
+  that was ever seen is asked for in each later run: **after a failover the old primary, and a standby
+  that was made anew.** When the disk is destroyed or written over, or the file deleted, say so on the
+  primary's host: `clean -local ... -forget server:<name> -by <who>`, or `-forget index:<name>`; `why` has
+  the names. The evidence says that it relied on that, and on whom.
+  **At the upgrade** build each index file anew with `-build-index`, or delete it: nobody knows of one that
+  an earlier release left and no daemon opens. A vault restored from a dump asks for the servers that
+  the dump is from.
   For somebody with a retained copy the date says that no other form of the key is left; the copy stays
   until it is purged.
 - **A KEK that is not there:** at every start the daemon looks for rows under a KEK it was not

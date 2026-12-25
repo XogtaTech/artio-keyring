@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,24 +29,50 @@ type passArg struct {
 	Since  uint64  `json:"since,omitempty"`
 	Before uint32  `json:"before,omitempty"`
 	Pages  []int64 `json:"pages,omitempty"`
+	// Pages to look at as if for the first time: they had rows then that were still to go, and
+	// what those had is free space only now. The rows are the primary's, so it says which.
+	Anew []int64 `json:"anew,omitempty"`
+}
+
+// begin takes this run's place in the log and then its number among the transactions, in that
+// order: a row that a later transaction replaced is then on a page that changed after that
+// place, which the next pass looks at.
+func (r *run) begin(ctx context.Context) error {
+	if err := r.db.QueryRow(ctx, `SELECT pg_current_wal_insert_lsn()::text`).Scan(&r.place); err != nil {
+		return err
+	}
+	return r.db.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&r.xid)
 }
 
 // pass goes on with the pass over a table, or begins one, until the pass is through that covers
 // this run. again is what another VACUUM may help with.
-func (r *run) pass(ctx context.Context, f *filler, began string, deadline time.Time) (again string, err error) {
+func (r *run) pass(ctx context.Context, f *filler, deadline time.Time) (again string, err error) {
+	// What is known of these pages is known of this table's file, in this database, on this
+	// timeline and on these servers. A dump is read into another, with a log that begins lower.
+	// A standby that is new here may have what was never looked for on it. An older image of
+	// the same server has an older row here too, which is right of the pages in it.
+	tag, err := r.db.Exec(ctx, `
+		UPDATE clean_pass SET origin = $2, done_run = 0, done_lsn = '0/0', from_run = NULL, from_lsn = NULL, from_xid = NULL, next_block = 0
+		 WHERE of_table = $1 AND (origin <> $2 OR greatest(done_lsn, from_lsn) > pg_current_wal_insert_lsn())`, f.name, r.origin(f))
+	if err != nil {
+		return "", fmt.Errorf("remains: the pass over %s: %w", f.name, err)
+	}
+	if tag.RowsAffected() > 0 {
+		r.log.Info("a pass over every page, as the server, the timeline, the table's file or the standbys are others than before", "run", r.id, "table", f.name)
+	}
 	for {
 		var doneRun, fromRun, next int64
 		var since, before int64
 		// One that is under way began with a VACUUM of its own, and goes on from where it was.
 		if err := r.db.QueryRow(ctx, `
-			INSERT INTO clean_pass AS p (of_table, from_run, from_lsn, from_xid) VALUES ($1, $2, pg_current_wal_insert_lsn(), $3::text::xid8)
+			INSERT INTO clean_pass AS p (of_table, origin, from_run, from_lsn, from_xid) VALUES ($1, $5, $2, $4::text::pg_lsn, $3::text::xid8)
 			ON CONFLICT (of_table) DO UPDATE SET
 				from_run = coalesce(p.from_run, CASE WHEN p.done_run < $2 THEN $2 END),
 				from_lsn = CASE WHEN p.from_run IS NULL THEN EXCLUDED.from_lsn ELSE p.from_lsn END,
 				from_xid = CASE WHEN p.from_run IS NULL THEN EXCLUDED.from_xid ELSE p.from_xid END,
 				next_block = CASE WHEN p.from_run IS NULL THEN 0 ELSE p.next_block END
 			RETURNING done_run, coalesce(from_run, 0), (done_lsn - '0/0')::bigint, (coalesce(from_xid::text::numeric, 0) % 4294967296)::bigint, next_block`,
-			f.name, r.id, began).Scan(&doneRun, &fromRun, &since, &before, &next); err != nil {
+			f.name, r.id, r.xid, r.place, r.origin(f)).Scan(&doneRun, &fromRun, &since, &before, &next); err != nil {
 			return "", fmt.Errorf("remains: the pass over %s: %w", f.name, err)
 		}
 		if doneRun >= r.id {
@@ -57,7 +84,7 @@ func (r *run) pass(ctx context.Context, f *filler, began string, deadline time.T
 				r.log.Info("the pass over a table goes on in the next run", "run", r.id, "table", f.name, "next", next, "of", f.blocks)
 				return "", pending("the pass over %s is at page %d of %d; the next run goes on", f.name, next, f.blocks)
 			}
-			arg := passArg{Table: f.name, From: next, To: min(next+passBlocks, f.blocks), Since: uint64(since), Before: uint32(before)} // #nosec G115 -- a place in the log is not negative
+			arg := passArg{Table: f.name, From: next, To: min(next+passBlocks, f.blocks), Since: uint64(since), Before: uint32(before), Anew: r.anew} // #nosec G115 -- a place in the log is not negative
 			n, again, err := r.range_(ctx, f, arg)
 			if err != nil || again != "" {
 				return again, err
@@ -77,6 +104,7 @@ func (r *run) pass(ctx context.Context, f *filler, began string, deadline time.T
 // range_ overwrites what is in some pages' free space, on whatever side, and then looks at
 // those pages again. What comes into the others meanwhile is from after the pass began.
 func (r *run) range_(ctx context.Context, f *filler, arg passArg) (pages int, again string, err error) {
+	r.anew = nil
 	for try := 1; ; try++ {
 		if err := r.level(ctx); err != nil {
 			return pages, "", err
@@ -87,7 +115,13 @@ func (r *run) range_(ctx context.Context, f *filler, arg passArg) (pages int, ag
 			return pages, "", err
 		}
 		if len(left) > 0 {
-			return pages, fmt.Sprintf("%d pages of %s have rows that VACUUM left, as somebody was reading there: %s", len(left), f.name, some(left)), nil
+			// VACUUM does not go to a page of which it is known that everybody sees every row. On a
+			// server that was a standby, or crashed, the rows of such a page may not have the mark
+			// yet that they were committed, and look as if they never were. A VACUUM that goes
+			// everywhere puts the mark there. What it cannot do is hide a row that it left: that one
+			// says that it was replaced, or is without the mark still.
+			r.everyPage[f.name], r.anew = true, left
+			return pages, fmt.Sprintf("%d pages of %s have rows that VACUUM left, as when somebody is reading there: %s", len(left), f.name, some(left)), nil
 		}
 		for _, a := range there {
 			here = append(here, a.Dirty...)
@@ -109,9 +143,14 @@ func (r *run) range_(ctx context.Context, f *filler, arg passArg) (pages int, ag
 	}
 }
 
+// origin is what a pass over the table is of.
+func (r *run) origin(f *filler) string {
+	return strings.Join(append([]string{r.system, r.timeline, f.path}, r.servers...), " ")
+}
+
 // dirtyPages looks at a table's pages in this side's files: which have something in their free
-// space, and on which VACUUM left a row that it should have taken away. Asked again about
-// pages by their numbers, it says which still have what they had then. The files are as of a
+// space, and on which VACUUM left a row that it should have taken away. Asked again, it says
+// which still have what they had the first time. The files are as of a
 // checkpoint after the pass began. A page that has changed since is as it was then or later, and
 // what it had then is there, or was written over.
 func (s *side) dirtyPages(ctx context.Context, f *filler, arg passArg) (dirt, left []int64, err error) {
@@ -131,18 +170,26 @@ func (s *side) dirtyPages(ctx context.Context, f *filler, arg passArg) (dirt, le
 				left = append(left, b)
 			}
 			if arg.Pages != nil {
-				if still(page, s.had[b]) {
-					dirt = append(dirt, b)
-				}
-			} else if had := dirty(page, &f.table); had != nil {
-				s.had[b] = had
+				s.had[b] = still(page, s.had[b])
+			} else if had, seen := s.had[b]; seen {
+				s.had[b] = still(page, had)
+			} else {
+				s.had[b] = dirty(page, &f.table)
+			}
+			if s.had[b] != nil {
 				dirt = append(dirt, b)
 			}
 		}
 		return nil
 	}
-	if arg.Pages == nil {
-		s.had = map[int64][]remnant{}
+	// After another VACUUM the same pages are asked about again. What counts is what was there
+	// the first time, as whatever came since is from after the pass began: among it what is left
+	// of this package's own rows, half written over by others.
+	if at := fmt.Sprint(arg.Table, arg.From, arg.Since); arg.Pages == nil && s.hadOf != at {
+		s.had, s.hadOf = map[int64][]remnant{}, at
+	}
+	for _, b := range arg.Anew {
+		delete(s.had, b)
 	}
 	for _, b := range arg.Pages {
 		if err := look(b, 1); err != nil {
@@ -173,5 +220,9 @@ func withDB(ctx context.Context, local string, do func(*side) error) error {
 	if standby {
 		return errors.New("remains: this host's database is a standby; do it on the primary's host")
 	}
-	return do(&side{db: db})
+	s := &side{db: db}
+	if err := db.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&s.system); err != nil {
+		return err
+	}
+	return do(s)
 }

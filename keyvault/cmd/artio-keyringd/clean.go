@@ -39,26 +39,29 @@ func cleanCommand(args []string) error {
 	fs.DurationVar(&o.Pages, "pages-for", 2*time.Hour, "how long to go over the tables' pages; the next run goes on. The first run goes over all of them, later ones over those that changed")
 	fs.DurationVar(&o.Others, "wait-others", 5*time.Minute, "on the primary's host, how long to wait until this is at work on every standby's host")
 	fs.DurationVar(&o.Idle, "wait-run", 2*time.Hour, "on a standby's host, how long to wait for the run to begin")
-	elsewhere := fs.String("elsewhere", "", "replication slots, comma separated, that are no standby's: the log goes through them to a place of its own, such as an archive, which the evidence does not cover")
-	forget := fs.String("forget", "", "say that a place that an earlier run saw is no more, and end: standby:<slot> when that standby's disk is destroyed, index:<name> when that index file is deleted")
+	forget := fs.String("forget", "", "say that a place that had a copy is no more, and end: server:<name> when that server's disk is destroyed or made anew, index:<name> when that index file is deleted. On the primary's host, with -by; the evidence that relies on it says so")
+	elsewhere := fs.String("elsewhere", "", "say of a replication slot that it feeds a place of its own, such as an archive of the log, which the evidence then does not cover, and end. On the primary's host, with -by")
+	withdraw := fs.String("withdraw", "", "take back what was said of a slot with -elsewhere, and end. With -by")
+	by := fs.String("by", "", "who says so")
+	confirm := fs.String("confirm", "", "with -elsewhere, the slot's name once more, where a standby may be behind it")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *forget != "" && o.Local != "" {
-		kind, name, ok := strings.Cut(*forget, ":")
-		if !ok || kind != "standby" && kind != "index" {
-			return errors.New("-forget is standby:<slot> or index:<name>")
+	for what, name := range map[string]string{"forgotten": *forget, "elsewhere": *elsewhere, "withdrawn": *withdraw} {
+		if name == "" {
+			continue
 		}
-		if err := remains.Forget(context.Background(), o.Local, kind, name); err != nil {
+		if o.Local == "" {
+			return errors.New("that needs -local, the vault's database on the primary's host")
+		}
+		if what == "forgotten" && !strings.HasPrefix(name, "server:") && !strings.HasPrefix(name, "index:") {
+			return errors.New("-forget is server:<name> or index:<name>")
+		}
+		if err := remains.Say(context.Background(), o.Local, remains.Word{What: what, Name: name, By: *by, Confirm: *confirm}); err != nil {
 			return err
 		}
-		logger.Warn("from now on no run asks for it: on the operator's word it is no more", "kind", kind, "name", name)
+		logger.Warn("written down, and in the evidence that relies on it", "said", what, "of", name, "by", *by)
 		return nil
-	}
-	for _, slot := range strings.Split(*elsewhere, ",") {
-		if slot = strings.TrimSpace(slot); slot != "" {
-			o.Elsewhere = append(o.Elsewhere, slot)
-		}
 	}
 	if o.DataDir == "" || o.Local == "" || fs.NArg() > 0 {
 		return errors.New("clean needs -data-dir and -local")

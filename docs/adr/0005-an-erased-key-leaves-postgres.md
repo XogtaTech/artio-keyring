@@ -49,6 +49,12 @@ still see what was erased or be rolled back and leave a form behind, and then ru
 by a page that somebody has in use, and says nothing of it. So each page is looked at for rows that
 should have gone, and one that has any is not done.
 
+A row says in two bits whether it was committed, and these are written later, by whoever reads it. On
+a server that was a standby, or crashed, they can be missing from every row, on pages where `VACUUM`
+does not go as everybody sees all of them. Then a run asks for a `VACUUM (DISABLE_PAGE_SKIPPING)`, which
+goes to each page and sets them. It cannot hide a row that it left: that one says that it was replaced,
+or still has no such bit.
+
 A lock keeps other VACUUMs and rewrites away, so no row goes to another table file meanwhile. Pages
 that changed during the search are read again after a checkpoint, four times at most: a page that
 people write to all the time never stops changing. That hides nothing. Nothing moves what is in a
@@ -62,6 +68,17 @@ rolled back, what was there before a rotation, what an earlier release dropped. 
 free space of **both** tables wherever anything is in it, on every page that changed since the last pass,
 on whatever side. The first pass goes over all pages, and may take several runs. There is evidence
 only for erasures from before a pass that is through, over `subject` and `retained_copy` alike.
+
+"Changed since" compares places in the log. That holds for one database, one timeline, one file of the
+table and the same servers, which are written down with the pass; when any of them is another, a pass
+goes over every page. In a vault restored from a dump the log begins lower, and every page would look
+unchanged. An older image of the same server needs none: the pass in it is as old as its pages. The
+place is taken before the run's number among the transactions, so a row that is replaced in between
+is on a page that the next pass looks at.
+
+On a page that people write to, something comes into the free space all the time. What counts is what
+was there at the first look: it stays in its place or is written over, so a byte that was ever another
+one is gone for good.
 
 ### The log
 
@@ -87,8 +104,8 @@ One program is on each, and there may be more than one standby. The primary's wr
 `clean_ask`, which reaches the standby like all else. The standby's answers through `clean_answered`,
 the only thing its login may do. An answer counts for the run at work, from the same database and
 timeline, at the place in the log that was asked for or later, and from the address of the standby whose
-slot it names. That function runs with its owner's rights, so it names the schema of each table: the caller's temporary tables could stand
-in for them otherwise. A failover voids the run.
+slot it names. That function runs with its owner's rights, so it names the schema of each table: the
+caller's temporary tables could stand in for them otherwise. A failover voids the run.
 
 The program stays connected to the primary while it is at work. When it is not there, the run ends and
 says so. Ending the run before and beginning the new one is one commit, so that a standby's program
@@ -98,20 +115,47 @@ The program runs as the account that Postgres runs as, and reads the files itsel
 
 ### What keeps an erasure waiting
 
-- **A standby that has not answered,** synchronous or not. The disk of one that is away has the key. A
-  slot that is not in use is one, and so is a standby that an earlier run saw and that has no slot now,
-  until an operator says that its disk is no more: `clean -forget standby:<slot>`. A receiver without
-  a slot, and a standby of a standby, cannot be asked, and keep it waiting as well.
+- **A server that has not answered,** whatever it is now. The disk of one that is away has the key. A
+  slot that is not in use is one, and so is every server that an earlier run saw: after a failover the
+  old primary too. A receiver without a slot, and a standby of a standby, cannot be asked, and keep
+  it waiting as well.
 - **A daemon's index file** (`-index`). An erasure zeroes the record in the file that the daemon has
   mapped, which is not the one on disk once `-build-index` has put a new one there. So in each run
-  every daemon with such a file zeroes the records in the one on disk, searches it, and says so. One that
-  was seen before and says nothing keeps it waiting, until `clean -forget index:<name>`.
+  every daemon with such a file zeroes the records in the one on disk, searches it, and says so.
+  `-build-index` writes down that there is a file before it writes any of it, so one that no daemon
+  has served yet keeps it waiting as well. That needs the primary's database, so it is refused at a
+  standby's.
 - **A KEK from before a rotation is still held.** The rotation left an earlier form of the key, with
   other bytes, which that KEK opens. The daemon records at each start which versions it holds.
+- **A vault that has not said which KEKs it holds** since it is on this server. What a dump says of that is
+  of another.
 - **A pass over the tables that is not through,** or a page that somebody has in use each time.
 - **The bytes are in a live row,** of any table. Then a copy of the key is in the live store, and to say
   otherwise would be wrong. The run names table and row. Whoever wrote it had the wrapped key: find
   that out, delete the row, run again.
+
+### The name of a place
+
+A slot's name does not follow a failover, and a host's or a container's changes. So each server and
+each index file has a name made once and kept where it is: in the data directory, and beside the
+file. A copy has another one: `pg_basebackup` leaves the first out, and each says which file on the disk
+it was written to. A standby that is made anew has therefore a new name, and the one before it is
+asked for until somebody says what became of it. An image of a whole disk has the same name; two
+servers with one name keep a run waiting.
+
+### What only an operator knows
+
+That a disk was destroyed, or that a slot feeds an archive, no program finds out. An operator says so on
+the primary's host, with `-by`:
+
+- `clean -forget server:<name>` or `-forget index:<name>`: it is no more.
+- `clean -elsewhere <slot>`: it feeds something that the evidence does not cover. Refused when a standby
+  is behind the slot, or could be, unless it is said again with `-confirm <slot>`. `-withdraw <slot>` takes
+  it back.
+
+`clean_word` has who, what and when. The run names what it relied on (`clean_run.relied_on`), and so does
+each erasure (`erasure_event.live_store_relied_on`) for as long as that person's key was there at the
+time. The answer to an erasure has it already, as `operators_word`.
 
 ## What the date says, and what not
 
@@ -128,5 +172,8 @@ the copy is purged, that gets a note, and the next run removes what is left of i
   backups, images of a disk, or logs that were shipped elsewhere. Blocks of deleted files are not
   overwritten: the disk has to be encrypted.
 - A dump has the notes unless told otherwise: `pg_dump --exclude-table-data='erased_note'`.
-- A slot through which the log goes elsewhere, to an archive, is named with `-elsewhere`. The evidence
-  does not cover what is there.
+- **An index file from a release before this one** that no daemon of this release has opened, and that
+  `-build-index` has not written again, is known to nobody. Build it anew or delete it at the upgrade.
+- An old primary is known from the first run on. One that a failover left behind before that is not.
+- A daemon records its KEKs over those of another one. With several, restart all of them without the
+  old KEK before the evidence counts on that.
