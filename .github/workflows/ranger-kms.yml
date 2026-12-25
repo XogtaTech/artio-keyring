@@ -1,0 +1,53 @@
+# KEKs in a real Ranger KMS, with Kerberos and Ranger's policies
+# (make test-ranger). Apart from ci.yml because each run downloads 650 MB of
+# Apache Ranger and needs 3 GB of memory: it runs when the provider or its test
+# changes, every week, and by hand. It is not a required check.
+
+name: ranger-kms
+
+on:
+  pull_request:
+    paths:
+      - "kms/**"
+      - "deploy/testenv/kms.sh"
+      - ".github/workflows/ranger-kms.yml"
+  schedule:
+    - cron: "41 4 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ranger:
+    name: Ranger KMS (make test-ranger)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+
+      - name: make dr-up
+        run: make dr-up
+
+      - name: make test-ranger
+        run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          make test-ranger
+
+      - name: Container logs on failure
+        if: failure()
+        run: |
+          for c in $(docker ps -a --format '{{.Names}}' | grep artio); do
+            echo "== $c"; docker logs --tail 60 "$c" || true
+          done

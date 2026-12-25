@@ -4,7 +4,7 @@ PG      ?= artio-keyring-test-pg
 PGPORT  ?= 5455
 TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=disable
 
-.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms clean
+.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms test-ranger clean
 
 all: fmt vet test
 
@@ -81,5 +81,10 @@ test-linked:
 # promotes at the end.
 test-kms:
 	@deploy/testenv/kms.sh
+
+# The same with a real Ranger KMS (kms/testenv/ranger.sh: 3 GB of memory, a
+# 650 MB download). RANGER_DIR=<dir> uses one that `ranger.sh up <dir>` started.
+test-ranger:
+	@KMS=ranger-kms deploy/testenv/kms.sh
 
 clean: test-db-down dr-down

@@ -34,7 +34,7 @@ the [Artio data platform](https://github.com/xogtatech/artio).
 | Read-only vault on a standby | Implemented; see the threat model for what it can read |
 | KEK rotation | Implemented: online, resumable, approved by a merged pull request |
 | Authorised reads for engines (`POST /v1/reveal/decrypt`, `POST /v1/reveal/check`, `POST /v1/reveal/export`) | Implemented: a workload identity token and a grant (purpose, column, class, ceilings, optional rate, expiry) instead of the shared token and capability; a grant reveals at most `bulk_above` values in the clear per (sliding) window and one run at most `bulk_above` in all (default 10,000), beyond which values leave only as an HPKE-sealed export to a recipient key the grant names; failed reveals are refunded and bounded by `max_failed_rows`; ceilings, rate and run counts are kept in the vault's Postgres, shared by replicas and kept across restarts; an erasure waits for reveals in flight on its subject; a check answers whether a grant covers a request without charging it; every request audited without values |
-| KMS custody of the KEKs (`-kek-custody`) | Implemented for HashiCorp Vault Transit (tested against Vault 2.2.2) and AWS KMS (tested against an emulator, not yet against AWS): the KEK files hold ciphertext the KMS opens at start. The default is hex KEKs in owner-only files |
+| KMS custody of the KEKs (`-kek-custody`) | Implemented for HashiCorp Vault Transit (tested against Vault 2.2.2), Ranger KMS (tested against 2.9.0) and AWS KMS (tested against an emulator, not yet against AWS): the KEK files hold ciphertext the KMS opens at start. The default is hex KEKs in owner-only files |
 
 The current release is v1.6.6 ([CHANGELOG.md](CHANGELOG.md)). [ADR 0001](docs/adr/0001-artio-keyring-is-a-separate-product-from-artio-custody.md)
 records why this is a separate product from Artio Custody, and
@@ -185,6 +185,12 @@ only form of the KEKs. Then run `artio-keyringd -match-hex-keks` with the vault'
 settings and the hex files named beside the wrapped ones
 (`ARTIO_KEYRING_KEK_HEX_FILE` and so on): it opens each wrapped KEK now, compares
 it with its hex file, and exits 0 only if all of them match.
+
+For Ranger KMS, `-kek-custody ranger-kms` and the names of two 256-bit keys, with
+`RANGER_KMS_URL=https://…/kms`, `RANGER_KMS_CACERT`, `RANGER_KMS_PRINCIPAL`,
+`RANGER_KMS_KEYTAB` and `KRB5_CONFIG`. The policies each identity needs, and why
+Ranger KMS should have its master key in an HSM, are in
+[ADR 0003](docs/adr/0003-keks-are-wrapped-by-a-kms.md#ranger-kms).
 
 For AWS KMS, `-kek-custody aws-kms` and key ARNs. Credentials are the task's or
 instance's role, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY_FILE`;

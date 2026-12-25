@@ -148,8 +148,8 @@ service user on the host, which the host's controls own.
 ## KEKs in a KMS
 
 By default a KEK is hex in an owner-only file, and that file with a copy of
-the table decrypts everything offline. With `-kek-custody vault-transit` or
-`aws-kms` the file holds the KEK sealed under a data key that only the KMS can
+the table decrypts everything offline. With `-kek-custody vault-transit`,
+`ranger-kms` or `aws-kms` the file holds the KEK sealed under a data key that only the KMS can
 open, and the daemon has the KMS open it once, at start
 ([ADR 0003](adr/0003-keks-are-wrapped-by-a-kms.md)).
 
@@ -187,6 +187,11 @@ What remains:
   `allow_plaintext_backup`, whoever may read or back up the key can open the
   wrapped KEKs offline. `-wrap-kek` warns when it can see either; the daemon does
   not look.
+- **Ranger KMS keeps its master key in its own database** unless it is given an
+  HSM, under a password and a weak cipher
+  ([ADR 0003](adr/0003-keks-are-wrapped-by-a-kms.md#ranger-kms)). A copy of that
+  database is close to a copy of its keys: keep it, and its backups, away from
+  whoever can copy ours.
 - **A KEK the daemon could not check is logged, not refused.** Its sample of rows
   is bounded in time, and a version it could not sample is a `kek check: NOT
   CHECKED` warning.
@@ -199,7 +204,8 @@ What remains:
 
 Every use of a KMS key is a log line, `"msg":"key custody"`, with `op`,
 `kms_key`, `vault_id`, `kind`, `version`, `outcome` and `kms_request_id`, which
-finds the same call in Vault's audit log or CloudTrail. It is a log line and
+finds the same call in Vault's audit log or CloudTrail (Ranger KMS names no
+request: look for the principal, the key and the time). It is a log line and
 not a row because a read-only vault cannot write one, and because the KMS's own
 log is the record its operators hold.
 

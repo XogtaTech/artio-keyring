@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -66,6 +67,9 @@ func Send(c *http.Client, req *http.Request) ([]byte, *http.Response, error) {
 		if errors.As(err, &cert) || errors.As(err, &ours) {
 			return nil, nil, err
 		}
+		if strings.Contains(err.Error(), "tls: protocol version not supported") {
+			return nil, nil, fmt.Errorf("the KMS offers no TLS 1.3: enable it there, or accept TLS 1.2 with ARTIO_TLS_MIN=1.2: %w", err)
+		}
 		return nil, nil, kms.Unavailable(err)
 	}
 	defer resp.Body.Close()
@@ -98,6 +102,16 @@ func Refused(status int, said string, sent ...[]byte) error {
 		return kms.Unavailable(err)
 	}
 	return err
+}
+
+// Loopback is whether host is this machine by definition: localhost or a
+// loopback address. No name is resolved.
+func Loopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // CheckDataKey refuses a data key that is not one.

@@ -41,7 +41,7 @@ only how a KEK file is read has changed.
 This is a rule and not a description:
 
 - **Fetching** is a provider, one small package for each KMS
-  (`kms/vaulttransit`, `kms/awskms`). It authenticates, and it creates or opens
+  (`kms/vaulttransit`, `kms/rangerkms`, `kms/awskms`). It authenticates, and it creates or opens
   one data key under a named key. It knows nothing of KEKs, vaults, kinds,
   versions, rows or files.
 - **Using** is written once (`kms/wrapped`, and the daemon): the stored form,
@@ -61,7 +61,8 @@ reviewed changes.
 
 The packages are a module of their own, `artio-keyring/kms`, for Artio Custody
 to use as well. It depends on `artio-secrets` for the estate's link and proxy
-rules, which `keyvault` already had through `artio-obs`. It is tagged with a
+rules, which `keyvault` already had through `artio-obs`, and on `gokrb5` for
+Kerberos, which Artio DR and artio-etl already use: pure Go, no cgo. It is tagged with a
 release, `kms/vX.Y.Z`, before `keyvault` requires it, as `core` is.
 
 ### Alternatives
@@ -182,6 +183,7 @@ that runs it must be allowed to open as well as to create.
 | | Now | Why |
 |---|---|---|
 | HashiCorp Vault Transit | Yes | On-premises estates already run Vault for Artio. The data key is made here and encrypted by Transit: its own data-key endpoint takes no associated data, and this way a custodian's identity needs only `encrypt`. Tested against a real Vault |
+| Ranger KMS | Yes | The key server a Cloudera estate already has. [Below](#ranger-kms). Tested against a real one, 2.9.0, with Kerberos and Ranger's policies |
 | AWS KMS | Yes | `GenerateDataKey` and `Decrypt`. Tested against an emulator; the request signature against AWS's published example. **Not run against AWS itself** |
 | GCP Cloud KMS, Azure Key Vault | No | Each would be a provider. Neither is claimed until it has passed the suite against the real service |
 
@@ -191,6 +193,57 @@ SDK would add about a dozen modules to a process that holds keys, for one
 signature of some forty lines. What that gives up is IAM roles for service
 accounts (web identity) on EKS: use Pod Identity, or an instance or task role.
 
+### Ranger KMS
+
+It speaks the Hadoop KMS REST API, which does not encrypt what a caller sends. It
+generates a data key already encrypted under a named key, and decrypts one. That
+is all fetching asks for, so Ranger is an ordinary provider. The sealed data key
+is the encrypted key, its IV and the name of the key version that made it.
+
+- **It authenticates nothing.** The API takes no additional data, and the
+  encryption is AES-CTR, so a data key altered in the file opens to a wrong one
+  and not to an error. Our own seal is what refuses it, as it refuses one offered
+  for another vault, kind or version.
+- **The configured key wins.** The stored form has to name a version of the key
+  the daemon was given (`<key>@<n>`), and is refused before the KMS is asked if
+  it does not. The KMS checks the same thing.
+- **Use a 256-bit key.** A data key is as long as the key that made it, and
+  Hadoop's default is 128 bits. A shorter one is refused, saying so.
+- **After a roll-over** the KMS keeps the old versions and opens what they made.
+  `-rewrap-kek` moves a KEK to the new one.
+- **Identity is Kerberos**, by SPNEGO inside the verified TLS link, with an
+  owner-only keytab. The KMS's `simple` mode believes whatever name it is told,
+  so it is refused except for a loopback address, for tests. No delegation token
+  is asked for: a start makes one or two calls.
+- **TLS alone proves the server.** Kerberos shows the KMS who is asking. Its
+  mutual half, which would show the caller that the KMS is the `HTTP/<host>` of
+  the realm, is not checked. So the certificate and the CA in
+  `RANGER_KMS_CACERT` are the whole proof: give it the CA of the KMS and not a
+  wider bundle.
+- **TLS.** Ranger KMS offers TLS 1.2 alone unless
+  `ranger.service.https.attrib.ssl.enabled.protocols` says otherwise. Enable
+  1.3 there, or accept 1.2 with `ARTIO_TLS_MIN=1.2`.
+
+| Ranger policy on | Custodian | Primary | Read-only vault |
+|---|---|---|---|
+| the operational key | Generate EEK, Decrypt EEK | Decrypt EEK | Decrypt EEK |
+| the restricted key | Generate EEK, Decrypt EEK | Decrypt EEK | none |
+
+A custodian needs Decrypt EEK as well, because generating returns only the
+encrypted key. So here a custodian can also open what they wrap, which they
+cannot in Vault. Nobody else needs these keys: in particular not the
+administrators that Ranger's default policy for all keys names.
+
+**What Ranger KMS keeps its own keys under decides what this is worth.** By
+default its master key is a row in its database (`ranger_masterkey`), under a
+password kept on the KMS host, by `PBEWithMD5AndDES` as 2.9.0 installs it. That is
+a weak lock. Treat a copy of that database as a copy of the keys: with it, a
+wrapped KEK and a copy of our table, everything opens offline again. It is still
+two systems and two sets of administrators rather than one file. With the master
+key in an HSM (Luna, KeySecure) or a cloud's key service, a copy of the database
+opens nothing; the keys themselves are still used in the KMS's memory. For card
+data, ask for that.
+
 ### Reaching an HSM
 
 There is no PKCS#11 in the daemon, and this does not claim an HSM on its own.
@@ -198,6 +251,8 @@ The key is in hardware when the KMS keeps it there:
 
 - AWS KMS keeps its keys in HSMs, and its external key store (XKS) uses a key
   held in the customer's own HSM or key manager, outside AWS.
+- Ranger KMS can keep its master key in a Luna or KeySecure HSM. The keys under
+  it are used in the KMS's memory.
 - Vault Enterprise can seal itself with an HSM over PKCS#11, which protects
   Transit's keys where they are stored; in use they are in Vault's memory. Its
   managed keys delegate to an HSM. That key type has not been tested here.
@@ -211,7 +266,7 @@ The key is in hardware when the KMS keeps it there:
 | A read-only vault | open | none |
 
 To create is `encrypt` in Transit and `kms:GenerateDataKey` in AWS; to open is
-`decrypt` and `kms:Decrypt`.
+`decrypt` and `kms:Decrypt`. [Ranger](#ranger-kms) differs.
 
 `-wrap-kek` is a mode of `artio-keyringd`, as `-migrate` and `-build-index` are,
 so there is one implementation, and it uses no database. The KMS enforces the
