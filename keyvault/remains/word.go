@@ -29,7 +29,7 @@ func Words(identities string) string {
 	                >= (SELECT min(created_at) FROM subject WHERE subject_id = ANY (` + identities + `)), true))`
 }
 
-const wordJSON = `jsonb_build_object('id', w.id, 'said', w.what, 'of', w.name, 'about', w.about, 'confirmed', w.confirmed, 'by', w.said_by, 'as', w.os_user, 'at', w.said_at)`
+const wordJSON = `jsonb_build_object('id', w.id, 'said', w.what, 'of', w.name, 'about', w.about, 'confirmed', w.confirmed, 'by', w.said_by, 'as', w.os_user, 'at', w.said_at, 'withdrawn_at', w.withdrawn_at, 'withdrawn_by', w.withdrawn_by)`
 
 // Say writes it down, on the primary's host.
 func Say(ctx context.Context, local string, w Word) error {

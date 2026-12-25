@@ -2,6 +2,8 @@ package pgstore
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -96,5 +98,28 @@ func TestAnUnbuiltIndexPathStillStarts(t *testing.T) {
 	}
 	if _, _, found, _ := s.index.Lookup("customer:1"); !found {
 		t.Error("the subject is not answerable with no file built")
+	}
+}
+
+// Whoever builds an index file says so before there is any of it, so that no run calls an
+// erased key gone that is still in there. A standby cannot write that down.
+func TestABuiltIndexIsKnown(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "resolve.idx")
+	if _, err := s.BuildIndex(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	var known int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM clean_place WHERE kind = 'index' AND name = $1`, indexName(path)).Scan(&known); err != nil || known != 1 {
+		t.Errorf("it is written down %d times, %v", known, err)
+	}
+	s.role = RoleReadOnly
+	other := filepath.Join(t.TempDir(), "resolve.idx")
+	if _, err := s.BuildIndex(ctx, other); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("at a standby: %v", err)
+	}
+	if _, err := os.Stat(other); !os.IsNotExist(err) {
+		t.Errorf("there is a file all the same: %v", err)
 	}
 }

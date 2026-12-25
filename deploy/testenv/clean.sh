@@ -147,16 +147,22 @@ case_purge() {
 case_load() {
   say "while people are added and changed all the time"
   cat >"$W/load.sql" <<'X'
-\set i random(1, 2000000000)
-\set j random(0, 19999)
-INSERT INTO subject (subject_id, canonical_id, key_id, dek_ct, dek_version) VALUES ('load:' || :i, 'load:' || :i, 'k', substr(sha256(:i::text::bytea) || sha256('b'), 1, 60), 1) ON CONFLICT DO NOTHING;
+\set j random(100000, 199999)
+SELECT dek_ct FROM subject WHERE subject_id = 'customer:' || lpad(:j::text, 6, '0');
 UPDATE subject SET key_id = key_id WHERE subject_id = 'customer:' || lpad(:j::text, 6, '0');
 X
-  docker cp -q "$W/load.sql" "$PRIMARY:/tmp/load.sql"; remember subject "$(some 300 301 14000)"; erase 300 301 14000; sees
-  docker exec "$PRIMARY" pgbench -U postgres -n -f /tmp/load.sql -c 4 -T 600 "$DB" >/dev/null 2>&1 & local load=$! rc=0
+  cat >"$W/add.sql" <<'X'
+\set i random(1, 2000000000)
+INSERT INTO subject (subject_id, canonical_id, key_id, dek_ct, dek_version) VALUES ('load:' || :i, 'load:' || :i, 'k', substr(sha256(:i::text::bytea) || sha256('b'), 1, 60), 1) ON CONFLICT DO NOTHING;
+X
+  # Something in the free space of most pages, some without any row, and little room in many.
+  people 100000 150000; people 150000 200000; q "UPDATE subject SET dek_version = dek_version"; q "VACUUM subject"; q "UPDATE subject SET dek_version = dek_version WHERE hashtext(subject_id) % 7 = 0"
+  docker cp -q "$W/load.sql" "$PRIMARY:/tmp/load.sql"; docker cp -q "$W/add.sql" "$PRIMARY:/tmp/add.sql"; remember subject "$(some 300 301 14000)"; erase 300 301 14000; sees
+  docker exec "$PRIMARY" pgbench -U postgres -n -f /tmp/load.sql@99 -f /tmp/add.sql@1 -c 8 -j 4 -T 600 "$DB" >/dev/null 2>&1 & local load=$! rc=0
   sleep 1; clean || rc=$?; docker exec "$PRIMARY" pkill pgbench || true; wait $load 2>/dev/null || true
   [ $rc = 0 ] || die "under load: $(why)"
-  echo "   pages that changed during a search: $(grep -o '"changed_meanwhile":[0-9]*' "$W/primary.log" | cut -d: -f2 | tr '\n' ' ')"; clear_of "after"; gone "under load"; q "DELETE FROM subject WHERE subject_id LIKE 'load:%'"; }
+  echo "   pages that changed during a search: $(grep -o '"changed_meanwhile":[0-9]*' "$W/primary.log" | cut -d: -f2 | tr '\n' ' ')"; clear_of "after"; gone "under load"
+  q "DELETE FROM dataset_sighting WHERE subject_id BETWEEN 'customer:100000' AND 'customer:199999'"; q "DELETE FROM subject WHERE subject_id LIKE 'load:%' OR subject_id BETWEEN 'customer:100000' AND 'customer:199999'"; }
 
 case_late() {
   say "two erasures at once: the one with the lower note comes only during the run"
@@ -414,9 +420,11 @@ case_restored() { # the last one: it makes a new pair
   start -kek-version $KEK_VERSION; erase 22250; sees
   pends "the old servers" "of the database that this one was restored from"; waits 22250
   for n in $(q "SELECT kind || ':' || name FROM clean_place WHERE system_id <> (SELECT system_identifier::text FROM pg_control_system())"); do forget "$n"; done
-  # What the dump says of KEKs is of the vault that was.
-  q "UPDATE vault_kek SET system_id = '1'"; pends "no word of the KEKs here" "has not said which it holds"; waits 22250; stop; start -kek-version $KEK_VERSION
-  cleans "after a restore"; clear_of "after a restore"; gone "after a restore"; relied 22250 '"forgotten"'; }
+  # Nothing between this and the form: a run that ends pending has had VACUUM touch the page.
+  cleans "after a restore"; clear_of "after a restore"; gone "after a restore"; relied 22250 '"forgotten"'
+  # What a dump says of KEKs is of the vault that was.
+  q "UPDATE vault_kek SET system_id = '1'"; remember subject "$(some 22251)"; erase 22251; pends "no word of the KEKs here" "has not said which it holds"; waits 22251
+  stop; start -kek-version $KEK_VERSION; cleans "the KEKs said"; clear_of "the KEKs said"; gone "the KEKs said"; }
 
 for c in ${CASES:-$ALL}; do "case_$c"; done
 stop
