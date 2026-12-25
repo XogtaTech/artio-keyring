@@ -46,10 +46,20 @@ operator, sets for the machine or the pod: `AWS_CONTAINER_*` (ECS, EKS Pod Ident
 workload identity, which are taken together and only when `kms.env` names no Azure
 identity, and `ARTIO_TLS_MIN`.
 
+**Where the KMS is belongs to what the approver signed**, and is in the seal of each
+wrapped key: the KMS, its key, the address (in AWS the region, the account and the
+endpoint; in Google Cloud the endpoint and the key ring; in Azure the vault) and the
+certificates of the CA file. Another way to write the same address changes nothing, and
+neither does a renewed credential. Another endpoint or CA file is a move, which needs the
+approver ([ADR 0004](adr/0004-a-vault-moves-between-kmss-with-approval.md)). The clouds'
+certificates come from public CAs and change often, so leave the CA variables unset there
+unless a proxy of your own answers in the KMS's place.
+
 **The platform's identity is one for the machine, whichever `kms.env` asks for it.** So:
 
 - A custodian's directory without a credential of its own is the vault's identity once it
-  is on the vault host, and nothing is kept apart. Give the custodian and the approver a
+  is on the vault host, and nothing is kept apart. `key-set` warns when the two are the
+  same login. Give the custodian and the approver a
   credential each.
 - In a move between two accounts, projects or tenants of one cloud, both sides that name
   no credential log in as the same identity. That is right when the other side's key

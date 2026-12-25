@@ -30,6 +30,8 @@ type Command struct {
 	Plain func(ctx context.Context) (vault string, keys Keys, err error)
 	// New makes a key of a kind.
 	New func(kind string) ([]byte, error)
+	// Needed asks the vault's database whether a row still needs a key.
+	Needed func(ctx context.Context, n Key, key []byte) (bool, error)
 	// Flags adds the program's own, and Before runs once they are read.
 	Flags  func(*flag.FlagSet)
 	Before func() error
@@ -56,9 +58,7 @@ On the vault host, with -base:
   add               prepare one new key each of -kind, a rotation
   rewrap            prepare every key wrapped again, by the KMS keys' current versions
   remove            prepare the sets without each -key, <kind>.<version>, that no row needs
-  identity          prepare a renewed -identity
-  derive            write a set of each -kind to -out for a site that only reads, whose
-                    own -identity opens it
+  identity          prepare a renewed -identity, for the previous KMS with -previous
   activate          put -prepared in use
   tidy              remove what changes left behind
   check             open every key, through the previous KMS as well
@@ -85,7 +85,7 @@ func (c Command) Run(ctx context.Context, args []string) error {
 		prepared     = fs.String("prepared", "", "the directory a command printed")
 		previousCust = fs.String("previous-custodian", "", "the previous KMS's identity that may wrap, a directory")
 		valid        = fs.Duration("valid", 24*time.Hour, "how long an approval may be used")
-		out          = fs.String("out", "", "the new directory of a derived set")
+		ofPrevious   = fs.Bool("previous", false, "with identity: the one for the previous KMS")
 		kinds        []string
 		remove       []Key
 	)
@@ -190,22 +190,17 @@ func (c Command) Run(ctx context.Context, args []string) error {
 		if len(remove) == 0 {
 			return errors.New("-key is needed")
 		}
-		return prepare(PrepareRemove(ctx, c.Log, *base, remove))
-	case "derive":
-		if len(kinds) == 0 || *out == "" {
-			return errors.New("-kind and -out are needed")
-		}
-		return Derive(ctx, c.Log, *base, to.Identity, *out, kinds)
+		return prepare(PrepareRemove(ctx, c.Log, *base, remove, c.Needed))
 	case "identity":
-		return prepare(PrepareIdentity(ctx, c.Log, *base, to.Identity))
+		return prepare(PrepareIdentity(ctx, c.Log, *base, to.Identity, *ofPrevious))
 	case "activate":
 		return Activate(*base, *prepared)
 	case "tidy":
-		return Tidy(*base)
+		return Tidy(c.Log, *base)
 	case "check":
 		return Check(ctx, c.Log, *base, c.Stdout)
 	case "status":
-		return Status(*base, c.Stdout)
+		return Status(c.Log, *base, c.Stdout)
 	case "digest":
 		d, err := Digest(*base)
 		if err == nil {
@@ -246,6 +241,9 @@ func (c Command) approver(ctx context.Context, what string, to Target, keyFile, 
 			return err
 		}
 		if err := writeFile(keyFile, []byte(form+"\n")); err != nil {
+			return err
+		}
+		if err := syncDir(filepath.Dir(keyFile)); err != nil {
 			return err
 		}
 		return c.pin(approver)
@@ -338,7 +336,7 @@ func OpenCurrent(ctx context.Context, log *slog.Logger, dir string, kinds ...str
 	}
 	if kept, err := s.keepsPrevious(pins); err != nil {
 		log.Warn("the previous KMS", "error", err.Error())
-	} else if kept && !s.Derived {
+	} else if kept {
 		if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "previous", metaFile)); err != nil {
 			log.Warn("the previous KMS was not retired and its key set is not here; no key can be rotated until it is restored or retired", "error", err.Error())
 		}
@@ -362,6 +360,7 @@ func Check(ctx context.Context, log *slog.Logger, base string, out io.Writer) er
 	}
 	defer keys.Clear()
 	fmt.Fprintf(out, "current: %s opens %s; its approver is %s\n", cur.KMS, strings.Join(keys.names(), " "), Fingerprint(pins.Approver))
+	cur.sayCA("current", log, out)
 	kept, err := cur.keepsPrevious(pins)
 	switch {
 	case err != nil:
@@ -376,22 +375,47 @@ func Check(ctx context.Context, log *slog.Logger, base string, out io.Writer) er
 				"Retire it if it is to go (approver %s)\n", err, Fingerprint(pins.Previous))
 		} else {
 			fmt.Fprintf(out, "previous: opens the same keys; its approver is %s\n", Fingerprint(pins.Previous))
+			if prev, err := Load(filepath.Join(base, link, "previous")); err == nil {
+				prev.sayCA("previous", log, out)
+			}
 		}
 	}
 	return nil
 }
 
+// caWarning is how long before a KMS's CA ends that check and status say so. The vault
+// runs on after it and cannot start, and another CA needs the approver.
+const caWarning = 90 * 24 * time.Hour
+
+func (s *Set) sayCA(what string, log *slog.Logger, out io.Writer) {
+	for _, kind := range slices.Sorted(maps.Keys(s.Meta.Keys)) {
+		k, err := s.keeper(identityFor(filepath.Join(s.Dir, identityDir), kind), log)
+		if err != nil {
+			fmt.Fprintf(out, "%s: WARNING, the settings of its KMS: %v\n", what, err)
+			return
+		}
+		_, until, err := s.where(k.Provider, s.Meta.Keys[kind])
+		if err == nil && !until.IsZero() && time.Until(until) < caWarning {
+			fmt.Fprintf(out, "%s: WARNING, the last CA certificate that its KMS is verified with ends on %s. After that the vault cannot start. "+
+				"Move to the same KMS with a CA file that has the next one as well, which its approver signs\n", what, until.Format(time.DateOnly))
+			return
+		}
+	}
+}
+
 // Status says what is on disk.
-func Status(base string, out io.Writer) error {
+func Status(log *slog.Logger, base string, out io.Writer) error {
 	a, err := LoadActive(base)
 	if a == nil || a.Current == nil {
 		return err
 	}
-	pins, serr := a.Current.said()
+	said, serr := a.Current.said()
 	if serr != nil {
 		return serr
 	}
+	pins := said.Pins
 	fmt.Fprintf(out, "vault %s on %s, approver %s\n", a.Current.Vault, a.Current.KMS, Fingerprint(pins.Approver))
+	a.Current.sayCA("current", log, out)
 	kept, kerr := a.Current.keepsPrevious(pins)
 	switch {
 	case kerr != nil:
@@ -404,6 +428,7 @@ func Status(base string, out io.Writer) error {
 		fmt.Fprintln(out, "previous: WARNING, not retired and its key set is not here")
 	default:
 		fmt.Fprintf(out, "previous: %s, kept; approver %s\n", a.Previous.KMS, Fingerprint(pins.Previous))
+		a.Previous.sayCA("previous", log, out)
 	}
 	return nil
 }
@@ -414,10 +439,5 @@ func Digest(base string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	d, err := a.Current.digest()
-	if err != nil || a.Previous == nil {
-		return d, err
-	}
-	p, err := a.Previous.digest()
-	return d + "-" + p, err
+	return a.digest()
 }

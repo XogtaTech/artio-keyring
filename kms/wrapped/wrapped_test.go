@@ -25,6 +25,8 @@ var (
 	op1 = Binding{VaultID: vaultA, Kind: "operational", Version: 1}
 	ctx = context.Background()
 
+	places = map[string]string{"operational": "place1", "restricted": "place2"}
+
 	pins = Pins{Approver: pin(1), Previous: pin(2), Move: "m1"}
 )
 
@@ -37,7 +39,7 @@ func keeper(t *testing.T) (*Keeper, *kmstest.Memory, *bytes.Buffer) {
 	t.Cleanup(func() { waits, try = was, wasTry })
 	m, log := &kmstest.Memory{}, &bytes.Buffer{}
 	return &Keeper{Provider: m, Name: "memory", Log: slog.New(slog.NewTextHandler(log, nil)),
-		Keys: map[string]string{"operational": "key/one", "restricted": "key/two"}}, m, log
+		Keys: map[string]string{"operational": "key/one", "restricted": "key/two"}, Places: places}, m, log
 }
 
 func wrap(t *testing.T, k *Keeper, b Binding) string {
@@ -52,8 +54,8 @@ func wrap(t *testing.T, k *Keeper, b Binding) string {
 // relabel gives a stored key the fields in the clear of another binding, as
 // someone swapping two files would.
 func relabel(form string, to Binding) string {
-	f := strings.SplitN(form, ".", 9)
-	return strings.Join([]string{Prefix, to.Kind, strconv.Itoa(to.Version), to.VaultID, f[4], f[5], f[6], f[7], f[8]}, ".")
+	f := strings.SplitN(form, ".", 10)
+	return strings.Join([]string{Prefix, to.Kind, strconv.Itoa(to.Version), to.VaultID, f[4], f[5], f[6], f[7], f[8], f[9]}, ".")
 }
 
 func TestRoundTrip(t *testing.T) {
@@ -83,6 +85,7 @@ func TestSwappedKeysAreRefused(t *testing.T) {
 		k, m, _ := keeper(t)
 		m.IgnoresAAD = ignores
 		k.Keys["restricted"] = k.Keys["operational"] // the worst case: one KMS key for both
+		k.Places = map[string]string{"operational": "place1", "restricted": "place1"}
 		form := wrap(t, k, op1)
 		for what, as := range map[string]Binding{
 			"another vault":   {VaultID: vaultB, Kind: "operational", Version: 1},
@@ -101,8 +104,8 @@ func TestSwappedKeysAreRefused(t *testing.T) {
 			}
 		}
 		// The sealed key of one file with the data key of another.
-		a, b := strings.SplitN(form, ".", 9), strings.SplitN(wrap(t, k, op1), ".", 9)
-		a[8] = b[8]
+		a, b := strings.SplitN(form, ".", 10), strings.SplitN(wrap(t, k, op1), ".", 10)
+		a[9] = b[9]
 		if _, err := k.Open(ctx, op1, strings.Join(a, ".")); !errors.Is(err, ErrBinding) {
 			t.Errorf("mixed: err = %v, want ErrBinding", err)
 		}
@@ -233,14 +236,14 @@ func TestPinsAreHeld(t *testing.T) {
 		t.Fatalf("%v, pins %v", err, k.Pins())
 	}
 	edit := func(field int, to string) string {
-		f := strings.SplitN(form, ".", 9)
+		f := strings.SplitN(form, ".", 10)
 		f[field] = to
 		return strings.Join(f, ".")
 	}
-	fresh := func() *Keeper { return &Keeper{Provider: m, Name: "memory", Log: k.Log, Keys: k.Keys} }
+	fresh := func() *Keeper { return &Keeper{Provider: m, Name: "memory", Log: k.Log, Keys: k.Keys, Places: places} }
 	for what, f := range map[string]string{
-		"another approver": edit(4, pin(9)), "no approver": edit(4, ""), "another previous": edit(5, pin(9)),
-		"the previous dropped": edit(5, ""), "another move": edit(6, "m2"), "the move dropped": edit(6, ""), "the unpinned form": "artio-wrapped-key-v1.operational.1." + vaultA + ".x.y",
+		"another approver": edit(4, pin(9)), "no approver": edit(4, ""), "another place": edit(5, "place9"), "no place": edit(5, ""), "another previous": edit(6, pin(9)),
+		"the previous dropped": edit(6, ""), "another move": edit(7, "m2"), "the move dropped": edit(7, ""), "the unpinned form": "artio-wrapped-key-v1.operational.1." + vaultA + ".x.y",
 	} {
 		if _, err := fresh().Open(ctx, op1, f); err == nil {
 			t.Errorf("%s: opened", what)
@@ -289,5 +292,19 @@ func TestPinsAreHeld(t *testing.T) {
 		t.Error("the same form")
 	} else if _, err := r.Open(ctx, op1, again); err != nil || r.Pins() != pins {
 		t.Errorf("wrapped again: %v, pins %v", err, r.Pins())
+	}
+}
+
+// Settings that name another place do not open a key, and that place is not asked.
+func TestAnotherPlaceIsNotAsked(t *testing.T) {
+	k, m, _ := keeper(t)
+	form := wrap(t, k, op1)
+	k.Places = map[string]string{"operational": "relay"}
+	m.Requests = 0
+	if _, err := k.Open(ctx, op1, form); !errors.Is(err, ErrPlace) {
+		t.Errorf("err = %v, want ErrPlace", err)
+	}
+	if m.Requests != 0 {
+		t.Error("it was asked")
 	}
 }

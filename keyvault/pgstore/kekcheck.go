@@ -193,3 +193,17 @@ func (s *Store) checkKEK(ctx context.Context, limit time.Duration, set *subjectk
 	c.Sampled = err == nil
 	return c, err
 }
+
+// RowsUnderKEK is whether any row is recorded under a version of a KEK. While one is,
+// that KEK is the only thing that opens it.
+func RowsUnderKEK(ctx context.Context, pool *pgxpool.Pool, kind string, version int) (bool, error) {
+	q := `SELECT EXISTS (SELECT 1 FROM subject WHERE dek_version = $1 AND dek_ct IS NOT NULL)`
+	if kind == "restricted" {
+		q = `SELECT EXISTS (SELECT 1 FROM retained_copy WHERE dek_version = $1)`
+	}
+	var any bool
+	if err := pool.QueryRow(ctx, q, version).Scan(&any); err != nil {
+		return true, fmt.Errorf("asking for rows under the %s KEK version %d: %w", kind, version, err)
+	}
+	return any, nil
+}

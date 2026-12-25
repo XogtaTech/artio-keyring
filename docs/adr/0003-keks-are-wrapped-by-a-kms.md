@@ -28,7 +28,7 @@ as they were. [ADR 0004](0004-a-vault-moves-between-kmss-with-approval.md) is ab
 a set changes. A file holds one line:
 
 ```
-artio-wrapped-key-v2.<kind>.<version>.<vault id>.<approver>.<previous approver>.<move>.<sealed KEK>.<sealed data key>
+artio-wrapped-key-v2.<kind>.<version>.<vault id>.<approver>.<place>.<previous approver>.<move>.<sealed KEK>.<sealed data key>
 ```
 
 The KMS makes a 32-byte data key. The KEK is sealed here under that data key,
@@ -89,8 +89,9 @@ passed to the KMS where it takes additional data (`associated_data` in Transit,
 the encryption context entry `artio-context` in AWS, which CloudTrail logs).
 That is a second lock, and no argument here rests on it.
 
-The KMS key's name is in the set's `set.json`. Whoever can write there can name a KMS
-key and an identity of their own, and still has no KEK that opens the rows.
+The KMS key's name is in the set's `set.json`, and its address and CA in the settings of
+the identity. A digest of all three is part of the seal, so a KEK does not open through
+settings that name another place, which is not asked either.
 
 This says a file is intact and what it was wrapped as, not that it holds the
 right KEK. So the daemon also tries each KEK on up to five rows recorded under
@@ -310,8 +311,8 @@ its public half and needs no right to wrap: see
 3. `key-set init` wraps every KEK in use, prior ones included, at the version it has now,
    and opens each again with the vault's identity.
 4. Start the daemon with `-kek-set` and without the variables of the hex files. The log
-   has a `kek check` line for each kind and version. For each read-only vault,
-   `key-set derive` a set of its own.
+   has a `kek check` line for each kind and version. Give each read-only
+   vault a set of its own, without the restricted KEK and with its own identity.
 5. Copy the active set somewhere else as well. Without it the KMS opens nothing, and once
    the hex is gone it is the only form of the KEKs.
 6. Run `artio-keyringd -match-hex-keks` with `-kek-set` and the hex files' variables. When

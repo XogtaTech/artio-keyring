@@ -213,15 +213,16 @@ func keySetCommand(ctx context.Context, args []string) error {
 			_, err := rand.Read(k)
 			return k, err
 		},
-		Plain: func(ctx context.Context) (string, set.Keys, error) {
-			dsn, err := secretString(processEnv{}, DSNEnv)
+		Needed: func(ctx context.Context, n set.Key, _ []byte) (bool, error) {
+			db, err := vaultDatabase(ctx)
 			if err != nil {
-				return "", nil, err
+				return true, err
 			}
-			if dsn == "" {
-				return "", nil, fmt.Errorf("%s%s is required: every wrapped KEK is bound to its vault, which the database names", DSNEnv, secretenv.FileSuffix)
-			}
-			db, err := openDatabase(ctx, dsn)
+			defer db.pool.Close()
+			return pgstore.RowsUnderKEK(ctx, db.pool, n.Kind, n.Version)
+		},
+		Plain: func(ctx context.Context) (string, set.Keys, error) {
+			db, err := vaultDatabase(ctx)
 			if err != nil {
 				return "", nil, err
 			}
@@ -237,6 +238,19 @@ func keySetCommand(ctx context.Context, args []string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*wrapped.StartTimeout)
 	defer cancel()
 	return c.Run(ctx, args)
+}
+
+// vaultDatabase is this vault's, for a command that asks it something: which vault it is,
+// or what its rows need.
+func vaultDatabase(ctx context.Context) (*database, error) {
+	dsn, err := secretString(processEnv{}, DSNEnv)
+	if err != nil {
+		return nil, err
+	}
+	if dsn == "" {
+		return nil, fmt.Errorf("%s%s is required: this asks the vault's database", DSNEnv, secretenv.FileSuffix)
+	}
+	return openDatabase(ctx, dsn)
 }
 
 // decodeKEK decodes a hex KEK.

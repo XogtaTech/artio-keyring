@@ -240,14 +240,14 @@ servers and not yet against the real services. HashiCorp Vault takes
   memory. Use it, and not a restart, when the database fails over.
 - **Losing the KMS key loses the vault.** Nothing else opens the KEKs, so
   protect the key from deletion and back up Vault as you would the database.
-- **A read-only vault** has a set of its own with the operational KEK alone, made on the
-  primary's host with `key-set derive -kind operational -identity …`, and made again
-  after a rotation or a move.
+- **A read-only vault** has a set of its own: a copy of `active/current` without the
+  `restricted.*` files and with its own `identity`. No command makes one yet, and it has
+  to be made again after a rotation or a move.
 - **When the KMS key rolls over**, wrapped KEKs still open. `key-set rewrap` wraps them
   again under the new version.
 - **A KEK rotation** is as before, except that `key-set add -kind operational -custodian …`
   makes the new KEK, which is never on a disk in the clear, and `key-set remove
-  -key operational.1` takes the old one out at the end. Under a previous KMS that is
+  -key operational.1` takes the old one out at the end, once no row is under it. Under a previous KMS that is
   kept both are done in its set too, or neither is.
 
 The operator CLI `artio-keyring` reads `ARTIO_KEYRING_URI`, and reads

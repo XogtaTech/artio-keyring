@@ -2,6 +2,7 @@ package set
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -89,4 +90,25 @@ func (s settings) Secret(name string) (string, error) {
 		return "", fmt.Errorf("%s_FILE: %w", name, err)
 	}
 	return strings.TrimSpace(string(b)), nil
+}
+
+// sameLogin is whether two identities are one to the KMS: the same settings, and the
+// same credentials in the files they name or, where neither names any, the machine's.
+func sameLogin(a, b string) bool {
+	of := func(dir string) (settings, error) {
+		s, err := readSettings(dir)
+		for name, v := range s {
+			if strings.HasPrefix(v, dir+string(filepath.Separator)) {
+				raw, err := os.ReadFile(v) // #nosec G304 -- a file of that identity
+				if err != nil {
+					return nil, err
+				}
+				s[name] = string(raw)
+			}
+		}
+		return s, err
+	}
+	x, err1 := of(a)
+	y, err2 := of(b)
+	return err1 == nil && err2 == nil && maps.Equal(x, y)
 }

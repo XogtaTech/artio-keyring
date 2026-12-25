@@ -146,8 +146,13 @@ func TestWrappedByEachCloud(t *testing.T) {
 	for name, p := range clouds(t) {
 		t.Run(name, func(t *testing.T) {
 			var log bytes.Buffer
+			at, err := p.Where(p.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at.Address = base64.RawURLEncoding.EncodeToString([]byte(at.Address)) // a digest, in package set
 			spy := &spy{Provider: p.Provider}
-			k := &wrapped.Keeper{Provider: spy, Name: name, Keys: map[string]string{b.Kind: p.key},
+			k := &wrapped.Keeper{Provider: spy, Name: name, Keys: map[string]string{b.Kind: p.key}, Places: map[string]string{b.Kind: at.Address},
 				Log: slog.New(slog.NewJSONHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug}))}
 			said := func(err error) {
 				if err != nil {
@@ -184,6 +189,14 @@ func TestWrappedByEachCloud(t *testing.T) {
 				if !errors.Is(err, wrapped.ErrBinding) {
 					t.Errorf("as another key: %v", err)
 				}
+			}
+			// Settings for another place: refused before anything is asked there.
+			p.asked()
+			k.Places = map[string]string{b.Kind: "elsewhere"}
+			_, err = k.Open(t.Context(), b, form)
+			said(err)
+			if got := p.asked(); !errors.Is(err, wrapped.ErrPlace) || len(got) != 0 {
+				t.Errorf("at another place: %v, and it was asked %q", err, got)
 			}
 			k.Close(t.Context())
 			for _, s := range append(p.secrets(), string(secret), string(spy.made)) {

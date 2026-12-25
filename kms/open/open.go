@@ -4,7 +4,6 @@ package open
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 
@@ -46,15 +45,3 @@ func New(name string, settings kms.Settings) (kms.Provider, error) {
 	}
 	return p, nil
 }
-
-// Environment is a process's own environment as Settings, for one that has a
-// single KMS. secret is how it reads a credential.
-type Environment struct {
-	SecretFrom func(name string) (string, error)
-}
-
-// Get implements kms.Settings.
-func (Environment) Get(name string) string { return os.Getenv(name) }
-
-// Secret implements kms.Settings.
-func (e Environment) Secret(name string) (string, error) { return e.SecretFrom(name) }

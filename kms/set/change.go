@@ -3,7 +3,6 @@ package set
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -98,6 +97,11 @@ func (s *state) live() wrapped.Pins {
 // Init makes a vault's first set, of keys that were kept elsewhere until now. There is
 // no KMS yet whose approver could be asked: whoever runs it has the keys in the clear.
 func Init(ctx context.Context, log *slog.Logger, base, vault string, keys Keys, to Target) (dir string, err error) {
+	unlock, err := lock(base)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	if _, err := os.Lstat(filepath.Join(base, link)); !errors.Is(err, fs.ErrNotExist) {
 		return "", fmt.Errorf("%s has a key set already", base)
 	}
@@ -109,7 +113,7 @@ func Init(ctx context.Context, log *slog.Logger, base, vault string, keys Keys, 
 	if err != nil {
 		return "", err
 	}
-	return proved(ctx, log, base, d, nil, nil, keys)
+	return proved(ctx, log, base, nothingYet, d, nil, keys)
 }
 
 // wrapAll wraps keys for a target, with its custodian.
@@ -130,6 +134,22 @@ func wrapAll(ctx context.Context, log *slog.Logger, vault string, keys Keys, to 
 		return nil, fmt.Errorf("the custodian: %w", err)
 	}
 	defer k.Close(ctx)
+	// The custodian has to go where the vault's identity goes, which is what an approver
+	// signed for: what it asks for passes through there in the clear.
+	for kind := range to.Keys {
+		id, err := d.keeper(identityFor(to.Identity, kind), log)
+		if err != nil {
+			return nil, fmt.Errorf("the identity for %s: %w", kind, err)
+		}
+		if id.Places[kind] != k.Places[kind] {
+			return nil, fmt.Errorf("the custodian's settings name another place for the %s key than the vault's identity: %w", kind, wrapped.ErrPlace)
+		}
+		// As with a machine's own identity, which is one for all. It works, and there is
+		// no custodian then.
+		if sameLogin(to.Custodian, identityFor(to.Identity, kind)) {
+			log.Warn("the custodian and the vault are the same login to the KMS: whoever has the vault host can wrap its keys as well as open them", "kms", to.KMS, "kind", kind)
+		}
+	}
 	// Never a reason to fail: an identity that may only wrap cannot read a key's
 	// settings, and need not.
 	for kind, name := range to.Keys {
@@ -145,10 +165,13 @@ func wrapAll(ctx context.Context, log *slog.Logger, vault string, keys Keys, to 
 	return d, nil
 }
 
+// nothingYet is what a first set is made from.
+const nothingYet = "nothing"
+
 // proved builds a directory and opens every key in it, with the vault's identity from
 // there: each has to be the one it was made from.
-func proved(ctx context.Context, log *slog.Logger, base string, current *draft, asIs, previous *Set, keys Keys) (dir string, err error) {
-	dir, err = build(base, current, asIs, previous)
+func proved(ctx context.Context, log *slog.Logger, base, from string, current *draft, previous *Set, keys Keys) (dir string, err error) {
+	dir, err = build(base, from, current, previous)
 	if err != nil {
 		return "", err
 	}
@@ -199,20 +222,9 @@ func (m Meta) side(identity, pin, digest string, log *slog.Logger) (Side, error)
 		if err != nil {
 			return Side{}, err
 		}
-		where, err := k.Provider.Where(name)
-		if err != nil {
+		if side.Keys[kind], _, err = m.where(k.Provider, name); err != nil {
 			return Side{}, err
 		}
-		at := KMSKey{Name: name, Address: where.Address, CA: "the system's roots"}
-		if where.CAFile != "" {
-			pem, err := os.ReadFile(where.CAFile)
-			if err != nil {
-				return Side{}, err
-			}
-			sum := sha256.Sum256(pem)
-			at.CA = hex.EncodeToString(sum[:])
-		}
-		side.Keys[kind] = at
 	}
 	return side, nil
 }
@@ -255,6 +267,11 @@ func (s *state) statement(action string, to Target, log *slog.Logger) (Statement
 // Request writes the request for an approval, and returns it. It is open until it is
 // used or another takes its place.
 func Request(ctx context.Context, log *slog.Logger, base, action string, to Target, valid time.Duration) ([]byte, error) {
+	unlock, err := lock(base)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	s, err := lookFor(ctx, log, base, action)
 	if err != nil {
 		return nil, err
@@ -324,16 +341,9 @@ func lookWithoutPrevious(ctx context.Context, log *slog.Logger, base string) (*s
 // allowed checks an approval for what is about to be done, against the pin in the
 // vault's own keys and the request this host made.
 func (s *state) allowed(approval, action, pin string, to Target, log *slog.Logger) (Statement, error) {
-	st, signed, err := approved(approval, pin)
+	st, err := usable(s.Base, approval, pin)
 	if err != nil {
 		return st, err
-	}
-	open, err := os.ReadFile(filepath.Join(s.Base, requestFile))
-	if err != nil || subtle.ConstantTimeCompare(open, signed) != 1 {
-		return st, errors.New("the approval is not of the request that is open on this host; it was used, or a later request took its place")
-	}
-	if !time.Now().Before(st.Expires) {
-		return st, fmt.Errorf("the approval was valid until %s", st.Expires.Format(time.RFC1123))
 	}
 	want, err := s.statement(action, to, log)
 	if err != nil {
@@ -345,9 +355,31 @@ func (s *state) allowed(approval, action, pin string, to Target, log *slog.Logge
 	return st, nil
 }
 
+// usable is whether an approval is by pin's holder, of the request that is open here,
+// and not too old.
+func usable(base, approval, pin string) (Statement, error) {
+	st, signed, err := approved(approval, pin)
+	if err != nil {
+		return st, err
+	}
+	open, err := os.ReadFile(filepath.Join(base, requestFile)) // #nosec G304 -- the vault's own key directory
+	if err != nil || subtle.ConstantTimeCompare(open, signed) != 1 {
+		return st, errors.New("the approval is not of the request that is open on this host; it was used, or a later request took its place")
+	}
+	if !time.Now().Before(st.Expires) {
+		return st, fmt.Errorf("the approval was valid until %s", st.Expires.Format(time.RFC1123))
+	}
+	return st, nil
+}
+
 // PrepareSwitch builds a vault's set under another KMS, another key there or another
 // approver, beside the one in use, and proves it. Nothing changes until Activate.
 func PrepareSwitch(ctx context.Context, log *slog.Logger, base string, to Target, approval string) (dir string, err error) {
+	unlock, err := lock(base)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	s, err := lookFor(ctx, log, base, Switch)
 	if err != nil {
 		return "", err
@@ -363,14 +395,25 @@ func PrepareSwitch(ctx context.Context, log *slog.Logger, base string, to Target
 		return "", err
 	}
 	d.files[approvalFile] = strings.TrimSpace(approval) + "\n"
-	return proved(ctx, log, base, d, nil, s.Current, s.keys)
+	from, err := s.digest()
+	if err != nil {
+		return "", err
+	}
+	return proved(ctx, log, base, from, d, s.Current, s.keys)
 }
 
 // PrepareBack builds the way back to the previous KMS. It needs that KMS alone: not
-// the one in use, which may be why, and no approval. The set it leaves is given up.
+// the one in use, which may be why, and no approval. The set it leaves is given up, and
+// the one it goes to says so: what approved the move it came back from is of a vault
+// that had not made it.
 func PrepareBack(ctx context.Context, log *slog.Logger, base string) (dir string, err error) {
+	unlock, err := lock(base)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	a, err := LoadActive(base)
-	if err != nil && a.Current == nil {
+	if err != nil && (a == nil || a.Current == nil) {
 		return "", err
 	}
 	if err != nil || a.Previous == nil {
@@ -393,31 +436,52 @@ func PrepareBack(ctx context.Context, log *slog.Logger, base string) (dir string
 	if said.Previous != pins.Approver {
 		return "", errors.New("the previous set is not of the KMS that the vault's keys name as the one before")
 	}
-	if kept, err := a.Current.keepsPrevious(said); err != nil || !kept {
+	if kept, err := a.Current.keepsPrevious(said.Pins); err != nil || !kept {
 		return "", errors.Join(errors.New("the previous KMS was retired; there is no way back to it"), err)
 	}
-	return proved(ctx, log, base, nil, a.Previous, nil, keys)
+	d, err := a.Previous.with(ctx, log, nil, nil, "", wrapped.Pins{})
+	if err != nil {
+		return "", err
+	}
+	d.files[abandonedFile] += said.Move + "\n"
+	from, err := a.digest()
+	if err != nil {
+		return "", err
+	}
+	return proved(ctx, log, base, from, d, nil, keys)
 }
 
-// said are the pins of a set as its keys have them in the clear, unproved.
-func (s *Set) said() (wrapped.Pins, error) {
+// spoken is what a set's keys say in the clear, unproved: their pins, and the place of
+// each kind.
+type spoken struct {
+	wrapped.Pins
+	places map[string]string
+}
+
+func (s *Set) said() (sp spoken, err error) {
 	names, err := s.Names()
 	if err != nil {
-		return wrapped.Pins{}, err
+		return sp, err
 	}
+	sp.places = map[string]string{}
 	var all []wrapped.Pins
 	for _, n := range names {
 		form, err := os.ReadFile(filepath.Join(s.Dir, n.String())) // #nosec G304 -- a key's own file
 		if err != nil {
-			return wrapped.Pins{}, err
+			return sp, err
 		}
 		p, err := wrapped.Said(string(form))
 		if err != nil {
-			return wrapped.Pins{}, fmt.Errorf("%s: %w", n, err)
+			return sp, fmt.Errorf("%s: %w", n, err)
 		}
+		if at := sp.places[n.Kind]; at != "" && at != p.Place {
+			return sp, fmt.Errorf("the %s keys of a set are of two places", n.Kind)
+		}
+		sp.places[n.Kind] = p.Place
 		all = append(all, p)
 	}
-	return wrapped.Join(all...)
+	sp.Pins, err = wrapped.Join(all...)
+	return sp, err
 }
 
 func (a *Active) sameNames() error {
@@ -456,9 +520,9 @@ func PrepareRewrap(ctx context.Context, log *slog.Logger, base, custodian, previ
 	})
 }
 
-// PrepareRemove builds the sets without old versions that no row needs any more. The
-// newest of a kind stays.
-func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key) (dir string, err error) {
+// PrepareRemove builds the sets without old versions that no row needs any more, which
+// needed asks the vault's database: it gets the key as well, which it does not keep. The newest of a kind stays.
+func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed func(context.Context, Key, []byte) (bool, error)) (dir string, err error) {
 	return prepareKeys(ctx, log, base, "", "", "nothing was removed", func(have Keys) (wrap, all Keys, err error) {
 		all = maps.Clone(have)
 		for _, n := range remove {
@@ -468,6 +532,11 @@ func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []
 			}
 			if have[n] == nil || !newer {
 				return nil, nil, fmt.Errorf("%s is not an older version that the vault has", n)
+			}
+			if in, err := needed(ctx, n, have[n]); err != nil {
+				return nil, nil, fmt.Errorf("nothing was removed: the vault's database did not say whether %s is needed: %w", n, err)
+			} else if in {
+				return nil, nil, fmt.Errorf("nothing was removed: rows of the vault still need %s", n)
 			}
 			delete(all, n)
 		}
@@ -479,6 +548,11 @@ func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []
 // both KMSs. choose says which of them are to be wrapped and which there are to be.
 func prepareKeys(ctx context.Context, log *slog.Logger, base, custodian, previousCustodian, nothing string,
 	choose func(have Keys) (wrap, all Keys, err error)) (dir string, err error) {
+	unlock, err := lock(base)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	s, err := look(ctx, log, base)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", nothing, err)
@@ -488,12 +562,16 @@ func prepareKeys(ctx context.Context, log *slog.Logger, base, custodian, previou
 	if err != nil {
 		return "", err
 	}
+	from, err := s.digest()
+	if err != nil {
+		return "", err
+	}
 	current, err := s.Current.with(ctx, log, wrap, all, custodian, s.live())
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", nothing, err)
 	}
 	if !s.kept {
-		return proved(ctx, log, base, current, nil, nil, all)
+		return proved(ctx, log, base, from, current, nil, all)
 	}
 	const again = "It is possible again when that KMS answers, or when its approver has retired it"
 	if err := holds(ctx, log, s.Previous.Dir, s.keys); err != nil {
@@ -507,7 +585,7 @@ func prepareKeys(ctx context.Context, log *slog.Logger, base, custodian, previou
 	if err != nil {
 		return "", fmt.Errorf("%s: the previous KMS is kept, and did not wrap it: %w. %s", nothing, err, again)
 	}
-	staged, err := os.MkdirTemp(base, ".previous-")
+	staged, err := os.MkdirTemp(base, staging)
 	if err != nil {
 		return "", err
 	}
@@ -515,40 +593,7 @@ func prepareKeys(ctx context.Context, log *slog.Logger, base, custodian, previou
 	if err := previous.write(filepath.Join(staged, "set")); err != nil {
 		return "", err
 	}
-	return proved(ctx, log, base, current, nil, &Set{Dir: filepath.Join(staged, "set"), Meta: previous.Meta}, all)
-}
-
-// Derive writes a set for a site that only reads: the kinds it uses, as they are
-// wrapped here, with an identity of its own that has to open them. It is of the KMS in
-// use now, and is made again after a move, a rotation or a way back.
-func Derive(ctx context.Context, log *slog.Logger, base, identity, out string, kinds []string) error {
-	cur, err := Load(Current(base))
-	if err != nil {
-		return err
-	}
-	d, err := cur.with(ctx, log, nil, nil, "", wrapped.Pins{})
-	if err != nil {
-		return err
-	}
-	d.from, d.Derived, d.Meta.Keys, d.files = identity, true, map[string]string{}, nil
-	for _, kind := range kinds {
-		if cur.Meta.Keys[kind] == "" {
-			return fmt.Errorf("the vault has no %s key", kind)
-		}
-		d.Meta.Keys[kind] = cur.Meta.Keys[kind]
-	}
-	maps.DeleteFunc(d.forms, func(n Key, _ string) bool { return d.Meta.Keys[n.Kind] == "" })
-	if err := d.write(out); err != nil {
-		return err
-	}
-	s, err := Load(out)
-	if err == nil {
-		_, _, err = openPins(ctx, log, s)
-	}
-	if err != nil {
-		_ = os.RemoveAll(out)
-	}
-	return err
+	return proved(ctx, log, base, from, current, &Set{Dir: filepath.Join(staged, "set"), Meta: previous.Meta}, all)
 }
 
 func openPins(ctx context.Context, log *slog.Logger, s *Set) (Keys, wrapped.Pins, error) {
@@ -569,7 +614,11 @@ func (s *Set) with(ctx context.Context, log *slog.Logger, wrap, all Keys, custod
 		return nil, err
 	}
 	for _, n := range names {
-		if d.forms[n] != "" || (all != nil && all[n] == nil) {
+		if all != nil && all[n] == nil {
+			d.files[removedFile] += n.String() + "\n"
+			continue
+		}
+		if d.forms[n] != "" {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(s.Dir, n.String())) // #nosec G304 -- a key's own file
@@ -578,7 +627,7 @@ func (s *Set) with(ctx context.Context, log *slog.Logger, wrap, all Keys, custod
 		}
 		d.forms[n] = strings.TrimSpace(string(b))
 	}
-	for _, f := range []string{approvalFile, retirementFile} {
+	for _, f := range records {
 		b, err := os.ReadFile(filepath.Join(s.Dir, f)) // #nosec G304 -- as above
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -586,7 +635,7 @@ func (s *Set) with(ctx context.Context, log *slog.Logger, wrap, all Keys, custod
 		if err != nil {
 			return nil, err
 		}
-		d.files[f] = string(b)
+		d.files[f] = string(b) + d.files[f]
 	}
 	return d, nil
 }
@@ -594,6 +643,11 @@ func (s *Set) with(ctx context.Context, log *slog.Logger, wrap, all Keys, custod
 // PrepareRetire builds the sets without the previous one, once its approver has signed
 // that it is given up. The keys go on naming it; the signature stays beside them.
 func PrepareRetire(ctx context.Context, log *slog.Logger, base, approval string) (dir string, err error) {
+	unlock, err := lock(base)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	s, err := lookFor(ctx, log, base, Retire)
 	if err != nil {
 		return "", err
@@ -607,26 +661,61 @@ func PrepareRetire(ctx context.Context, log *slog.Logger, base, approval string)
 		return "", err
 	}
 	d.files[retirementFile] = strings.TrimSpace(approval) + "\n"
-	return proved(ctx, log, base, d, nil, nil, s.keys)
+	from, err := s.digest()
+	if err != nil {
+		return "", err
+	}
+	return proved(ctx, log, base, from, d, nil, s.keys)
 }
 
-// PrepareIdentity builds the sets with a renewed identity for the KMS in use. An
-// identity for another one does not open the keys, and is refused.
-func PrepareIdentity(ctx context.Context, log *slog.Logger, base, identity string) (dir string, err error) {
+// PrepareIdentity builds the sets with a renewed identity, for the KMS in use or the
+// previous one. Settings for another place do not open the keys (wrapped.Pins.Place),
+// and are refused before anything is asked there.
+func PrepareIdentity(ctx context.Context, log *slog.Logger, base, identity string, ofPrevious bool) (dir string, err error) {
+	unlock, err := lock(base)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	a, err := LoadActive(base)
 	if err != nil {
 		return "", err
 	}
-	d, err := a.Current.with(ctx, log, nil, nil, "", wrapped.Pins{})
+	cur, err := a.Current.with(ctx, log, nil, nil, "", wrapped.Pins{})
 	if err != nil {
 		return "", err
 	}
-	d.from = identity
-	dir, err = build(base, d, nil, a.Previous)
+	previous, renewed := a.Previous, "current"
+	if ofPrevious {
+		if previous == nil {
+			return "", errors.New("the vault has no previous set")
+		}
+		renewed = "previous"
+		d, err := previous.with(ctx, log, nil, nil, "", wrapped.Pins{})
+		if err != nil {
+			return "", err
+		}
+		d.from = identity
+		staged, err := os.MkdirTemp(base, staging)
+		if err != nil {
+			return "", err
+		}
+		defer os.RemoveAll(staged)
+		previous = &Set{Dir: filepath.Join(staged, "set"), Meta: d.Meta}
+		if err := d.write(previous.Dir); err != nil {
+			return "", err
+		}
+	} else {
+		cur.from = identity
+	}
+	from, err := a.digest()
 	if err != nil {
 		return "", err
 	}
-	s, err := Load(filepath.Join(dir, "current"))
+	if dir, err = build(base, from, cur, previous); err != nil {
+		return "", err
+	}
+	s, err := Load(filepath.Join(dir, renewed))
 	if err == nil {
 		_, _, err = openPins(ctx, log, s)
 	}
@@ -637,24 +726,58 @@ func PrepareIdentity(ctx context.Context, log *slog.Logger, base, identity strin
 	return dir, nil
 }
 
-// Activate makes a prepared directory the one in use, and closes the request. A
-// switch can be stopped and gone on with, so what it left is checked again: that it
-// came from the set in use, by an approval of that one's approver.
+// Activate makes a prepared directory the one in use, and closes the request.
+//
+// It may be long after, and other commands may have run. So it takes only what was made
+// from the state the vault is in now, and asks again what allowed it: an approval that
+// is still good, of the request that is open, or a previous KMS that nobody retired.
 func Activate(base, dir string) error {
-	if filepath.Dir(filepath.Clean(dir)) != filepath.Clean(base) || !strings.HasPrefix(filepath.Base(dir), "set-") {
-		return fmt.Errorf("%s is not a prepared set of %s", dir, base)
-	}
-	cur, err := Load(filepath.Join(dir, "current"))
+	unlock, err := lock(base)
 	if err != nil {
 		return err
 	}
-	if now, err := Load(filepath.Join(base, link, "current")); err == nil {
-		if err := follows(now, cur, dir); err != nil {
+	defer unlock()
+	if filepath.Dir(filepath.Clean(dir)) != filepath.Clean(base) || !strings.HasPrefix(filepath.Base(dir), "set-") {
+		return fmt.Errorf("%s is not a prepared set of %s", dir, base)
+	}
+	next, err := Load(filepath.Join(dir, "current"))
+	if err != nil {
+		return err
+	}
+	from, err := os.ReadFile(filepath.Join(dir, fromFile)) // #nosec G304 -- a prepared directory of ours
+	if err != nil {
+		return fmt.Errorf("%s was not prepared here: %w", dir, err)
+	}
+	state, closes := nothingYet, true
+	if _, err := os.Lstat(filepath.Join(base, link)); err == nil {
+		now, err := LoadActive(base)
+		if err != nil {
 			return err
 		}
+		if state, err = now.digest(); err != nil {
+			return err
+		}
+		if closes, err = follows(now.Current, next, base); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if strings.TrimSpace(string(from)) != state {
+		return errors.New("the vault's keys have changed since this was prepared. Prepare it again")
+	}
+	used := filepath.Join(dir, usedFile)
+	if err := os.WriteFile(used, nil, 0o400); err != nil {
+		return err
+	}
+	if err := errors.Join(own(base, dir), syncTree(dir)); err != nil {
+		return err
 	}
 	if err := flip(base, dir); err != nil {
 		return err
+	}
+	if !closes {
+		return nil
 	}
 	if err := os.Remove(filepath.Join(base, requestFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -662,42 +785,81 @@ func Activate(base, dir string) error {
 	return nil
 }
 
-// follows is whether a prepared set may take the place of the one in use.
-func follows(now, next *Set, dir string) error {
+// follows is whether a set may take the place of the one in use, by what both say, and
+// whether an open request is done with then: a rotation or a renewed identity leaves it.
+func follows(now, next *Set, base string) (closes bool, err error) {
 	if now.Vault != next.Vault {
-		return errors.New("the prepared set is of another vault")
+		return false, errors.New("the prepared set is of another vault")
 	}
 	was, err := now.said()
 	if err != nil {
-		return err
+		return false, err
 	}
 	is, err := next.said()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if was.Approver == is.Approver && was.Move == is.Move {
-		return nil // the same KMS: a rotation, an identity or a retirement
-	}
-	if was.Previous == is.Approver {
-		return nil // back
-	}
-	b, err := os.ReadFile(filepath.Join(next.Dir, approvalFile)) // #nosec G304 -- a prepared directory of ours
+	kept, err := now.keepsPrevious(was.Pins)
 	if err != nil {
-		return fmt.Errorf("the prepared set is of another KMS and has no approval: %w", err)
+		return false, err
 	}
-	st, _, err := approved(string(b), was.Approver)
-	if err != nil {
-		return err
+	record := func(s *Set, f string) string {
+		b, _ := os.ReadFile(filepath.Join(s.Dir, f)) // #nosec G304 -- a set's own file
+		return string(b)
 	}
 	digest, err := now.digest()
 	if err != nil {
-		return err
+		return false, err
 	}
-	if st.Action != Switch || st.From.Digest != digest || st.Random != is.Move || st.To.Approver != is.Approver {
-		return errors.New("the prepared set does not come from the one in use: its approval is of another state of the vault. Prepare it again")
+	gone, err := next.lines(abandonedFile)
+	if err != nil {
+		return false, err
 	}
-	return nil
+	approval := record(next, approvalFile)
+	switch {
+	case was.Approver == is.Approver && was.Move == is.Move && maps.Equal(was.places, is.places) && approval == record(now, approvalFile):
+		// The same KMS, in the same place: a rotation, an identity, or a retirement.
+		if r := record(next, retirementFile); r != record(now, retirementFile) {
+			if !kept {
+				return false, errors.New("the previous KMS was retired already")
+			}
+			st, err := usable(base, r, was.Previous)
+			if err != nil {
+				return false, err
+			}
+			if st.Action != Retire || st.Vault != now.Vault || st.Move != was.Move {
+				return false, errors.New("the approval is not of giving up this vault's previous KMS")
+			}
+			return true, nil
+		}
+		return false, nil
+	case is.Approver == was.Previous && was.Move != "" && slices.Contains(gone, was.Move):
+		if !kept {
+			return false, errors.New("the previous KMS was retired; there is no way back to it")
+		}
+		return true, nil
+	}
+	st, err := usable(base, approval, was.Approver)
+	if err != nil {
+		return false, fmt.Errorf("the prepared set is of another KMS, or of another way to this one: %w", err)
+	}
+	if st.Action != Switch || st.Vault != now.Vault || st.From.Digest != digest || st.Random != is.Move || st.To.Approver != is.Approver {
+		return false, errors.New("the approval is not of a move from the set in use to this one. Prepare it again")
+	}
+	for kind, at := range st.To.Keys {
+		if (Meta{KMS: st.To.KMS}).place(at) != is.places[kind] {
+			return false, fmt.Errorf("the prepared %s keys are of another place than the approval", kind)
+		}
+	}
+	return true, nil
 }
 
 // Tidy removes what changes left behind that were stopped or are done.
-func Tidy(base string) error { return tidy(base) }
+func Tidy(log *slog.Logger, base string) error {
+	unlock, err := lock(base)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return tidy(log, base)
+}

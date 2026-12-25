@@ -18,8 +18,8 @@ Earlier releases are described on the GitHub releases page.
   returned one. The KEK is still in the daemon's memory while it runs
   ([ADR 0003](docs/adr/0003-keks-are-wrapped-by-a-kms.md)).
 - `artio-keyringd key-set` makes a set of the KEKs a vault has, with no row re-encrypted,
-  adds and removes KEKs in a rotation, wraps them again after the KMS key has rolled over,
-  and derives a read-only site's set.
+  adds and removes KEKs in a rotation, renews the vault's identity, and wraps the KEKs
+  again after the KMS key has rolled over.
 - **A vault moves from one KMS to another** with `key-set switch`, and back with
   `key-set back`, which needs the previous KMS alone. A move, and giving up the previous
   KMS, needs a signature by the approver of the KMS it leaves, whose key is on no vault
