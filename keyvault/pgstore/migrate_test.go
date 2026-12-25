@@ -115,7 +115,7 @@ func withOldStatistics(t *testing.T, s *Store, pool *pgxpool.Pool) (who []string
 }
 
 // Somebody reads for long, as a pg_dump does. That is waited for, a while; then the run says
-// what it is, and has changed nothing. PostgreSQL 18 needs no lock that a reader is in the way of.
+// what it is, and has changed nothing.
 func TestAMigrationGivesWayToALongReader(t *testing.T) {
 	s, pool := testStore(t)
 	ctx := context.Background()
@@ -132,14 +132,7 @@ func TestAMigrationGivesWayToALongReader(t *testing.T) {
 	if _, err := reader.Exec(ctx, `SELECT count(*) FROM subject`); err != nil {
 		t.Fatal(err)
 	}
-	var version int
-	if err := pool.QueryRow(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&version); err != nil {
-		t.Fatal(err)
-	}
-	switch err := Migrate(ctx, pool, quietly); {
-	case version >= 180000 && err != nil:
-		t.Error(err)
-	case version < 180000 && (err == nil || !strings.Contains(err.Error(), "pg_dump")):
+	if err := Migrate(ctx, pool, quietly); err == nil || !strings.Contains(err.Error(), "pg_dump") {
 		t.Errorf("with a reader in the way: %v", err)
 	}
 	if after := definitions(t, pool); after != before {

@@ -170,6 +170,13 @@ the three statements that write under a KEK has "not retired" as a condition, an
 sets the mark, waits for the writes under way, and then reads the rows. No restart has to be
 proved then. Artio Custody does this.
 
+A new KEK gets the number after the highest one in the set. A set that was put back from an older
+copy does not know of a later one, so a new KEK can take a number that rows already use, and the
+rows of the two cannot be told apart. `kms/set` has a hook against it, `Highest`, which asks the
+database; Artio Custody's `tok-keys` sets it, and `artio-keyringd key-set` does not. Open, and
+planned: it does, with the highest version in `subject` and in `retained_copy`. The start's check
+of the KEKs against rows is what notices it until then, after the KEK was made.
+
 A move needs both KMSs. It is planned work and no way out of a KMS that is lost; `back`
 is.
 

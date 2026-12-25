@@ -2,6 +2,7 @@ package pgstore
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"maps"
@@ -114,6 +115,31 @@ func (s *Store) applyHold(ctx context.Context, tx pgx.Tx, subject, canonical, cl
 		if err != nil {
 			return fmt.Errorf("pgstore: unwrapping for hold: %w", err)
 		}
+		// A copy that is there already and has this very key stays as it is, and only its
+		// expiry moves. A link can have changed which key that is, so it is opened to see. One
+		// made anew at each load would leave the one before it in the table's file, each time.
+		old := note{kek: KindRestricted}
+		err = tx.QueryRow(ctx, `SELECT dek_ct, dek_version FROM retained_copy WHERE subject_id = $1 FOR UPDATE`, sub).Scan(&old.wrapped, &old.version)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			clear(dek)
+			return fmt.Errorf("pgstore: reading the copy retained for %s: %w", sub, err)
+		}
+		if err == nil && s.holds(key.subject, old, dek) {
+			clear(dek)
+			if _, err := tx.Exec(ctx, `
+				UPDATE retained_copy
+				   SET class = CASE WHEN $3 > expires_at THEN $2 ELSE class END, expires_at = GREATEST(expires_at, $3)
+				 WHERE subject_id = $1`, sub, class, expires); err != nil {
+				return fmt.Errorf("pgstore: extending the copy retained for %s: %w", sub, err)
+			}
+			continue
+		}
+		if err == nil {
+			if err := writeNotes(ctx, tx, nil, []note{old}); err != nil {
+				clear(dek)
+				return err
+			}
+		}
 		// Sealed for the subject whose key it is, which is how an investigation
 		// tells whose copy it opened. It takes the restricted set's current
 		// version, which need not be the operational one: the two rotate on
@@ -138,6 +164,20 @@ func (s *Store) applyHold(ctx context.Context, tx pgx.Tx, subject, canonical, cl
 		}
 	}
 	return nil
+}
+
+// holds is whether a retained copy is of this key, sealed for its owner under the restricted
+// KEK that is current.
+func (s *Store) holds(owner string, copied note, dek []byte) bool {
+	if copied.version != s.restricted.Version() {
+		return false
+	}
+	has, err := s.restricted.Unwrap(owner, copied.version, copied.wrapped)
+	if err != nil {
+		return false
+	}
+	defer clear(has)
+	return subtle.ConstantTimeCompare(has, dek) == 1
 }
 
 // Holds lists retention obligations, soonest to expire first.
@@ -323,7 +363,7 @@ func (s *Store) Purge(ctx context.Context, subject, reason string, early bool) (
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	now := time.Now().UTC()
-	q := `SELECT subject_id, class, expires_at FROM retained_copy`
+	q := `SELECT subject_id, class, expires_at, dek_ct, dek_version FROM retained_copy`
 	var args []any
 	switch {
 	case subject != "" && early:
@@ -343,14 +383,16 @@ func (s *Store) Purge(ctx context.Context, subject, reason string, early bool) (
 		return nil, fmt.Errorf("pgstore: selecting copies to purge: %w", err)
 	}
 	var out []Purged
+	var notes []note
 	for rows.Next() {
 		var p Purged
-		if err := rows.Scan(&p.Subject, &p.Class, &p.ExpiresAt); err != nil {
+		n := note{kek: KindRestricted}
+		if err := rows.Scan(&p.Subject, &p.Class, &p.ExpiresAt, &n.wrapped, &n.version); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		p.Early = p.ExpiresAt.After(now)
-		out = append(out, p)
+		out, notes = append(out, p), append(notes, n)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -374,6 +416,9 @@ func (s *Store) Purge(ctx context.Context, subject, reason string, early bool) (
 	}
 
 	if _, err := s.durabilityGate(ctx, tx); err != nil {
+		return nil, err
+	}
+	if err := writeNotes(ctx, tx, nil, notes); err != nil {
 		return nil, err
 	}
 	for _, p := range out {

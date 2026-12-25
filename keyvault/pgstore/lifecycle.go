@@ -324,8 +324,9 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	}
 
 	wasHeld := map[string]string{}
+	var notes []note
 	idRows, err := tx.Query(ctx, `
-		SELECT subject_id, key_id FROM subject
+		SELECT subject_id, key_id, dek_ct, dek_version FROM subject
 		 WHERE canonical_id = $1 AND dek_ct IS NOT NULL`, canonical)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: reading keys to destroy: %w", err)
@@ -333,10 +334,12 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	for idRows.Next() {
 		var id string
 		var keyID *string
-		if err := idRows.Scan(&id, &keyID); err != nil {
+		n := note{kek: KindOperational}
+		if err := idRows.Scan(&id, &keyID, &n.wrapped, &n.version); err != nil {
 			idRows.Close()
 			return nil, err
 		}
+		notes = append(notes, n)
 		if keyID != nil {
 			wasHeld[id] = *keyID
 		}
@@ -434,15 +437,19 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 		return nil, err
 	}
 
-	if _, err := tx.Exec(ctx, `
+	var event int64
+	if err := tx.QueryRow(ctx, `
 		INSERT INTO erasure_event
 			(subject_id, canonical_id, reason, identities, datasets, keys_destroyed,
-			 retained_until, erased_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			 retained_until, erased_at, noted)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true) RETURNING id`,
 		subject, canonical, reason, att.Identities, att.Datasets, att.KeysDestroyed,
 		retainedUntil(retained), now,
-	); err != nil {
+	).Scan(&event); err != nil {
 		return nil, fmt.Errorf("pgstore: recording attestation: %w", err)
+	}
+	if err := writeNotes(ctx, tx, &event, notes); err != nil {
+		return nil, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {

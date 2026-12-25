@@ -406,3 +406,96 @@ CREATE TABLE IF NOT EXISTS reveal_run_count (
     expires timestamptz NOT NULL
 );
 CREATE INDEX IF NOT EXISTS reveal_run_count_expires_idx ON reveal_run_count (expires);
+
+-- What is left of an erased key in Postgres's own files, and the runs that remove it
+-- (ADR 0005; artio-keyringd clean).
+--
+-- A note says what to look for without saying anything of the key: one-way fingerprints of
+-- five separate stretches of the wrapped key, 12 bytes each. It is written in the
+-- transaction that drops the wrapped key, and deleted with the evidence that it is gone.
+-- Separate, and not one for each place a stretch can begin: those would give the whole key
+-- back, byte by byte, to whoever has a scrap of it.
+CREATE TABLE IF NOT EXISTS erased_note (
+    id          bigserial   PRIMARY KEY,
+    kek         text        NOT NULL CHECK (kek IN ('operational', 'restricted')),
+    kek_version int         NOT NULL,
+    marks       bigint[]    NOT NULL,
+    noted_at    timestamptz NOT NULL DEFAULT now(),
+    erasure_id  bigint      -- the erasure it is of; none for a purged or a replaced copy
+);
+CREATE INDEX IF NOT EXISTS erased_note_erasure_idx ON erased_note (erasure_id);
+
+CREATE TABLE IF NOT EXISTS clean_run (
+    id          bigserial   PRIMARY KEY,
+    started_at  timestamptz NOT NULL DEFAULT now(),
+    ended_at    timestamptz,
+    system_id   text        NOT NULL,
+    timeline    text        NOT NULL,
+    last_note   bigint      NOT NULL, -- the notes it is about are up to this one
+    outcome     text        CHECK (outcome IN ('clean', 'pending')),
+    why         text        NOT NULL DEFAULT ''
+);
+
+-- What the primary's host asks of the standby's during a run, and what that one answers.
+CREATE TABLE IF NOT EXISTS clean_ask (
+    run   bigint NOT NULL,
+    step  int    NOT NULL,
+    what  text   NOT NULL CHECK (what IN ('search', 'settings', 'log', 'end')),
+    after pg_lsn NOT NULL,
+    PRIMARY KEY (run, step)
+);
+CREATE TABLE IF NOT EXISTS clean_answer (
+    run         bigint      NOT NULL,
+    step        int         NOT NULL,
+    at          pg_lsn      NOT NULL,
+    answer      jsonb       NOT NULL,
+    answered_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (run, step)
+);
+
+-- The only thing that the standby's host may do here. It counts from the standby that
+-- commits wait for now, of this database and timeline, at the place asked for or later.
+CREATE OR REPLACE FUNCTION clean_answered(p_run bigint, p_step int, p_system text, p_timeline text, p_at pg_lsn, p_answer jsonb)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
+DECLARE
+    r clean_run;
+    a clean_ask;
+BEGIN
+    SELECT * INTO r FROM clean_run WHERE id = p_run AND ended_at IS NULL AND id = (SELECT max(id) FROM clean_run);
+    IF NOT FOUND THEN RAISE EXCEPTION 'run % is not the one at work', p_run; END IF;
+    IF r.system_id <> p_system OR r.timeline <> p_timeline THEN
+        RAISE EXCEPTION 'run % is of database % on timeline %, and the answer of % on %', p_run, r.system_id, r.timeline, p_system, p_timeline;
+    END IF;
+    SELECT * INTO a FROM clean_ask WHERE run = p_run AND step = p_step;
+    IF NOT FOUND THEN RAISE EXCEPTION 'run % asked nothing in step %', p_run, p_step; END IF;
+    IF p_at < a.after THEN RAISE EXCEPTION 'the answer is of %, and % was asked for', p_at, a.after; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_stat_replication
+                    WHERE sync_state IN ('sync', 'quorum') AND state = 'streaming' AND client_addr IS NOT DISTINCT FROM inet_client_addr()) THEN
+        RAISE EXCEPTION 'the answer does not come from the standby that commits wait for';
+    END IF;
+    INSERT INTO clean_answer (run, step, at, answer) VALUES (p_run, p_step, p_at, p_answer);
+END $$;
+REVOKE ALL ON FUNCTION clean_answered(bigint, int, text, text, pg_lsn, jsonb) FROM PUBLIC;
+
+-- The versions of each KEK that the vault holds, written by it at each start. While an older
+-- one is held, a form of a key from before a rotation could still be opened.
+CREATE TABLE IF NOT EXISTS vault_kek (
+    kind    text        NOT NULL,
+    version int         NOT NULL,
+    seen_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (kind, version)
+);
+
+-- How far the free space of a whole table has been overwritten, once, for what was dropped
+-- before there were notes.
+CREATE TABLE IF NOT EXISTS clean_whole (
+    of_table   text        PRIMARY KEY,
+    next_block bigint      NOT NULL DEFAULT 0,
+    from_time  timestamptz NOT NULL,
+    done_at    timestamptz
+);
+
+ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS noted boolean; -- that this erasure wrote its notes; one of an earlier release did not
+ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_gone_at timestamptz;
+ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_run bigint;
+CREATE INDEX IF NOT EXISTS erasure_event_waiting_idx ON erasure_event (erased_at) WHERE live_store_gone_at IS NULL;

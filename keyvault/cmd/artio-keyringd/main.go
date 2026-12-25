@@ -47,6 +47,7 @@ import (
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
 	"github.com/xogtatech/artio-keyring/keyvault/api"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/keyvault/remains"
 	"github.com/xogtatech/artio-keyring/keyvault/reveal"
 	"github.com/xogtatech/artio-keyring/keyvault/revealstate"
 	"github.com/xogtatech/artio-keyring/kms/wrapped"
@@ -171,6 +172,19 @@ func main() {
 		requireSecretFiles = strict
 		if err := keySetCommand(context.Background(), os.Args[2:]); err != nil {
 			fatalf("key-set: %v", err)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "clean" {
+		logger = slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("service", "keyvault-clean")
+		slog.SetDefault(logger)
+		err := cleanCommand(os.Args[2:])
+		var wait *remains.Pending
+		if errors.As(err, &wait) {
+			os.Exit(exitPending) // the run's own log has said why
+		}
+		if err != nil {
+			fatalf("clean: %v", err)
 		}
 		return
 	}
@@ -394,6 +408,11 @@ func main() {
 	}
 	if whole, ierr := store.HasRotationIndex(ctx); ierr == nil && !whole {
 		warnf("subject_rotation_idx is missing, or was left half built: until it is there a rotation and the KEK coverage read the whole table. artio-keyringd -migrate builds it, beside the vault's work")
+	}
+	if role != pgstore.RoleReadOnly && !*checkOnly && !*matchHexFlag && err == nil {
+		if kerr := store.RecordKEKs(ctx); kerr != nil {
+			warnf("which KEKs this vault holds was not recorded, and until it is no evidence says that an erased key is gone from the live store: %v", kerr)
+		}
 	}
 	if *checkOnly && err == nil {
 		fmt.Printf("opened: the operational KEK versions %v", op.Versions())

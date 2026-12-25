@@ -56,7 +56,29 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, say func(string)) error {
 	if _, err := c.Exec(ctx, pgschema.SQL); err != nil {
 		return fmt.Errorf("pgstore: applying the schema: %w", err)
 	}
-	return withoutKeyStatistics(ctx, c, say)
+	if err := withoutKeyStatistics(ctx, c, say); err != nil {
+		return err
+	}
+	return plainColumns(ctx, c)
+}
+
+// plainColumns has the two columns that a clean-up fills with zeros stored as they are given:
+// a page of zeros would be compressed to nothing, or moved out of the table. What the vault
+// itself writes there is a few bytes, which are stored plain anyway.
+func plainColumns(ctx context.Context, c *pgx.Conn) error {
+	for table, column := range map[string]string{"subject": "key_id", "retained_copy": "class"} {
+		var plain bool
+		if err := c.QueryRow(ctx, `SELECT attstorage = 'p' FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = $2`, table, column).Scan(&plain); err != nil {
+			return fmt.Errorf("pgstore: how %s.%s is stored: %w", table, column, err)
+		}
+		if plain {
+			continue
+		}
+		if err := change(ctx, c, `ALTER TABLE `+table+` ALTER COLUMN `+column+` SET STORAGE PLAIN`); err != nil {
+			return fmt.Errorf("pgstore: how %s.%s is stored: %w", table, column, err)
+		}
+	}
+	return nil
 }
 
 // alone waits until no other run is at work on this schema: a second one would take the

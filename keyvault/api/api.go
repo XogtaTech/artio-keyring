@@ -236,8 +236,9 @@ func Routes(o Options) http.Handler {
 	})
 }
 
-// WatchKEKs keeps the metric of the KEKs that rows need and this vault was not given, until
-// ctx ends. It reads the snapshot that the coverage loop keeps, and no table.
+// WatchKEKs keeps the metrics of the KEKs that rows need and this vault was not given, and of
+// the erasures that wait for a clean-up, until ctx ends. The first come from the snapshot that
+// the coverage loop keeps, the others from an index of those alone.
 func WatchKEKs(ctx context.Context, store *pgstore.Store, reg *metrics.Registry) {
 	missing := reg.NewGauge("artio_keyring_missing_kek_versions",
 		"KEK versions that rows are recorded under and that this vault was not given.", "kind")
@@ -257,11 +258,28 @@ func WatchKEKs(ctx context.Context, store *pgstore.Store, reg *metrics.Registry)
 			missing.With(pgstore.KindRestricted).Set(float64(len(store.UnopenableRestrictedFrom(c))))
 		}
 	}
+	waiting := reg.NewGauge("artio_keyring_erasures_waiting",
+		"Erasures that are not proved to be gone from the live store yet (artio-keyringd clean).")
+	oldest := reg.NewGauge("artio_keyring_erasures_waiting_oldest_seconds",
+		"How long ago the oldest of those erasures was made.")
+	remains := func() {
+		r, err := store.Remains(ctx)
+		if err != nil {
+			return
+		}
+		waiting.With().Set(float64(r.Waiting))
+		age := 0.0
+		if r.Waiting > 0 {
+			age = time.Since(r.Oldest).Seconds()
+		}
+		oldest.With().Set(age)
+	}
 	go func() {
 		t := time.NewTicker(15 * time.Second)
 		defer t.Stop()
 		for {
 			look()
+			remains()
 			select {
 			case <-ctx.Done():
 				return
@@ -499,6 +517,12 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request) {
 			"The replication gate was skipped, so the erasure is durable on the "+
 				"primary only. After a failover to a standby that missed it, the key exists "+
 				"again: erase the subject again there."),
+		"live_store": map[string]any{
+			"state": "pending",
+			"note": "No query and no pg_dump finds the wrapped key any more. What is left of it in " +
+				"the database's own files and log, on both hosts, is overwritten by the next run of " +
+				"artio-keyringd clean, which records when it was proved to be gone.",
+		},
 		"retained":   retainedJSON(att.Retained),
 		"compliance": complianceJSON(att.Compliance),
 	})
