@@ -105,6 +105,10 @@ func Init(ctx context.Context, log *slog.Logger, base, vault string, keys Keys, 
 	if _, err := os.Lstat(filepath.Join(base, link)); !errors.Is(err, fs.ErrNotExist) {
 		return "", fmt.Errorf("%s has a key set already", base)
 	}
+	// These keys have a plain copy, whatever was recorded of an earlier set's.
+	if err := os.Remove(filepath.Join(base, forgottenFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
 	pin, err := PinOf(to.Approver)
 	if err != nil {
 		return "", err
@@ -193,12 +197,12 @@ func proved(ctx context.Context, log *slog.Logger, base, from string, current *d
 }
 
 // holds is whether a set opens to exactly these keys.
-func holds(ctx context.Context, log *slog.Logger, dir string, keys Keys) error {
+func holds(ctx context.Context, log *slog.Logger, dir string, keys Keys, kinds ...string) error {
 	s, err := Load(dir)
 	if err != nil {
 		return err
 	}
-	got, _, err := s.Open(ctx, log)
+	got, _, err := s.Open(ctx, log, kinds...)
 	if err != nil {
 		return err
 	}
@@ -395,6 +399,13 @@ func PrepareSwitch(ctx context.Context, log *slog.Logger, base string, to Target
 		return "", err
 	}
 	d.files[approvalFile] = strings.TrimSpace(approval) + "\n"
+	removed, err := s.Current.lines(removedFile)
+	if err != nil {
+		return "", err
+	}
+	if len(removed) > 0 {
+		d.files[removedFile] = strings.Join(removed, "\n") + "\n"
+	}
 	from, err := s.digest()
 	if err != nil {
 		return "", err
@@ -523,12 +534,27 @@ func PrepareRewrap(ctx context.Context, log *slog.Logger, base, custodian, previ
 // PrepareRemove builds the sets without old versions that no row needs any more, which
 // needed asks the vault's database: it gets the key as well, which it does not keep. The newest of a kind stays.
 func PrepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed Needed) (dir string, err error) {
+	return prepareRemove(ctx, log, base, remove, needed, nil)
+}
+
+// prepareRemove is PrepareRemove, and takes the newest as well if disposable says that it
+// was never in use.
+func prepareRemove(ctx context.Context, log *slog.Logger, base string, remove []Key, needed Needed,
+	disposable func(context.Context, Key) (bool, error)) (dir string, err error) {
 	return prepareKeys(ctx, log, base, "", "", "nothing was removed", func(have Keys) (wrap, all Keys, err error) {
 		all = maps.Clone(have)
 		for _, n := range remove {
-			newer := false
-			for o := range have {
+			newer, others := false, 0
+			for o := range all {
 				newer = newer || (o.Kind == n.Kind && o.Version > n.Version)
+				if o.Kind == n.Kind && o != n {
+					others++
+				}
+			}
+			if !newer && have[n] != nil && others > 0 && disposable != nil {
+				if newer, err = disposable(ctx, n); err != nil {
+					return nil, nil, fmt.Errorf("nothing was removed: the vault's database did not say whether %s was ever in use: %w", n, err)
+				}
 			}
 			if have[n] == nil || !newer {
 				return nil, nil, fmt.Errorf("%s is not an older version that the vault has", n)
@@ -732,6 +758,11 @@ func PrepareIdentity(ctx context.Context, log *slog.Logger, base, identity strin
 // from the state the vault is in now, and asks again what allowed it: an approval that
 // is still good, of the request that is open, or a previous KMS that nobody retired.
 func Activate(base, dir string) error {
+	return activate(context.Background(), slog.Default(), base, dir, nil)
+}
+
+// activate is Activate. told is Command.Activating.
+func activate(ctx context.Context, log *slog.Logger, base, dir string, told func(context.Context, string, Keys, []Key) error) error {
 	unlock, err := lock(base)
 	if err != nil {
 		return err
@@ -749,12 +780,16 @@ func Activate(base, dir string) error {
 		return fmt.Errorf("%s was not prepared here: %w", dir, err)
 	}
 	state, closes := nothingYet, true
+	var had []Key
 	if _, err := os.Lstat(filepath.Join(base, link)); err == nil {
 		now, err := LoadActive(base)
 		if err != nil {
 			return err
 		}
 		if state, err = now.digest(); err != nil {
+			return err
+		}
+		if had, err = now.Current.Names(); err != nil {
 			return err
 		}
 		if closes, err = follows(now.Current, next, base); err != nil {
@@ -766,8 +801,13 @@ func Activate(base, dir string) error {
 	if strings.TrimSpace(string(from)) != state {
 		return errors.New("the vault's keys have changed since this was prepared. Prepare it again")
 	}
+	if told != nil {
+		if err := next.tell(ctx, log, had, told); err != nil {
+			return fmt.Errorf("nothing has changed: %w", err)
+		}
+	}
 	used := filepath.Join(dir, usedFile)
-	if err := os.WriteFile(used, nil, 0o400); err != nil {
+	if err := os.WriteFile(used, nil, 0o400); err != nil && !errors.Is(err, fs.ErrPermission) { // there from a try before
 		return err
 	}
 	if err := errors.Join(own(base, dir), syncTree(dir)); err != nil {
@@ -783,6 +823,35 @@ func Activate(base, dir string) error {
 		return err
 	}
 	return nil
+}
+
+// tell calls told with what is new in s and what is not in it any more, if anything is.
+func (s *Set) tell(ctx context.Context, log *slog.Logger, had []Key, told func(context.Context, string, Keys, []Key) error) error {
+	has, err := s.Names()
+	if err != nil {
+		return err
+	}
+	var removed []Key
+	for _, n := range had {
+		if !slices.Contains(has, n) {
+			removed = append(removed, n)
+		}
+	}
+	if len(removed) == 0 && !slices.ContainsFunc(has, func(n Key) bool { return !slices.Contains(had, n) }) {
+		return nil
+	}
+	keys, _, err := s.Open(ctx, log)
+	if err != nil {
+		return err
+	}
+	defer keys.Clear()
+	added := Keys{}
+	for n, k := range keys {
+		if !slices.Contains(had, n) {
+			added[n] = k
+		}
+	}
+	return told(ctx, s.Vault, added, removed)
 }
 
 // follows is whether a set may take the place of the one in use, by what both say, and
@@ -854,6 +923,23 @@ func follows(now, next *Set, base string) (closes bool, err error) {
 		}
 	}
 	return true, nil
+}
+
+// Forgotten records that the vault's keys are nowhere but in its sets.
+func Forgotten(base string) error {
+	unlock, err := lock(base)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, err := Load(Current(base)); err != nil {
+		return err
+	}
+	path := filepath.Join(base, forgottenFile)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	return errors.Join(writeFile(path, []byte(time.Now().UTC().Format(time.RFC3339)+"\n")), syncDir(base))
 }
 
 // Needed asks a vault's database whether a row still needs a key. It gets the key as well,

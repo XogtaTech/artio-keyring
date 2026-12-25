@@ -204,7 +204,8 @@ The hex files still decrypt the table, so they have to go, with every backup of 
 First keep a second copy of `$B/active`, from then on the only form of the KEKs. Then
 run `artio-keyringd -kek-set $B/active/current -match-hex-keks` with the variables of
 the hex files: it opens each wrapped KEK now, compares it with its hex file, and exits
-0 only if all of them match.
+0 only if all of them match. When they are destroyed, record it with `key-set forgotten`:
+until then no move to another KMS begins, as nobody has to approve what those files open.
 
 **Moving to another KMS, or giving one up, needs the approver of the KMS in use.** The
 request says on their screen what it is for; the vault goes on meanwhile, and can go

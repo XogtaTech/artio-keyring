@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xogtatech/artio-keyring/core/hygiene"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 	"github.com/xogtatech/artio-keyring/kms/set"
 )
@@ -100,5 +101,39 @@ func TestSameKEKs(t *testing.T) {
 		if _, err := sameKEKs(good(), sealed); err == nil {
 			t.Errorf("%s: the same", what)
 		}
+	}
+}
+
+// While the hex files may be there, whoever has them has the KEKs, and an approver's
+// signature would be asked for nothing. That holds on the host, whatever calls this.
+func TestNoMoveWhileTheHexFilesMayBeThere(t *testing.T) {
+	args := []string{"request-switch", "-base", t.TempDir(), "-dev-allow-unprotected-memory", "-kms", "vault-transit",
+		"-kms-key", "operational=transit/a", "-kms-key", "restricted=transit/b"}
+	// Where memory can be locked it has to be, whatever that flag says. deploy/testenv/kms-switch.sh
+	// asks the real program there.
+	if _, err := hygiene.MustApply(true); err != nil {
+		t.Skip(err)
+	}
+	err := keySetCommand(t.Context(), args)
+	if err == nil || !strings.Contains(err.Error(), "hex files") || !strings.Contains(err.Error(), "key-set forgotten") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// It is recorded on the operator's word, but not against what can be seen.
+func TestTheHexFilesAreStillHere(t *testing.T) {
+	there := secretFile(t, strings.Repeat("ab", 32), 0o400)
+	for name, env := range map[string]mapEnv{
+		"a file":            {OperationalKEKEnv + "_FILE": there},
+		"a prior one":       {RestrictedPriorKEKEnv + "_FILE": there},
+		"a KEK itself":      {RestrictedKEKEnv: strings.Repeat("ab", 32)},
+		"a name of no file": {OperationalKEKEnv + "_FILE": there + ".gone"},
+	} {
+		if err := hexIsThere(env); err == nil || strings.Contains(err.Error(), "abab") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := hexIsThere(mapEnv{OperationalKEKEnv + "_FILE": ""}); err != nil {
+		t.Error(err)
 	}
 }

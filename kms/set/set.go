@@ -96,12 +96,13 @@ var records = []string{approvalFile, retirementFile, abandonedFile, removedFile}
 
 // names in a base directory, and in each <name>.
 const (
-	link        = "active"
-	requestFile = "request"
-	lockFile    = ".lock"
-	fromFile    = "from" // the state of the vault that <name> was built from
-	usedFile    = "used" // <name> has been in use, so rows may need its keys
-	staging     = ".previous-"
+	link          = "active"
+	requestFile   = "request"
+	forgottenFile = "forgotten" // the keys' other copy, outside any KMS, was destroyed
+	lockFile      = ".lock"
+	fromFile      = "from" // the state of the vault that <name> was built from
+	usedFile      = "used" // <name> has been in use, so rows may need its keys
+	staging       = ".previous-"
 )
 
 // lock takes the base for one command. What a command read is then still so when it
