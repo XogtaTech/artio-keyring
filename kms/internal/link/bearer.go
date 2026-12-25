@@ -3,10 +3,14 @@ package link
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -86,26 +90,64 @@ func Token(raw []byte) (token string, lasts time.Duration, err error) {
 	return t.AccessToken, max(lasts, 0), nil // one of unknown life is used once
 }
 
-// CheckCloudURL holds an address that a token or a credential goes to to the
-// cloud's own hosts: https, and a name that is one of domains or ends in a
-// ".domain" of them. A loopback address is accepted by the rule for Artio's own
-// links, for tests and a local forwarder.
-func CheckCloudURL(name, raw string, domains ...string) error {
-	if err := secrets.CheckArtioEndpoint(name, raw); err != nil {
-		return err
-	}
-	u, err := url.Parse(raw)
+// CheckCloudURL holds an address that a token or a credential goes to to the hosts of
+// the cloud that hosts names, whole and in lower case, over https. A loopback address
+// is for tests, over https or not, and only under the flag that lets Artio's own links
+// be plain http there.
+func CheckCloudURL(name, raw string, hosts *regexp.Regexp, what string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return errors.New(name + " is not a URL")
 	}
 	host := strings.ToLower(u.Hostname())
-	for _, d := range domains {
-		if host == strings.TrimPrefix(d, ".") && d[0] != '.' || strings.HasSuffix(host, "."+strings.TrimPrefix(d, ".")) {
-			return nil
-		}
-	}
 	if Loopback(host) {
+		if flag := strings.TrimSpace(os.Getenv(secrets.AllowLoopbackHTTPEnv)); flag != "1" && !strings.EqualFold(flag, "true") {
+			return errors.New(name + " is " + host + ", which is this machine and not " + what + "; for tests, set " + secrets.AllowLoopbackHTTPEnv + "=1")
+		}
+		return secrets.CheckArtioEndpoint(name, raw)
+	}
+	if err := secrets.CheckArtioEndpoint(name, raw); err != nil {
+		return err
+	}
+	if !hosts.MatchString(host) {
+		return errors.New(name + " is " + host + ", which is not " + what)
+	}
+	return nil
+}
+
+// CheckAgent holds the address of a platform's credential agent, which a process is
+// told by its environment, to this machine: a loopback address, or one of those that at
+// takes. What is sent there is a credential.
+func CheckAgent(name, raw string, at func(ip net.IP) bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New(name + " is not a URL")
+	}
+	if Loopback(u.Hostname()) {
 		return nil
 	}
-	return errors.New(name + " is " + host + ", which is not a host of this cloud (" + strings.Join(domains, ", ") + ")")
+	if ip := net.ParseIP(u.Hostname()); ip != nil && at(ip) {
+		return nil
+	}
+	return errors.New(name + " is not on this machine, where the platform's credential agent is")
+}
+
+// JWT returns the token in b, a file that a platform or an identity provider writes. A
+// file of anything else is refused, and not sent to whoever a token is sent to.
+func JWT(b []byte) (string, error) {
+	s := strings.TrimSpace(string(b))
+	f := strings.Split(s, ".")
+	for _, part := range f {
+		if raw, err := base64.RawURLEncoding.DecodeString(part); len(f) != 3 || err != nil || len(raw) == 0 {
+			return "", errors.New("the file holds no signed token (JWT)")
+		}
+	}
+	var header struct {
+		Alg string `json:"alg"`
+	}
+	raw, _ := base64.RawURLEncoding.DecodeString(f[0])
+	if json.Unmarshal(raw, &header) != nil || header.Alg == "" {
+		return "", errors.New("the file holds no signed token (JWT)")
+	}
+	return s, nil
 }

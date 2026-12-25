@@ -56,6 +56,9 @@ var clouds = []cloud{
 	{"azure.cn", "https://login.partner.microsoftonline.cn"},
 }
 
+// vaultHosts are a vault or a managed HSM, by its name, in one of the clouds.
+var vaultHosts = regexp.MustCompile(`^[a-z0-9-]+\.(vault|managedhsm)\.(azure\.net|usgovcloudapi\.net|azure\.cn)$`)
+
 // In lower case: the service takes no notice of case in a name, and one key is to have
 // one name here.
 var keyRE = regexp.MustCompile(`^[a-z0-9-]{1,127}$`)
@@ -76,12 +79,8 @@ func New(settings kms.Settings) (*Provider, error) {
 	if p.vault == "" {
 		return nil, errors.New("AZURE_KMS_VAULT_URL is required, for example https://my-vault.vault.azure.net")
 	}
-	var domains, authorities []string
-	for _, c := range clouds {
-		domains = append(domains, ".vault."+c.domain, ".managedhsm."+c.domain)
-		authorities = append(authorities, strings.TrimPrefix(c.authority, "https://"))
-	}
-	if err := link.CheckCloudURL("AZURE_KMS_VAULT_URL", p.vault, domains...); err != nil {
+	if err := link.CheckCloudURL("AZURE_KMS_VAULT_URL", p.vault, vaultHosts,
+		"a vault or a managed HSM (<name>.vault.azure.net, <name>.managedhsm.azure.net, or those of Azure Government or China)"); err != nil {
 		return nil, err
 	}
 	var err error
@@ -92,16 +91,21 @@ func New(settings kms.Settings) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Whom a token is for, and who gives it, follow from where the vault is.
 	id.resource = "https://vault.azure.net"
 	login := clouds[0].authority
-	for i, d := range domains {
-		if strings.HasSuffix(u.Hostname(), d) {
-			id.resource, login = "https://"+d[1:], clouds[i/2].authority
+	if m := vaultHosts.FindStringSubmatch(u.Hostname()); m != nil {
+		id.resource = "https://" + m[1] + "." + m[2]
+		for _, c := range clouds {
+			if c.domain == m[2] {
+				login = c.authority
+			}
 		}
 	}
 	if id.authority == "" {
 		id.authority = login
-	} else if err := link.CheckCloudURL("AZURE_AUTHORITY_HOST", id.authority, authorities...); err != nil {
+	} else if err := link.CheckCloudURL("AZURE_AUTHORITY_HOST", id.authority, regexp.MustCompile("^"+regexp.QuoteMeta(strings.TrimPrefix(login, "https://"))+"$"),
+		"the login host of the vault's cloud, "+login); err != nil {
 		return nil, err
 	}
 	if p.client, err = link.Client(settings.Get("ARTIO_TLS_MIN"), p.caFile); err != nil {
@@ -225,8 +229,8 @@ func (p *Provider) Open(ctx context.Context, key, sealed, _ string) ([]byte, str
 	if f[0] != algRSA && f[0] != algAES {
 		return nil, "", fmt.Errorf("the sealed data key names the algorithm %.40q; only %s and %s are used", f[0], algRSA, algAES)
 	}
-	if _, err := b64.DecodeString(f[2]); err != nil {
-		return nil, "", errors.New("the sealed data key is damaged: it is not base64url")
+	if _, err := kms.Decode64(b64, f[2]); err != nil {
+		return nil, "", fmt.Errorf("the sealed data key is damaged: %w", err)
 	}
 	var out operation
 	ref, err := p.call(ctx, http.MethodPost, key, f[1], "unwrapkey", map[string]string{"alg": f[0], "value": f[2]}, &out)
@@ -290,8 +294,9 @@ func (p *Provider) Warnings(ctx context.Context, key string) []string {
 
 func date(unix int64) string { return time.Unix(unix, 0).UTC().Format(time.RFC3339) }
 
-// versionRE is a version, "a system-generated, 32 character string identifier".
-var versionRE = regexp.MustCompile(`^[0-9A-Za-z]{32}$`)
+// versionRE is a version, "a system-generated, 32 character string identifier", in
+// lower case: the service takes no notice of case, and what is stored has one spelling.
+var versionRE = regexp.MustCompile(`^[0-9a-z]{32}$`)
 
 // versionOf is the version in a key identifier, if that is one of key.
 // Identifiers are compared without case, as the service does.
@@ -300,7 +305,7 @@ func versionOf(kid, key string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	f := strings.Split(strings.Trim(u.Path, "/"), "/")
+	f := strings.Split(strings.ToLower(strings.Trim(u.Path, "/")), "/")
 	if len(f) != 3 || f[0] != "keys" || !strings.EqualFold(f[1], key) || !versionRE.MatchString(f[2]) {
 		return "", false
 	}
@@ -308,7 +313,7 @@ func versionOf(kid, key string) (string, bool) {
 }
 
 func sameVersion(kid, key, version string) error {
-	if v, ok := versionOf(kid, key); !ok || !strings.EqualFold(v, version) {
+	if v, ok := versionOf(kid, key); !ok || v != version {
 		return fmt.Errorf("Azure Key Vault: it used %.200q, which is not version %s of the key %s", kid, version, key)
 	}
 	return nil

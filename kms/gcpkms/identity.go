@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/xogtatech/artio-keyring/kms"
@@ -22,9 +24,7 @@ import (
 )
 
 const (
-	// googleHosts is where Google's APIs live. Tokens and assertions go
-	// nowhere else, whatever a credential file says.
-	googleHosts = "googleapis.com"
+	universe = "googleapis.com"
 
 	metadataServer = "http://metadata.google.internal"
 
@@ -33,6 +33,14 @@ const (
 	// scopeCloud is asked of the Security Token Service, whose documentation and
 	// Google's own libraries name it. What the identity may do is up to IAM.
 	scopeCloud = "https://www.googleapis.com/auth/cloud-platform"
+)
+
+// The services that make tokens, one for each way of asking. A credential goes to the
+// one it is for and nowhere else, whatever its file says.
+var (
+	oauthHost = regexp.MustCompile(`^oauth2\.googleapis\.com$`)
+	stsHost   = regexp.MustCompile(`^sts(\.[a-z0-9-]+\.rep)?\.googleapis\.com$`)
+	iamHost   = regexp.MustCompile(`^iamcredentials\.googleapis\.com$`)
 )
 
 // identity gets access tokens.
@@ -90,8 +98,8 @@ func newIdentity(client *http.Client, supplied, path string) (identity, error) {
 	if json.Unmarshal(raw, f) != nil {
 		return id, fmt.Errorf("%s: %s is not a credential file", name, path)
 	}
-	if f.UniverseDomain != "" && f.UniverseDomain != googleHosts {
-		return id, fmt.Errorf("%s: %s is for the universe %.80q; only %s is known here", name, path, f.UniverseDomain, googleHosts)
+	if f.UniverseDomain != "" && f.UniverseDomain != universe {
+		return id, fmt.Errorf("%s: %s is for the universe %.80q; only %s is known here", name, path, f.UniverseDomain, universe)
 	}
 	id.file = f
 	switch f.Type {
@@ -111,7 +119,7 @@ func newIdentity(client *http.Client, supplied, path string) (identity, error) {
 			return id, fmt.Errorf("%s: %s holds no PKCS #8 RSA key", name, path)
 		}
 		id.key = rsaKey
-		return id, link.CheckCloudURL(name+"'s token_uri", f.TokenURI, googleHosts)
+		return id, link.CheckCloudURL(name+"'s token_uri", f.TokenURI, oauthHost, "Google's token endpoint (oauth2.googleapis.com)")
 	case "external_account":
 		if f.CredentialSource.File == "" {
 			return id, fmt.Errorf("%s: %s gets its token from something other than a file, and only a file is taken here (credential_source.file)", name, path)
@@ -119,15 +127,18 @@ func newIdentity(client *http.Client, supplied, path string) (identity, error) {
 		if t := f.CredentialSource.Format.Type; t != "" && t != "text" && (t != "json" || f.CredentialSource.Format.Field == "") {
 			return id, fmt.Errorf("%s: %s: the format of credential_source is neither text nor json with a subject_token_field_name", name, path)
 		}
-		if f.Audience == "" || f.SubjectTokenType == "" {
-			return id, fmt.Errorf("%s: %s has no audience or no subject_token_type", name, path)
+		if f.Audience == "" {
+			return id, fmt.Errorf("%s: %s has no audience", name, path)
+		}
+		if t := strings.TrimPrefix(f.SubjectTokenType, "urn:ietf:params:oauth:token-type:"); t != "jwt" && t != "id_token" {
+			return id, fmt.Errorf("%s: %s: subject_token_type is %.80q; a JWT is taken (urn:ietf:params:oauth:token-type:jwt or id_token)", name, path, f.SubjectTokenType)
 		}
 		if f.ImpersonationURL != "" {
-			if err := link.CheckCloudURL(name+"'s service_account_impersonation_url", f.ImpersonationURL, googleHosts); err != nil {
+			if err := link.CheckCloudURL(name+"'s service_account_impersonation_url", f.ImpersonationURL, iamHost, "the IAM Credentials API (iamcredentials.googleapis.com)"); err != nil {
 				return id, err
 			}
 		}
-		return id, link.CheckCloudURL(name+"'s token_url", f.TokenURL, googleHosts)
+		return id, link.CheckCloudURL(name+"'s token_url", f.TokenURL, stsHost, "the Security Token Service (sts.googleapis.com)")
 	}
 	return id, fmt.Errorf("%s: %s is of the type %.40q; service_account and external_account are taken", name, path, f.Type)
 }
@@ -213,14 +224,15 @@ func (id identity) federated(ctx context.Context) (string, time.Duration, error)
 		s, _ := m[f.CredentialSource.Format.Field].(string)
 		subject = []byte(s)
 	}
-	if subject = bytes.TrimSpace(subject); len(subject) == 0 {
-		return "", 0, fmt.Errorf("the token of workload identity federation: %s holds none", f.CredentialSource.File)
+	token, err := link.JWT(subject)
+	if err != nil {
+		return "", 0, fmt.Errorf("the token of workload identity federation, %s: %w", f.CredentialSource.File, err)
 	}
 	raw, err := id.ask(ctx, f.TokenURL, formType, "", []byte(url.Values{
 		"grant_type": {"urn:ietf:params:oauth:grant-type:token-exchange"}, "audience": {f.Audience}, "scope": {scopeCloud},
 		"requested_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
-		"subject_token_type":   {f.SubjectTokenType}, "subject_token": {string(subject)},
-	}.Encode()), subject)
+		"subject_token_type":   {f.SubjectTokenType}, "subject_token": {token},
+	}.Encode()), []byte(token))
 	if err != nil {
 		return "", 0, fmt.Errorf("logging in to Google Cloud by workload identity federation: %w", err)
 	}

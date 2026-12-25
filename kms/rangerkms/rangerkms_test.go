@@ -213,3 +213,26 @@ func TestALoginIsDestroyedHoweverItEnds(t *testing.T) {
 		}
 	}
 }
+
+// Each part of the sealed form has one spelling, and the KMS is asked about no other.
+func TestTheSealedFormHasOneSpelling(t *testing.T) {
+	good, asked := "mine@0:"+strings.Repeat("AQ", 11)+":"+strings.Repeat("AQ", 21)+"A", 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		_, _ = io.Copy(w, strings.NewReader(`{"material":"`+strings.Repeat("A", 43)+`"}`))
+	}))
+	defer srv.Close()
+	p := simple(t, srv.URL)
+	if _, _, err := p.Open(context.Background(), "mine", good, ""); err != nil || asked != 1 {
+		t.Fatalf("%v, asked %d times", err, asked)
+	}
+	for _, other := range []string{strings.Replace(good, "@0", "@00", 1), strings.Replace(good, "@0", "@-0", 1),
+		good[:len(good)-1] + "B", strings.Replace(good, "Q:", "R:", 1), good + "\n", good + "="} {
+		if _, _, err := p.Open(context.Background(), "mine", other, ""); err == nil {
+			t.Errorf("opened %q", other)
+		}
+	}
+	if asked != 1 {
+		t.Errorf("the KMS was asked %d times", asked)
+	}
+}

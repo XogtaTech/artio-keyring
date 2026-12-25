@@ -88,7 +88,7 @@ func (m *Memory) Open(ctx context.Context, key, sealed, aad string) ([]byte, str
 	if err != nil {
 		return nil, "", err
 	}
-	ct, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(sealed, "memory."))
+	ct, err := kms.Decode64(base64.StdEncoding, strings.TrimPrefix(sealed, "memory."))
 	if err != nil || len(ct) < aead.NonceSize() {
 		return nil, "", errors.New("not a data key of this KMS")
 	}

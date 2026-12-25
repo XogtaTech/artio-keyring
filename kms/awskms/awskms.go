@@ -18,14 +18,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
-	secrets "github.com/xogtatech/artio-ingest/artio-secrets"
 	"github.com/xogtatech/artio-keyring/kms"
 	"github.com/xogtatech/artio-keyring/kms/internal/link"
 )
@@ -42,6 +43,12 @@ type Provider struct {
 	// service are: fixed addresses, but in a test.
 	task, instance string
 	container      container
+}
+
+// isAgent is whether ip is where a container's credential agent is: of ECS, or of EKS
+// Pod Identity over IPv4 or IPv6.
+func isAgent(ip net.IP) bool {
+	return slices.ContainsFunc([]string{"169.254.170.2", "169.254.170.23", "fd00:ec2::23"}, func(a string) bool { return ip.Equal(net.ParseIP(a)) })
 }
 
 // container is what the platform tells a container about its credential agent.
@@ -65,10 +72,11 @@ func New(settings kms.Settings) (*Provider, error) {
 		},
 	}
 	if p.endpoint != "" {
-		if err := secrets.CheckArtioEndpoint("AWS_ENDPOINT_URL_KMS", p.endpoint); err != nil {
+		err := link.CheckCloudURL("AWS_ENDPOINT_URL_KMS", p.endpoint, endpointRE, "an endpoint of AWS KMS (kms.<region>.amazonaws.com, kms-fips..., "+
+			"kms.<region>.api.aws, or a VPC endpoint's own name, vpce-...vpce.amazonaws.com)")
+		if err != nil {
 			return nil, err
 		}
-		var err error
 		if p.endpoint, err = link.Origin("AWS_ENDPOINT_URL_KMS", p.endpoint); err != nil {
 			return nil, err
 		}
@@ -78,9 +86,6 @@ func New(settings kms.Settings) (*Provider, error) {
 		}
 		if m := endpointRE.FindStringSubmatch(u.Hostname()); m != nil {
 			p.region = m[1] + m[2]
-		} else if !link.Loopback(u.Hostname()) {
-			return nil, fmt.Errorf("AWS_ENDPOINT_URL_KMS is %s, which is not an endpoint of AWS KMS (kms.<region>.amazonaws.com, kms-fips..., "+
-				"kms.<region>.api.aws, or a VPC endpoint's own name, vpce-...vpce.amazonaws.com)", p.endpoint)
 		}
 	}
 	var err error
@@ -97,6 +102,14 @@ func New(settings kms.Settings) (*Provider, error) {
 	if (p.creds.id == "") != (p.creds.secret == "") {
 		return nil, errors.New("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY_FILE go together; set both, or neither to use the task's or instance's role")
 	}
+	if p.container.full != "" {
+		if err := link.CheckAgent("AWS_CONTAINER_CREDENTIALS_FULL_URI", p.container.full, isAgent); err != nil {
+			return nil, err
+		}
+	}
+	if rel := p.container.relative; rel != "" && !strings.HasPrefix(rel, "/") {
+		return nil, errors.New("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI does not start with a slash")
+	}
 	if p.creds.id == "" && settings.Get("AWS_WEB_IDENTITY_TOKEN_FILE") != "" &&
 		p.container.relative == "" && p.container.full == "" {
 		return nil, errors.New("AWS_WEB_IDENTITY_TOKEN_FILE (IAM roles for service accounts) is not taken here, " +
@@ -112,13 +125,13 @@ func New(settings kms.Settings) (*Provider, error) {
 // have a name of their own under amazonaws.com, as kms.s3.amazonaws.com is the
 // bucket of whoever called one kms. The groups are the region, whose shape is
 // held here and which has to be the key's own on each use.
-var endpointRE = regexp.MustCompile(`^(?:kms(?:-fips)?\.(` + regionShape + `)\.(?:amazonaws\.com(?:\.cn)?|api\.aws)|` +
-	`vpce-[a-z0-9-]+\.(?:kms|kms-fips|ec2)\.(` + regionShape + `)\.vpce\.amazonaws\.com(?:\.cn)?)$`)
+var endpointRE = regexp.MustCompile(`^(?:kms(?:-fips)?\.(` + regionShape + `)\.(?:amazonaws\.com(?:\.cn)?|amazonaws\.eu|api\.aws)|` +
+	`vpce-[a-z0-9-]+\.(?:kms|kms-fips|ec2)\.(` + regionShape + `)\.vpce\.amazonaws\.(?:com(?:\.cn)?|eu))$`)
 
-const regionShape = `[a-z]{2}(?:-[a-z]+)+-[0-9]+` // eu-west-1, us-gov-west-1
+const regionShape = `(?:[a-z]{2}|eusc)(?:-[a-z]+)+-[0-9]+` // eu-west-1, us-gov-west-1, eusc-de-east-1
 
 // A key ARN and not an alias: an alias can be pointed at another key.
-var keyRE = regexp.MustCompile(`^arn:(aws|aws-us-gov|aws-cn):kms:([a-z0-9-]+):[0-9]{12}:key/[a-z0-9-]+$`)
+var keyRE = regexp.MustCompile(`^arn:(aws|aws-us-gov|aws-cn|aws-eusc):kms:([a-z0-9-]+):[0-9]{12}:key/[a-z0-9-]+$`)
 
 // Where implements kms.Provider. The partition, region and account are in the key's
 // ARN and nowhere else. The endpoint is said whether it was configured or not, so that
@@ -142,10 +155,12 @@ func (p *Provider) place(key string) (partition, region, endpoint string, err er
 		return "", "", "", fmt.Errorf("the AWS KMS key %s is in %s, and AWS_ENDPOINT_URL_KMS is an endpoint in %s", key, m[2], p.region)
 	}
 	if endpoint = p.endpoint; endpoint == "" {
-		endpoint = "https://kms." + m[2] + ".amazonaws.com"
-		if m[1] == "aws-cn" {
-			endpoint += ".cn"
+		// The domains of the partitions: https://github.com/boto/botocore/blob/develop/botocore/data/partitions.json
+		domain := map[string]string{"aws-cn": "amazonaws.com.cn", "aws-eusc": "amazonaws.eu"}[m[1]]
+		if domain == "" {
+			domain = "amazonaws.com"
 		}
+		endpoint = "https://kms." + m[2] + "." + domain
 	}
 	return m[1], m[2], endpoint, nil
 }
@@ -181,9 +196,9 @@ func (p *Provider) Create(ctx context.Context, key, aad string) (kms.DataKey, er
 
 // Open implements kms.Provider with Decrypt.
 func (p *Provider) Open(ctx context.Context, key, sealed, aad string) ([]byte, string, error) {
-	ct, err := base64.RawURLEncoding.DecodeString(sealed)
+	ct, err := kms.Decode64(base64.RawURLEncoding, sealed)
 	if err != nil {
-		return nil, "", errors.New("the sealed data key is damaged: it is not base64url")
+		return nil, "", fmt.Errorf("the sealed data key is damaged: %w", err)
 	}
 	var out struct {
 		KeyID     string `json:"KeyId"`
@@ -345,11 +360,6 @@ func (p *Provider) credentials(ctx context.Context) (credentials, error) {
 }
 
 func (p *Provider) roleCredentials(ctx context.Context, from string, hdr http.Header) (credentials, error) {
-	// Plain http only where the platform's agents live, on this host.
-	u, err := url.Parse(from)
-	if err != nil || (u.Scheme != "https" && !secrets.ProxyAlwaysDirect(u.Hostname())) {
-		return credentials{}, errors.New("the credential endpoint is plain http and not on this host")
-	}
 	raw, err := p.metadata(ctx, http.MethodGet, from, hdr)
 	if err != nil {
 		return credentials{}, err

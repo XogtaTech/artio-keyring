@@ -119,7 +119,9 @@ func (id identity) Secret(name string) (string, error) {
 func liveCheck(t *testing.T, name, key, warnKey, custodianDir, vaultDir string) {
 	as := func(dir string) kms.Provider {
 		t.Helper()
+		local := os.Getenv("ARTIO_ALLOW_LOOPBACK_HTTP") // set by the servers of the documentation
 		kmstest.ClearEnv(t)
+		t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", local)
 		p, err := New(name, readIdentity(t, dir))
 		if err != nil {
 			t.Fatal(err)

@@ -42,6 +42,10 @@ type Provider struct {
 }
 
 var (
+	// kmsHosts are the service's global name, its regional ones, and a Private Service
+	// Connect endpoint's, which its owner chooses after the service's.
+	kmsHosts = regexp.MustCompile(`^cloudkms(\.[a-z0-9-]+\.rep|-[a-z0-9-]+\.p)?\.googleapis\.com$`)
+
 	ringRE = regexp.MustCompile(`^projects/[a-z0-9][a-z0-9.:-]*/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]{1,63}$`)
 	keyRE  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,63}$`)
 )
@@ -58,7 +62,7 @@ func New(settings kms.Settings) (*Provider, error) {
 	}
 	if p.endpoint == "" {
 		p.endpoint = "https://cloudkms.googleapis.com"
-	} else if err := link.CheckCloudURL("GOOGLE_KMS_ENDPOINT", p.endpoint, googleHosts); err != nil {
+	} else if err := link.CheckCloudURL("GOOGLE_KMS_ENDPOINT", p.endpoint, kmsHosts, "an endpoint of Cloud KMS"); err != nil {
 		return nil, err
 	}
 	if number(strings.Split(p.ring, "/")[1]) {
@@ -178,7 +182,7 @@ func (p *Provider) isVersionOf(name, key string) bool {
 // finds the version in the ciphertext, whether it is still the primary or not.
 func (p *Provider) Open(ctx context.Context, key, sealed, aad string) ([]byte, string, error) {
 	text, ok := strings.CutPrefix(sealed, sealedPrefix)
-	ct, err := b64.DecodeString(text)
+	ct, err := kms.Decode64(b64, text)
 	if !ok || err != nil || len(ct) == 0 {
 		return nil, "", errors.New("the sealed data key is not one of Google Cloud KMS's, or is damaged")
 	}

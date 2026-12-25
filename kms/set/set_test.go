@@ -966,3 +966,27 @@ func TestOneLoginForTwoIsSaid(t *testing.T) {
 		t.Errorf("%v\n%s", err, out.String())
 	}
 }
+
+// An approval, and who an approver is, have one spelling each.
+func TestAnApprovalHasOneSpelling(t *testing.T) {
+	w, a, b := installed(t)
+	approval := strings.TrimSpace(a.approve(w.request(Switch, b.target)))
+	pin, err := PinOf(a.target.Approver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := approved(approval, pin); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range kmstest.Spellings(approval) {
+		if _, _, err := approved(other, pin); err == nil && strings.TrimSpace(other) != approval {
+			t.Errorf("approved by %q", other)
+		}
+	}
+	proof := strings.TrimSpace(a.target.Approver)
+	for _, other := range kmstest.Spellings(proof) {
+		if _, err := PinOf(other); err == nil && strings.TrimSpace(other) != proof {
+			t.Errorf("an approver by %q", other)
+		}
+	}
+}

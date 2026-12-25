@@ -2,6 +2,7 @@ package link
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -64,6 +65,20 @@ func TestWhatWasSentIsTakenOut(t *testing.T) {
 	for _, form := range []string{"a~b+c/d=e", "a~b%2Bc%2Fd%3De", "YX5iK2MvZD1l"} {
 		if err := Refused(403, "you sent "+form, []byte(secret)); strings.Contains(err.Error(), form) {
 			t.Errorf("%v", err)
+		}
+	}
+}
+
+func TestJWT(t *testing.T) {
+	part := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	header, claims := part(`{"alg":"RS256"}`), part(`{"sub":"x"}`)
+	good := header + "." + claims + ".c2ln"
+	if got, err := JWT([]byte(good + "\n")); err != nil || got != good {
+		t.Errorf("%q, %v", got, err)
+	}
+	for _, bad := range []string{"", header, header + "." + claims, header + "." + claims + ".", header + "." + claims + ".c2ln.more", part("{}") + "." + claims + ".c2ln", header + ".not base64.c2ln"} {
+		if _, err := JWT([]byte(bad)); err == nil {
+			t.Errorf("%q is taken for a token", bad)
 		}
 	}
 }

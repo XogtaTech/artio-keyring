@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -101,8 +102,10 @@ func (p *Provider) Create(ctx context.Context, key, aad string) (kms.DataKey, er
 		Ciphertext string `json:"ciphertext"`
 	}
 	ref, err := p.transit(ctx, "encrypt", key, map[string]any{"plaintext": dk, "associated_data": []byte(aad)}, &out, dk)
-	if err == nil && !strings.HasPrefix(out.Ciphertext, "vault:") {
-		err = errors.New("Vault Transit encrypt: the answer holds no ciphertext")
+	if err == nil {
+		if err = checkSealed(out.Ciphertext); err != nil {
+			err = fmt.Errorf("Vault Transit encrypt: the answer holds no ciphertext: %w", err)
+		}
 	}
 	if err != nil {
 		clear(dk)
@@ -111,8 +114,23 @@ func (p *Provider) Create(ctx context.Context, key, aad string) (kms.DataKey, er
 	return kms.DataKey{Key: dk, Sealed: out.Ciphertext, Ref: ref}, nil
 }
 
+// sealedRE is a ciphertext of Transit's: vault:v<key version>:<base64>.
+var sealedRE = regexp.MustCompile(`^vault:v(?:0|[1-9][0-9]*):([^:]+)$`)
+
+func checkSealed(s string) error {
+	m := sealedRE.FindStringSubmatch(s)
+	if m == nil {
+		return errors.New("not a ciphertext of Vault Transit's")
+	}
+	_, err := kms.Decode64(base64.StdEncoding, m[1])
+	return err
+}
+
 // Open implements kms.Provider.
 func (p *Provider) Open(ctx context.Context, key, sealed, aad string) ([]byte, string, error) {
+	if err := checkSealed(sealed); err != nil {
+		return nil, "", fmt.Errorf("the sealed data key is damaged: %w", err)
+	}
 	var out struct {
 		Plaintext []byte `json:"plaintext"`
 	}

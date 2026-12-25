@@ -51,6 +51,7 @@ docker exec "$PRIMARY" createdb -U postgres "$DB"
 echo "postgres://postgres:dev@127.0.0.1:$PORT/$DB?sslmode=disable&pool_max_conns=8" > "$W/dsn"
 for s in kek restricted token capability; do openssl rand -hex 32 > "$W/$s"; done
 export ARTIO_KEYRING_API_TOKEN_FILE="$W/token" ARTIO_KEYRING_RESTRICTED_CAPABILITY_FILE="$W/capability" ARTIO_KEYRING_DSN_FILE="$W/dsn"
+export ARTIO_ALLOW_LOOPBACK_HTTP=1 # a cloud simulated here is on a loopback address
 DEV=(-dev-allow-plaintext -dev-allow-unprotected-memory)
 BASE=$W/vault; mkdir "$BASE"
 

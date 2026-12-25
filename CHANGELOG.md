@@ -54,7 +54,9 @@ The default is unchanged: hex KEKs in owner-only files.
 - AWS KMS: an answer that names another key than the one asked for is refused; a
   408 is tried again; and a pod with IAM roles for service accounts is refused at
   start, where it would have used the node's role.
-  `AWS_ENDPOINT_URL_KMS` has to be a name AWS gives an endpoint of KMS.
+  `AWS_ENDPOINT_URL_KMS` has to be a name AWS gives an endpoint of KMS, and the
+  container credential agent has to be on the machine. Keys of the AWS European Sovereign
+  Cloud (`aws-eusc`) are taken.
 
 ### Fixed
 - A link made while a vault process was not listening for it was not noticed: a

@@ -19,6 +19,9 @@ const arn = "arn:aws:kms:eu-west-1:111122223333:key/11111111-2222-3333-4444-5555
 
 func newAt(t *testing.T, url, ca string) *Provider {
 	t.Helper()
+	if strings.Contains(url, "127.0.0.1") {
+		t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "1") // a KMS on this machine is for tests alone
+	}
 	t.Setenv("AWS_ENDPOINT_URL_KMS", url)
 	t.Setenv("AWS_CA_BUNDLE", ca)
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
@@ -99,11 +102,8 @@ func TestContainerCredentials(t *testing.T) {
 		t.Errorf("err = %v: AWS throttles with a 400, which is not a refusal", err)
 	}
 	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://credentials.example/")
-	if p, err = New(kmstest.Secrets(nil)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Create(context.Background(), arn, "x"); err == nil || !strings.Contains(err.Error(), "plain http") {
-		t.Errorf("err = %v, want a refusal of a plain http credential endpoint elsewhere", err)
+	if _, err = New(kmstest.Secrets(nil)); err == nil || !strings.Contains(err.Error(), "not on this machine") {
+		t.Errorf("err = %v, want a refusal of a credential agent elsewhere", err)
 	}
 	t.Setenv("AWS_ACCESS_KEY_ID", "half")
 	if _, err := New(kmstest.Secrets(nil)); err == nil {

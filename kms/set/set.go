@@ -176,6 +176,9 @@ func (m Meta) keeper(identity string, log *slog.Logger) (*wrapped.Keeper, error)
 	if err != nil {
 		return nil, err
 	}
+	if err := settings.check(); err != nil {
+		return nil, fmt.Errorf("the KMS identity in %s: %w", identity, err)
+	}
 	p, err := connect(m.KMS, settings)
 	if err != nil {
 		return nil, err

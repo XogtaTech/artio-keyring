@@ -55,6 +55,17 @@ approver ([ADR 0004](adr/0004-a-vault-moves-between-kmss-with-approval.md)). The
 certificates come from public CAs and change often, so leave the CA variables unset there
 unless a proxy of your own answers in the KMS's place.
 
+The login service is not part of the place. It decides who the vault is and not which KMS
+answers, it is held to the cloud's own hosts, and a renewed credential may name another.
+
+**A credential agent is the platform's to name.** `AWS_CONTAINER_*`, `IDENTITY_ENDPOINT`
+and `IDENTITY_HEADER` are refused in `kms.env`, because a renewed identity needs nobody's
+approval and could have the machine's credential sent elsewhere. The address in the
+environment has to be on the machine: loopback, `169.254.170.2`, `169.254.170.23` or
+`fd00:ec2::23` in AWS, loopback or link-local in Azure. A file that is to hold a token
+of an identity provider (`AZURE_FEDERATED_TOKEN_FILE`, and `credential_source` in Google
+Cloud) is sent only if it holds a JWT.
+
 **The platform's identity is one for the machine, whichever `kms.env` asks for it.** So:
 
 - A custodian's directory without a credential of its own is the vault's identity once it
@@ -70,8 +81,9 @@ unless a proxy of your own answers in the KMS's place.
 
 In each case the providers speak HTTPS with the certificate verified, TLS 1.3
 (`ARTIO_TLS_MIN=1.2` lowers it), under the estate's proxy rule, and follow no
-redirect to another origin. Tokens and credentials go only to hosts of that
-cloud, or to a loopback address, which is for tests. The metadata and identity
+redirect to another origin. A token or a credential goes only to the service of
+that cloud it is for: the KMS, and the login service that the settings below name. A
+loopback address is for tests, under `ARTIO_ALLOW_LOOPBACK_HTTP=1`. The metadata and identity
 services on the machine itself are plain HTTP, as their vendors make them, and
 are never proxied.
 
@@ -82,7 +94,7 @@ are never proxied.
 | Variable | What it is |
 |---|---|
 | `GOOGLE_KMS_KEY_RING` | `projects/<project>/locations/<location>/keyRings/<ring>`, required. The project is named by its id and not its number, so that one place has one name |
-| `GOOGLE_KMS_ENDPOINT` | A regional or Private Service Connect endpoint in place of `https://cloudkms.googleapis.com` |
+| `GOOGLE_KMS_ENDPOINT` | `https://cloudkms.<region>.rep.googleapis.com`, or a Private Service Connect endpoint `https://cloudkms-<name>.p.googleapis.com`, in place of `https://cloudkms.googleapis.com` |
 | `GOOGLE_KMS_CACERT` | A CA to verify it, and the token endpoint, with, in place of the system's |
 | `GOOGLE_APPLICATION_CREDENTIALS` | A credential file; see below |
 | `GOOGLE_KMS_ACCESS_TOKEN_FILE` | A short-lived access token (`gcloud auth print-access-token`), for a custodian. It is not renewed |
@@ -94,8 +106,8 @@ The identity, best first:
    machine needs the access scope `cloud-platform` or `cloudkms`.
 2. **Elsewhere, with an identity provider**: workload identity federation. The
    file is what `gcloud iam workload-identity-pools create-cred-config` writes,
-   with a token file as its source (`--credential-source-file`). Other sources
-   (a URL, a program, AWS) are refused.
+   with a token file as its source (`--credential-source-file`) and a JWT in it. Other
+   sources (a URL, a program, AWS) and other tokens (SAML) are refused.
 3. **Elsewhere, without one**: a service account's key, mode 0400.
 
 Set-up:
@@ -140,7 +152,7 @@ lower case and without a version.
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` | An application. `AZURE_CLIENT_ID` alone is a managed identity assigned to the machine |
 | `AZURE_FEDERATED_TOKEN_FILE` | The application's token file (workload identity) |
 | `AZURE_CLIENT_SECRET_FILE` | The application's secret, mode 0400 |
-| `AZURE_AUTHORITY_HOST` | The login endpoint; it follows from the vault's name when unset |
+| `AZURE_AUTHORITY_HOST` | The login endpoint of the vault's own cloud, which it is when unset. No other is taken |
 | `AZURE_KMS_ACCESS_TOKEN_FILE` | A short-lived access token (`az account get-access-token --resource https://vault.azure.net`, or `https://managedhsm.azure.net`), for a custodian. It is not renewed |
 
 The identity, best first:
@@ -261,6 +273,7 @@ What the documentation does not settle, for that check to answer:
 | | Assumed here | If it is otherwise |
 |---|---|---|
 | AWS: the status of `AccessDeniedException` | 400, where the documentation has 403 | Nothing: either is final |
+| AWS European Sovereign Cloud (`aws-eusc`) | `kms.<region>.amazonaws.eu`, from the domain and the rule in AWS's own SDK data; its KMS endpoint page was not found | The name does not resolve |
 | AWS: the name of a VPC endpoint of KMS | `vpce-….kms.<region>.vpce.amazonaws.com`; the documentation's example has `ec2` for `kms`, and both are taken | It is refused at start |
 | Google: the project in an answer | Its id, as it was asked, or its number | Wrapping is refused |
 | Google: the answer for a version that is disabled or destroyed | 400, `FAILED_PRECONDITION` | Nothing, unless it is a 5xx, which is tried again |

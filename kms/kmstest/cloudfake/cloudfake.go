@@ -63,6 +63,8 @@ type token struct {
 
 func (s *server) start(t *testing.T, h http.HandlerFunc) {
 	t.Helper()
+	// A cloud on this machine: the providers take one for tests alone.
+	t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "1")
 	s.t, s.tokens, s.rights = t, map[string]*token{}, map[string]bool{}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()

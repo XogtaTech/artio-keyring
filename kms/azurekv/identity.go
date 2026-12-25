@@ -1,18 +1,17 @@
 package azurekv
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
 
-	secrets "github.com/xogtatech/artio-ingest/artio-secrets"
 	"github.com/xogtatech/artio-keyring/kms"
 	"github.com/xogtatech/artio-keyring/kms/internal/link"
 )
@@ -43,6 +42,8 @@ func (id identity) check() error {
 		return errors.New("AZURE_TENANT_ID and AZURE_CLIENT_ID are required with AZURE_CLIENT_SECRET_FILE or AZURE_FEDERATED_TOKEN_FILE")
 	case strings.Trim(id.tenant, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != "":
 		return errors.New("AZURE_TENANT_ID is not a tenant's id or domain")
+	case id.endpoint != "" && link.CheckAgent("IDENTITY_ENDPOINT", id.endpoint, net.IP.IsLinkLocalUnicast) != nil:
+		return link.CheckAgent("IDENTITY_ENDPOINT", id.endpoint, net.IP.IsLinkLocalUnicast)
 	case id.endpoint != "" && id.endpointHeader == "" && id.secret == "" && id.tokenFile == "":
 		return errors.New("IDENTITY_ENDPOINT without IDENTITY_HEADER is an Azure Arc machine's, whose managed identity is not taken here: use AZURE_FEDERATED_TOKEN_FILE or AZURE_CLIENT_SECRET_FILE")
 	}
@@ -79,11 +80,13 @@ func (id identity) application(ctx context.Context) (string, time.Duration, erro
 		if err != nil {
 			return "", 0, fmt.Errorf("the token of workload identity: %w", err)
 		}
-		if sent = bytes.TrimSpace(jwt); len(sent) == 0 {
-			return "", 0, fmt.Errorf("the token of workload identity: %s is empty", id.tokenFile)
+		token, err := link.JWT(jwt)
+		if err != nil {
+			return "", 0, fmt.Errorf("the token of workload identity, %s: %w", id.tokenFile, err)
 		}
+		sent = []byte(token)
 		form.Set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
-		form.Set("client_assertion", string(sent))
+		form.Set("client_assertion", token)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, id.authority+"/"+id.tenant+"/oauth2/v2.0/token", strings.NewReader(form.Encode()))
 	if err != nil {
@@ -101,12 +104,6 @@ func (id identity) managed(ctx context.Context) (string, time.Duration, error) {
 	}
 	header, to := http.Header{}, id.metadata+"/metadata/identity/oauth2/token"
 	if id.endpoint != "" {
-		// Written by the platform, not by the operator. Plain http only where the
-		// platform's agents live, on this host.
-		u, err := url.Parse(id.endpoint)
-		if err != nil || u.Scheme != "https" && !secrets.ProxyAlwaysDirect(u.Hostname()) {
-			return "", 0, errors.New("IDENTITY_ENDPOINT is plain http and not on this host")
-		}
 		to = id.endpoint
 		q.Set("api-version", "2019-08-01")
 		header.Set("X-IDENTITY-HEADER", id.endpointHeader)

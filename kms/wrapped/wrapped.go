@@ -74,7 +74,7 @@ func (p Pins) check() error {
 
 // IsPin is whether s is an approver's public key as it is pinned.
 func IsPin(s string) bool {
-	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	b, err := kms.Decode64(base64.RawURLEncoding, s)
 	return err == nil && len(b) == ed25519.PublicKeySize
 }
 
@@ -258,9 +258,9 @@ func (k *Keeper) Open(ctx context.Context, b Binding, form string) (key []byte, 
 	if pins.Place != k.Places[b.Kind] {
 		return nil, ErrPlace
 	}
-	sealed, err := base64.RawURLEncoding.DecodeString(f[8])
+	sealed, err := kms.Decode64(base64.RawURLEncoding, f[8])
 	if err != nil {
-		return nil, fmt.Errorf("%w: its sealed key is not base64url", ErrBinding)
+		return nil, fmt.Errorf("%w: its sealed key: %w", ErrBinding, err)
 	}
 	var dk []byte
 	defer func() { clear(dk) }()

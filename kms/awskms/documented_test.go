@@ -184,7 +184,7 @@ func TestInstanceMetadataErrors(t *testing.T) {
 func TestTheEndpointIsAWSs(t *testing.T) {
 	kmstest.ClearEnv(t)
 	for _, good := range []string{"https://kms.eu-west-1.amazonaws.com", "https://kms-fips.us-gov-west-1.amazonaws.com/", "https://kms.us-east-2.api.aws",
-		"https://kms-fips.us-east-2.api.aws", "https://kms.cn-north-1.amazonaws.com.cn", "https://127.0.0.1:8443",
+		"https://kms-fips.us-east-2.api.aws", "https://kms.cn-north-1.amazonaws.com.cn", "https://kms.eusc-de-east-1.amazonaws.eu", "https://kms-fips.eusc-de-east-1.amazonaws.eu",
 		"https://vpce-1234abcdf5678c90a-09p7654s-us-east-1a.ec2.us-east-1.vpce.amazonaws.com", "https://vpce-1234-09p7.kms.us-east-1.vpce.amazonaws.com"} {
 		t.Setenv("AWS_ENDPOINT_URL_KMS", good)
 		if _, err := New(kmstest.Secrets(nil)); err != nil {
@@ -194,7 +194,7 @@ func TestTheEndpointIsAWSs(t *testing.T) {
 	for _, bad := range []string{"https://kms.example", "https://kms.eu-west-1.amazonaws.com.evil.example", "https://evil-kms.eu-west-1.amazonaws.com",
 		"https://a1b2c3.execute-api.us-east-1.amazonaws.com", "https://kms.s3.us-east-1.amazonaws.com",
 		"https://kms.s3.amazonaws.com", "https://kms.s3-us-west-2.amazonaws.com", "https://kms.s3-accelerate.amazonaws.com", "https://kms-fips.s3.amazonaws.com",
-		"https://kms.s3.amazonaws.com.cn", "https://kms.amazonaws.com", "https://vpce-1234-09p7.kms.s3.vpce.amazonaws.com", "https://kms.eu-west-1.evilapi.aws",
+		"https://kms.s3.amazonaws.com.cn", "https://kms.amazonaws.com", "https://127.0.0.1:8443", "https://kms.s3.amazonaws.eu", "https://kms.eusc-de-east-1.amazonaws.eu.evil.example", "https://vpce-1234-09p7.kms.s3.vpce.amazonaws.com", "https://kms.eu-west-1.evilapi.aws",
 		"https://vpce-1234-09p7.vpce-svc-5678.us-east-1.vpce.amazonaws.com", "http://kms.eu-west-1.amazonaws.com"} {
 		t.Setenv("AWS_ENDPOINT_URL_KMS", bad)
 		if _, err := New(kmstest.Secrets(nil)); err == nil {
@@ -400,5 +400,52 @@ func TestWhereIsOnePlaceHoweverItIsWritten(t *testing.T) {
 	}
 	if where("https://kms-fips.eu-west-1.amazonaws.com") == want {
 		t.Error("another endpoint is the same place")
+	}
+}
+
+// Each partition has a domain of its own:
+// https://github.com/boto/botocore/blob/develop/botocore/data/partitions.json
+func TestPartitions(t *testing.T) {
+	kmstest.ClearEnv(t)
+	p, err := New(kmstest.Secrets(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, host := range map[string]string{
+		"arn:aws:kms:eu-west-1:111122223333:key/a":            "https://kms.eu-west-1.amazonaws.com",
+		"arn:aws-us-gov:kms:us-gov-west-1:111122223333:key/a": "https://kms.us-gov-west-1.amazonaws.com",
+		"arn:aws-cn:kms:cn-north-1:111122223333:key/a":        "https://kms.cn-north-1.amazonaws.com.cn",
+		"arn:aws-eusc:kms:eusc-de-east-1:111122223333:key/a":  "https://kms.eusc-de-east-1.amazonaws.eu",
+	} {
+		if w, err := p.Where(key); err != nil || !strings.HasSuffix(w.Address, ", at "+host) {
+			t.Errorf("%s: %+v, %v", key, w, err)
+		}
+	}
+}
+
+// The credential agent of a container is on this machine, at an address its platform has.
+func TestTheCredentialAgentIsOnThisMachine(t *testing.T) {
+	kmstest.ClearEnv(t)
+	try := func(name, value string) error {
+		kmstest.ClearEnv(t)
+		t.Setenv(name, value)
+		_, err := New(kmstest.Secrets(nil))
+		return err
+	}
+	const full, relative = "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+	for _, good := range []string{"http://169.254.170.2/v2/x", "http://169.254.170.23/v1/credentials", "http://[fd00:ec2::23]/v1/credentials", "http://localhost:8080/x", "http://127.0.0.1/x"} {
+		if err := try(full, good); err != nil {
+			t.Errorf("%s: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"https://agent.example/x", "http://agent.example/x", "http://169.254.169.254/x", "http://10.0.0.1/x", "http://169.254.170.2@agent.example/x", "http://169.254.170.2.agent.example/", "file:///etc/x", "http://somebody@127.0.0.1/x"} {
+		if err := try(full, bad); err == nil {
+			t.Errorf("%s is taken for this machine", bad)
+		}
+	}
+	for _, bad := range []string{"@agent.example/x", ".agent.example/x", ":80@agent.example/"} {
+		if err := try(relative, bad); err == nil {
+			t.Errorf("%s is taken for a path", bad)
+		}
 	}
 }

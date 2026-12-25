@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -185,8 +186,13 @@ func (p *Provider) Open(ctx context.Context, key, sealed, _ string) ([]byte, str
 		return nil, "", errors.New("the sealed data key is not one of Ranger KMS's")
 	}
 	version, ok := strings.CutPrefix(f[0], key+"@")
-	if !ok || version == "" || strings.Trim(version, "0123456789") != "" {
+	if n, err := strconv.Atoi(version); !ok || err != nil || strconv.Itoa(n) != version || n < 0 {
 		return nil, "", fmt.Errorf("the sealed data key was made with %.80q, which is no version of the key %s", f[0], key)
+	}
+	for _, part := range f[1:] {
+		if _, err := kms.Decode64(b64, part); err != nil {
+			return nil, "", fmt.Errorf("the sealed data key is damaged: %w", err)
+		}
 	}
 	var out keyVersion
 	err := p.do(ctx, http.MethodPost, "/v1/keyversion/"+f[0]+"/_eek", url.Values{"eek_op": {"decrypt"}},

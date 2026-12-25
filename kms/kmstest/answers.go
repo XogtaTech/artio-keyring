@@ -53,6 +53,7 @@ func Answers(t *testing.T, f Fixture, sealed string, answers []Answer) {
 
 // serve starts a server and writes its certificate to a file.
 func serve(t *testing.T, h http.HandlerFunc) (srv *httptest.Server, caFile string) {
+	t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "1") // a cloud on this machine is for tests alone
 	srv = httptest.NewTLSServer(h)
 	t.Cleanup(srv.Close)
 	caFile = filepath.Join(t.TempDir(), "ca.pem")

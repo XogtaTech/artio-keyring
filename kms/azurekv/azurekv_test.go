@@ -27,6 +27,9 @@ func newAt(t *testing.T, url, ca string, secrets map[string]string, vars ...stri
 	for _, name := range []string{"AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_FEDERATED_TOKEN_FILE", "IDENTITY_ENDPOINT", "IDENTITY_HEADER"} {
 		t.Setenv(name, "")
 	}
+	if strings.Contains(url, "127.0.0.1") {
+		t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "1") // a KMS on this machine is for tests alone
+	}
 	t.Setenv("AZURE_KMS_VAULT_URL", url)
 	t.Setenv("AZURE_AUTHORITY_HOST", url)
 	t.Setenv("AZURE_KMS_CACERT", ca)
@@ -361,9 +364,15 @@ func TestSettings(t *testing.T) {
 	}{
 		{nil, "", "is required"},
 		{[]string{"AZURE_KMS_VAULT_URL", "http://my-vault.vault.azure.net"}, "", "https"},
-		{[]string{"AZURE_KMS_VAULT_URL", "https://my-vault.vault.azure.net.evil.example"}, "", "not a host of this cloud"},
+		{[]string{"AZURE_KMS_VAULT_URL", "https://my-vault.vault.azure.net.evil.example"}, "", "not a vault"},
+		{[]string{"AZURE_KMS_VAULT_URL", "https://v.privatelink.vault.azure.net"}, "", "not a vault"},
+		{[]string{"AZURE_KMS_VAULT_URL", "https://127.0.0.1:1"}, "", "for tests"},
+		{[]string{"AZURE_KMS_VAULT_URL", vault, "AZURE_AUTHORITY_HOST", "https://login.partner.microsoftonline.cn"}, "", "not the login host"},
+		{[]string{"AZURE_KMS_VAULT_URL", vault, "AZURE_AUTHORITY_HOST", "https://127.0.0.1:1"}, "", "for tests"},
+		{[]string{"AZURE_KMS_VAULT_URL", vault, "IDENTITY_ENDPOINT", "https://identity.example/", "IDENTITY_HEADER", "h"}, "", "not on this machine"},
+		{[]string{"AZURE_KMS_VAULT_URL", vault, "IDENTITY_ENDPOINT", "http://10.0.0.1/", "IDENTITY_HEADER", "h"}, "", "not on this machine"},
 		{[]string{"AZURE_KMS_VAULT_URL", vault + "/keys/k"}, "", "without a path"},
-		{[]string{"AZURE_KMS_VAULT_URL", vault, "AZURE_AUTHORITY_HOST", "https://login.example"}, "", "not a host of this cloud"},
+		{[]string{"AZURE_KMS_VAULT_URL", vault, "AZURE_AUTHORITY_HOST", "https://login.example"}, "", "not the login host"},
 		{[]string{"AZURE_KMS_VAULT_URL", vault}, "s", "AZURE_TENANT_ID and AZURE_CLIENT_ID"},
 		{[]string{"AZURE_KMS_VAULT_URL", vault, "AZURE_FEDERATED_TOKEN_FILE", "/t", "AZURE_CLIENT_ID", "c"}, "", "AZURE_TENANT_ID and AZURE_CLIENT_ID"},
 		{[]string{"AZURE_KMS_VAULT_URL", vault, "AZURE_FEDERATED_TOKEN_FILE", "/t", "AZURE_CLIENT_ID", "c", "AZURE_TENANT_ID", "t"}, "s", "one or the other"},
@@ -392,14 +401,11 @@ func TestSettings(t *testing.T) {
 			t.Errorf("%s: a token for %s", vault, got)
 		}
 	}
-	// A token endpoint in the clear, somewhere else.
-	set([]string{"AZURE_KMS_VAULT_URL", vault, "IDENTITY_ENDPOINT", "http://identity.example/", "IDENTITY_HEADER", "h"})
-	p, err := New(kmstest.Secrets(nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Create(t.Context(), "k", ""); err == nil || !strings.Contains(err.Error(), "plain http") {
-		t.Errorf("err = %v", err)
+	for _, good := range []string{"http://127.0.0.1:41111/msi/token", "http://localhost:42356/msi/token", "http://169.254.130.3:8081/msi/token"} {
+		set([]string{"AZURE_KMS_VAULT_URL", vault, "IDENTITY_ENDPOINT", good, "IDENTITY_HEADER", "h"})
+		if _, err := New(kmstest.Secrets(nil)); err != nil {
+			t.Errorf("%s: %v", good, err)
+		}
 	}
 }
 
@@ -480,5 +486,16 @@ func TestWhere(t *testing.T) {
 		if w, err := newAt(t, same, "", supplied("tok"), "AZURE_AUTHORITY_HOST", "").Where("k"); err != nil || w.Address != "https://a.vault.azure.net" {
 			t.Errorf("%s: %+v, %v", same, w, err)
 		}
+	}
+}
+
+// What is sent to the login host as a token is one.
+func TestAFileThatHoldsNoTokenIsNotSent(t *testing.T) {
+	a := fake(t, "RSA")
+	p := newAt(t, a.URL, a.CAFile, nil, "AZURE_TENANT_ID", cloudfake.AzureTenant, "AZURE_CLIENT_ID", custodian,
+		"AZURE_FEDERATED_TOKEN_FILE", cloudfake.File(t, "other", "another-services-secret-id\n"))
+	_, err := p.Create(t.Context(), "one", "")
+	if err == nil || !strings.Contains(err.Error(), "no signed token") || strings.Contains(err.Error(), "another-services") || len(a.Requests()) != 0 {
+		t.Errorf("err = %v", err)
 	}
 }

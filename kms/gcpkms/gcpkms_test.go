@@ -24,6 +24,9 @@ const custodian, denied = "custodian@my-project.iam.gserviceaccount.com", "denie
 // supplied token.
 func newAt(t *testing.T, ring, url, ca, file, token string) *Provider {
 	t.Helper()
+	if strings.Contains(url, "127.0.0.1") {
+		t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "1") // a KMS on this machine is for tests alone
+	}
 	t.Setenv("GOOGLE_KMS_KEY_RING", ring)
 	t.Setenv("GOOGLE_KMS_ENDPOINT", url)
 	t.Setenv("GOOGLE_KMS_CACERT", ca)
@@ -266,6 +269,10 @@ func TestSettingsAreReadOnce(t *testing.T) {
 func TestSettings(t *testing.T) {
 	kmstest.ClearEnv(t)
 	const ring = "projects/p/locations/global/keyRings/r"
+	federation := func(sts, iam string) string {
+		return cloudfake.File(t, "federation.json", `{"type":"external_account","audience":"a","subject_token_type":"urn:ietf:params:oauth:token-type:jwt",
+			"token_url":"`+sts+`","service_account_impersonation_url":"`+iam+`","credential_source":{"file":"/x"}}`)
+	}
 	g := cloudfake.NewGoogle(t)
 	key := g.ServiceAccountFile(custodian)
 	edited := func(old, new string) string {
@@ -286,21 +293,32 @@ func TestSettings(t *testing.T) {
 		{"GOOGLE_KMS_ENDPOINT", "https://cloudkms.googleapis.com/v1", "without a path"},
 		{"GOOGLE_KMS_KEY_RING", "projects/p/locations/../keyRings/r", "has to be projects/"},
 		{"GOOGLE_KMS_ENDPOINT", "http://cloudkms.googleapis.com", "https"},
-		{"GOOGLE_KMS_ENDPOINT", "https://cloudkms.googleapis.com.evil.example", "not a host of this cloud"},
-		{"GOOGLE_KMS_ENDPOINT", "https://evilgoogleapis.com", "not a host of this cloud"},
+		{"GOOGLE_KMS_ENDPOINT", "https://cloudkms.googleapis.com.evil.example", "not an endpoint of Cloud KMS"},
+		{"GOOGLE_KMS_ENDPOINT", "https://bucket.storage.googleapis.com", "not an endpoint of Cloud KMS"},
+		{"GOOGLE_KMS_ENDPOINT", "https://storage-x.p.googleapis.com", "not an endpoint of Cloud KMS"},
+		{"GOOGLE_KMS_ENDPOINT", "https://cloudkms.evilgoogleapis.com", "not an endpoint of Cloud KMS"},
 		{"GOOGLE_KMS_ENDPOINT", "http://127.0.0.1:8080", "ARTIO_ALLOW_LOOPBACK_HTTP"},
 		{"GOOGLE_APPLICATION_CREDENTIALS", "/no/such/file", "no such file"},
 		{"GOOGLE_APPLICATION_CREDENTIALS", loose, "mode 0644"},
-		{"GOOGLE_APPLICATION_CREDENTIALS", edited(g.URL+"/token", "https://tokens.example/token"), "not a host of this cloud"},
+		{"GOOGLE_APPLICATION_CREDENTIALS", edited(g.URL+"/token", "https://tokens.example/token"), "not Google's token endpoint"},
+		{"GOOGLE_APPLICATION_CREDENTIALS", edited(g.URL+"/token", "https://storage.googleapis.com/token"), "not Google's token endpoint"},
 		{"GOOGLE_APPLICATION_CREDENTIALS", edited("service_account", "authorized_user"), "authorized_user"},
 		{"GOOGLE_APPLICATION_CREDENTIALS", edited(`"googleapis.com"`, `"other.example"`), "universe"},
 		{"GOOGLE_APPLICATION_CREDENTIALS", edited("PRIVATE KEY", "NOTHING"), "no usable private key"},
 		{"GOOGLE_APPLICATION_CREDENTIALS", cloudfake.File(t, "aws.json", `{"type":"external_account","audience":"a","subject_token_type":"b",
 			"token_url":"https://sts.googleapis.com/v1/token","credential_source":{"environment_id":"aws1","url":"http://169.254.169.254/x"}}`), "only a file is taken"},
 		{"GOOGLE_APPLICATION_CREDENTIALS", cloudfake.File(t, "exec.json", `{"type":"external_account","audience":"a","subject_token_type":"b",
-			"token_url":"https://sts.example/v1/token","credential_source":{"file":"/x"}}`), "not a host of this cloud"},
+			"token_url":"https://sts.example/v1/token","credential_source":{"file":"/x"}}`), "a JWT is taken"},
+		{"GOOGLE_APPLICATION_CREDENTIALS", federation("https://sts.example/v1/token", ""), "not the Security Token Service"},
+		{"GOOGLE_APPLICATION_CREDENTIALS", federation("https://oauth2.googleapis.com/token", ""), "not the Security Token Service"},
+		{"GOOGLE_APPLICATION_CREDENTIALS", federation("https://sts.googleapis.com/v1/token", "https://iam.example/v1/x"), "not the IAM Credentials API"},
+		{"GOOGLE_KMS_ENDPOINT", "https://127.0.0.1:8080", "for tests"},
 	} {
 		t.Setenv("GOOGLE_KMS_KEY_RING", ring)
+		t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "1") // for the credential files, which name g
+		if c.name == "GOOGLE_KMS_ENDPOINT" {
+			t.Setenv("ARTIO_ALLOW_LOOPBACK_HTTP", "")
+		}
 		t.Setenv(c.name, c.value)
 		if _, err := New(kmstest.Secrets(nil)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s=%q: err = %v, want %q", c.name, c.value, err, c.want)
@@ -397,6 +415,23 @@ func TestWhere(t *testing.T) {
 		w, err := newAt(t, "projects/p/locations/l/keyRings/r", same, "", "", "tok").Where("k")
 		if err != nil || w.Address != "https://cloudkms.googleapis.com/v1/projects/p/locations/l/keyRings/r" {
 			t.Errorf("%q: %+v, %v", same, w, err)
+		}
+	}
+}
+
+// What is sent to the token service is a token. A credential configuration that names
+// any other file has it read and not sent.
+func TestAFileThatHoldsNoTokenIsNotSent(t *testing.T) {
+	g := fake(t)
+	for _, content := range []string{"another-services-secret-id\n", "a.b", "a.b.c", "", "-----BEGIN PRIVATE KEY-----\nMC4CAQAw\n"} {
+		p := newAt(t, g.Ring, g.URL, g.CAFile, g.FederationFile(cloudfake.File(t, "other", content), "", ""), "")
+		g.Requests()
+		_, err := p.Create(t.Context(), "one", "x")
+		if err == nil || errors.Is(err, kms.ErrUnavailable) || !strings.Contains(err.Error(), "no signed token") || content != "" && strings.Contains(err.Error(), content) {
+			t.Errorf("%q: err = %v", content, err)
+		}
+		if got := g.Requests(); len(got) != 0 {
+			t.Errorf("%q: asked %q", content, got)
 		}
 	}
 }

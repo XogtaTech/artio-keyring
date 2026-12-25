@@ -40,19 +40,39 @@ func readSettings(dir string) (settings, error) {
 // Get implements kms.Settings. What the machine or its platform sets, and no operator
 // for one KMS, is taken from the environment.
 func (s settings) Get(name string) string {
+	if ofThePlatform(name) {
+		return os.Getenv(name)
+	}
 	if v, ok := s[name]; ok {
 		return v
 	}
 	switch {
-	case name == "ARTIO_TLS_MIN", strings.HasPrefix(name, "AWS_CONTAINER_"),
+	case name == "ARTIO_TLS_MIN",
 		// Not taken by any provider, and refused by the one that is asked for it: it has
 		// to see it, or it would use the node's identity in place of the pod's.
 		name == "AWS_WEB_IDENTITY_TOKEN_FILE",
-		name == "IDENTITY_ENDPOINT", name == "IDENTITY_HEADER",
 		slices.Contains(podIdentity, name) && s.podIdentity():
 		return os.Getenv(name)
 	}
 	return ""
+}
+
+// ofThePlatform is whether name is of a platform's credential agent: its address, and what
+// proves to it who asks. They come from the environment, all of them. One of them from the
+// settings would send the platform's own credential, or the contents of any file, to an
+// address that no approver saw: an identity is renewed without one.
+func ofThePlatform(name string) bool {
+	return strings.HasPrefix(name, "AWS_CONTAINER_") || name == "IDENTITY_ENDPOINT" || name == "IDENTITY_HEADER"
+}
+
+// check refuses settings that would be passed over.
+func (s settings) check() error {
+	for _, name := range slices.Sorted(maps.Keys(s)) {
+		if ofThePlatform(name) {
+			return fmt.Errorf("%s has %s, which the platform sets in the environment and nobody else: take it out", settingsFile, name)
+		}
+	}
+	return nil
 }
 
 // podIdentity is what a platform sets in a pod for one identity, which is several

@@ -308,3 +308,22 @@ func TestAnotherPlaceIsNotAsked(t *testing.T) {
 		t.Error("it was asked")
 	}
 }
+
+// A stored key has one spelling: sets are compared by a digest of what is written.
+func TestAStoredKeyHasOneSpelling(t *testing.T) {
+	k, _, _ := keeper(t)
+	form := wrap(t, k, op1)
+	if _, err := k.Open(ctx, op1, form); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range kmstest.Spellings(form) {
+		if _, err := k.Open(ctx, op1, other); err == nil {
+			t.Errorf("opened as %q", other)
+		}
+	}
+	for _, other := range kmstest.Spellings(pin(1)) {
+		if b, _ := base64.RawURLEncoding.DecodeString(other); IsPin(other) && bytes.Equal(b, bytes.Repeat([]byte{1}, 32)) {
+			t.Errorf("%q is a pin, and the same one", other)
+		}
+	}
+}

@@ -125,6 +125,18 @@ func Run(t *testing.T, f Fixture) {
 			safe(t, err, dk.Key)
 		}
 	})
+	t.Run("one spelling", func(t *testing.T) {
+		// The end of each part, in every character: base64 has bits there that most
+		// decoders pass over. And line breaks, which they pass over as well.
+		dk := create(t)
+		n := 0
+		for _, other := range Spellings(dk.Sealed) {
+			if got, _, err := f.Provider.Open(ctx, f.Key, other, aad); err == nil && bytes.Equal(got, dk.Key) {
+				t.Errorf("opened spelled with a change at the end of a part or with a line break (%d characters, %d)", len(dk.Sealed), n)
+			}
+			n++
+		}
+	})
 	t.Run("wrong context", func(t *testing.T) {
 		if !f.ChecksAAD {
 			t.Skip("this KMS takes no additional data")
@@ -297,6 +309,25 @@ func Run(t *testing.T, f Fixture) {
 			t.Error("it was followed")
 		}
 	})
+}
+
+// Spellings are s with the last character of each of its parts, which . : and = end,
+// replaced by every other one of base64, and with a line break put in or after it. None
+// is s, and nothing that takes s may take one of them for it.
+func Spellings(s string) []string {
+	var out []string
+	for i := range len(s) {
+		if strings.ContainsRune(".:=", rune(s[i])) || i+1 < len(s) && !strings.ContainsRune(".:=", rune(s[i+1])) {
+			continue
+		}
+		for _, c := range "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_" {
+			if byte(c) != s[i] { // #nosec G115 -- ASCII
+				out = append(out, s[:i]+string(c)+s[i+1:])
+			}
+		}
+		out = append(out, s[:i]+"\n"+s[i:], s[:i+1]+"\r"+s[i+1:])
+	}
+	return out
 }
 
 // dataKeyRE is 32 bytes in JSON, in either alphabet of base64.
