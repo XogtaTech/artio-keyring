@@ -563,6 +563,40 @@ CREATE TABLE IF NOT EXISTS vault_dump (
     older_gone_at timestamptz
 );
 
+-- That nothing is left at a place that kept dumps. No program can find that out when the place does
+-- not answer any more, so it is an operator's word, and each date after it relies on it.
+--
+-- For whoever writes them: the row is there before the word counts for anything. A word that a
+-- restored database lacks is written again, with the time at which it was said, before the next date.
+CREATE TABLE IF NOT EXISTS dump_word (
+    id         bigserial   PRIMARY KEY,
+    -- The place's id; or 'unknown', when nobody knew which there had been, and all of their dumps are deleted.
+    target     text        NOT NULL CHECK (target ~ '^([0-9a-f]{32}|unknown)$'),
+    about      text        NOT NULL, -- where it was, or why it is unknown
+    said_by    text        NOT NULL CHECK (btrim(said_by) <> ''),
+    said_at    timestamptz NOT NULL, -- as given, by the clock of the vault's host
+    written_at timestamptz NOT NULL DEFAULT now(), -- this database's own time, whatever is given
+    UNIQUE (target, said_by, said_at)
+);
+-- The words that there were when the row got its date, by id. The trigger writes it.
+ALTER TABLE vault_dump ADD COLUMN IF NOT EXISTS relied_on bigint[];
+
+CREATE OR REPLACE FUNCTION dump_word_is_evidence() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        RAISE EXCEPTION 'what an operator said is evidence, and is not changed or deleted' USING ERRCODE = 'restrict_violation';
+    END IF;
+    NEW.written_at := clock_timestamp();
+    RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER dump_word_is_evidence_trg
+    BEFORE INSERT OR UPDATE OR DELETE ON dump_word
+    FOR EACH ROW EXECUTE FUNCTION dump_word_is_evidence();
+CREATE OR REPLACE TRIGGER dump_word_is_not_emptied_trg
+    BEFORE TRUNCATE ON dump_word
+    FOR EACH STATEMENT EXECUTE FUNCTION dump_word_is_evidence();
+
 CREATE OR REPLACE FUNCTION vault_dump_is_evidence() RETURNS trigger AS $$
 DECLARE
     latest timestamptz;
@@ -571,12 +605,18 @@ BEGIN
     IF TG_OP IN ('DELETE', 'TRUNCATE') THEN
         RAISE EXCEPTION 'the record of a dump is evidence, and is not deleted' USING ERRCODE = 'restrict_violation';
     END IF;
+    -- Two that begin at once come one after the other, and the second sees what the first named; and a
+    -- date sees every word there is. A snapshot from before would not.
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'a dump is recorded in a transaction that is READ COMMITTED' USING ERRCODE = 'restrict_violation';
+    END IF;
     IF TG_OP = 'UPDATE' THEN
         IF OLD.older_gone_at IS NOT NULL OR NEW.older_gone_at IS NULL
            OR (NEW.number, NEW.begun_at, NEW.erasures, NEW.purges) IS DISTINCT FROM (OLD.number, OLD.begun_at, OLD.erasures, OLD.purges) THEN
             RAISE EXCEPTION 'the record of dump % is evidence: only its date is written, and that once', OLD.number USING ERRCODE = 'restrict_violation';
         END IF;
         NEW.older_gone_at := clock_timestamp();
+        NEW.relied_on := ARRAY(SELECT id FROM dump_word ORDER BY id);
         SELECT t, w INTO latest, what FROM (
                SELECT NEW.begun_at, 'the dump began'
                UNION ALL SELECT erased_at, format('erasure %s was made', id) FROM erasure_event WHERE id = ANY (NEW.erasures)
@@ -588,11 +628,7 @@ BEGIN
         END IF;
         RETURN NEW;
     END IF;
-    -- Two that begin at once come one after the other, and the second sees what the first named. A
-    -- snapshot from before would not.
-    IF current_setting('transaction_isolation') <> 'read committed' THEN
-        RAISE EXCEPTION 'a dump is recorded in a transaction that is READ COMMITTED' USING ERRCODE = 'restrict_violation';
-    END IF;
+    NEW.relied_on := NULL;
     PERFORM pg_advisory_xact_lock(hashtextextended('vault_dump ' || TG_TABLE_SCHEMA, 0));
     NEW.begun_at := clock_timestamp();
     IF NEW.older_gone_at IS NOT NULL THEN

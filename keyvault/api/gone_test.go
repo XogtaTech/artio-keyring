@@ -24,10 +24,14 @@ func TestAnErasureSaysSinceWhenTheKeyIsGone(t *testing.T) {
 		"dumps, no date":            {pgstore.Attestation{DumpsRecorded: true}, dumpsJSON, "pending", nil, "There is no date yet"},
 		"dumps":                     {pgstore.Attestation{DumpsRecorded: true, DumpsGoneAt: &at}, dumpsJSON, "gone", "2026-02-03T04:05:06Z", "Copies that others made are not covered"},
 		"dumps that nobody records": {pgstore.Attestation{LiveStoreGoneAt: &at}, dumpsJSON, "unknown", nil, "no record of dumps"},
+		"dumps, on somebody's word": {pgstore.Attestation{DumpsRecorded: true, DumpsGoneAt: &at, DumpsWord: []byte(`[{"id": 1}]`)}, dumpsJSON, "gone", "2026-02-03T04:05:06Z", "only an operator said"},
 	} {
 		got := c.f(&c.att)
 		if got["state"] != c.state || got["gone_at"] != c.at || !strings.Contains(got["note"].(string), c.says) {
 			t.Errorf("%s: %v", name, got)
+		}
+		if relies := strings.Contains(got["note"].(string), "only an operator said"); relies != (len(c.att.DumpsWord) > 0) {
+			t.Errorf("%s: says that it relies on somebody's word: %v", name, relies)
 		}
 	}
 }

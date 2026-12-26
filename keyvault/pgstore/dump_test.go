@@ -2,6 +2,7 @@ package pgstore
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -198,4 +199,75 @@ func TestSinceWhenAKeyIsGone(t *testing.T) {
 	}
 	again("a:1", "", "", true)
 	again("a:1", "", "", true)
+}
+
+// That a place has no dumps any more is somebody's word. It is written once, each date has the ones
+// that there were, and the answer names those that matter for the person.
+func TestADateNamesTheWordThatItReliedOn(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "d", []string{"a:1", "b:2"}); err != nil {
+		t.Fatal(err)
+	}
+	place := strings.Repeat("0a", 16)
+	said := func(target, by string) string {
+		return fmt.Sprintf(`INSERT INTO dump_word (target, about, said_by, said_at, written_at) VALUES ('%s', 'kd@one', '%s', '2026-01-05Z', '2020-01-01Z') ON CONFLICT DO NOTHING`, target, by)
+	}
+	answer := func(id, want string) {
+		t.Helper()
+		att, err := s.Shred(ctx, id, "once more")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var words []struct {
+			Target, By, About string
+			At                time.Time
+		}
+		if err := json.Unmarshal(att.DumpsWord, &words); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, w := range words {
+			got = append(got, w.By)
+			if w.Target == "" || w.About != "kd@one" || w.At.UTC().Format(time.DateOnly) != "2026-01-05" {
+				t.Errorf("%s: the answer has %+v", id, w)
+			}
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s: relies on the word of %q, want %q (date %v)", id, got, want, att.DumpsGoneAt)
+		}
+	}
+	answer("a:1", "") // which destroys the key
+	do(t, pool, `INSERT INTO vault_dump VALUES (1, now(), '{}', '{}'), (2, now(), '{1}', '{}')`)
+	do(t, pool, said(place, "ann"))
+	do(t, pool, said(place, "ann")) // brought back once more
+	var n int
+	var own bool
+	if err := pool.QueryRow(ctx, `SELECT count(*), bool_and(written_at > now() - interval '1 minute') FROM dump_word`).Scan(&n, &own); err != nil || n != 1 || !own {
+		t.Errorf("%d words, with the database's own time %v (%v)", n, own, err)
+	}
+	for _, q := range []string{`UPDATE dump_word SET said_by = 'eve'`, `DELETE FROM dump_word`, `TRUNCATE dump_word`} {
+		refused(t, pool, "is not changed or deleted", q)
+	}
+	refused(t, pool, "dump_word_target_check", said("a disk", "ann"))
+	refused(t, pool, "dump_word_said_by_check", said(place, " "))
+
+	answer("a:1", "ann") // no date yet, and it will rely on that
+	refused(t, pool, "READ COMMITTED", `BEGIN ISOLATION LEVEL REPEATABLE READ; UPDATE vault_dump SET older_gone_at = now() WHERE number = 2`)
+	do(t, pool, `UPDATE vault_dump SET older_gone_at = now(), relied_on = '{}' WHERE number = 2`) // whatever is given
+	do(t, pool, said("unknown", "bob"))
+	answer("a:1", "ann") // bob came later, and a:1 has a date
+	refused(t, pool, "only its date is written", `UPDATE vault_dump SET relied_on = '{}' WHERE number = 2`)
+
+	// Another person: erased before the third dump, so both words matter, and the clock was set back.
+	answer("b:2", "ann bob")
+	do(t, pool, `INSERT INTO vault_dump (number, begun_at, erasures, purges, relied_on) SELECT 3, now(), array_agg(id), '{}', '{77}' FROM erasure_event WHERE subject_id = 'b:2'`)
+	refused(t, pool, "only its date is written", `UPDATE vault_dump SET relied_on = '{1}' WHERE number = 3`)
+	do(t, pool, `UPDATE vault_dump SET older_gone_at = now() WHERE number = 3`)
+	do(t, pool, `ALTER TABLE dump_word DISABLE TRIGGER USER`)
+	do(t, pool, `UPDATE dump_word SET written_at = now() + interval '1 day' WHERE said_by = 'bob'`)
+	answer("b:2", "ann bob")
+	// A place that was given up before the person's key was made never had it.
+	do(t, pool, `UPDATE dump_word SET written_at = (SELECT min(created_at) FROM subject) - interval '1 day' WHERE said_by = 'ann'`)
+	answer("b:2", "bob")
 }

@@ -150,6 +150,14 @@ row is written in a transaction of its own, with Postgres's usual isolation, REA
 **Whoever writes the rows** commits each one to the standby too before its dump begins, so that a failover
 does not have the number used again, and makes the dump on the primary.
 
+**A place that is gone** cannot be asked what it keeps. Then the dates wait, until an operator says that nothing
+is left there. That is a person's word, and a wrong one brings a date too early. So it is written down in
+`dump_word`, with who said it of which place and when, once and for good, before it counts for anything. Each
+date then has the words that there were (`vault_dump.relied_on`), which the trigger sees to. The answer to an
+erasure names those that matter for the person under `dumps.operators_word`: a place that was given up before
+their key was made never had it. A database that was restored can lack a word. Whoever writes the
+dates writes it again first, with the time at which it was said.
+
 ### After a restore from a dump
 
 The table comes back as it was when that dump, say number 50, began: with the rows up to 50 and the dates
