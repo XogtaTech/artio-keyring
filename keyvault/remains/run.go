@@ -521,7 +521,7 @@ func (r *run) evidence(ctx context.Context) error {
 			return err
 		}
 		notes = tag.RowsAffected()
-		if tag, err = tx.Exec(ctx, `UPDATE erasure_event e SET live_store_gone_at = now(), live_store_relied_on = `+Words("e.identities")+`
+		if tag, err = tx.Exec(ctx, `UPDATE erasure_event e SET live_store_gone_at = now(), live_store_relied_on = `+Words+`
 			 WHERE live_store_gone_at IS NULL AND live_store_run <= $1`, r.id); err != nil {
 			return err
 		}

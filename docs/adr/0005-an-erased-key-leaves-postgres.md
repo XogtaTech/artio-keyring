@@ -192,8 +192,8 @@ servers with one name keep a run waiting.
 That a server is lost for good, no program finds out. An operator says so on the primary's host, with a
 name: `clean -forget server:<name> -by <who>`, or `index:<name>` for a file that was deleted. `clean_word`
 has who, what and when. The run names what it relied on (`clean_run.relied_on`), and so does each erasure
-(`erasure_event.live_store_relied_on`) when that person's key was there at the time or later. The answer to
-an erasure has it already, as `operators_word`.
+(`erasure_event.live_store_relied_on`), with every word that there was. The answer to an erasure has them
+already, as `operators_word`.
 
 ## What the date says, and what not
 

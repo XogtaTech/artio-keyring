@@ -231,9 +231,23 @@ type Attestation struct {
 	// the person once more is told. DumpsRecorded is that this vault has a record of dumps at all.
 	LiveStoreGoneAt, DumpsGoneAt *time.Time
 	DumpsRecorded                bool
+
+	// DumpsWord is which places that kept dumps an operator said have none any more, as JSON: what
+	// DumpsGoneAt relied on, and without a date what one will rely on. DumpsWordUnknown is that
+	// the date is from before that was recorded, so that it may have relied on one.
+	DumpsWord        json.RawMessage
+	DumpsWordUnknown bool
+	// DumpsWaitFor is the places, by id, that may keep dumps: each has to answer that it has none
+	// from before the erasure. 'unknown' is one that a restored vault does not know of.
+	DumpsWaitFor []string
+
+	// What could not be read after the erasure was done, so that the answer has to say so: anything of
+	// the live store, of the dumps, or of the places that DumpsWaitFor is. Unread is why, for the log.
+	LiveStoreUnread, DumpsUnread, WaitForUnread bool
+	Unread                                      error
 }
 
-// goneSince fills in the dates of an erasure that destroyed nothing any more, from those that did.
+// tellSince fills in the dates of an erasure that destroyed nothing any more, from those that did.
 // Each of them has to have a date, and the latest counts. A dump is without a key from the first
 // one on that names its erasure: so the key is gone when none is kept that is older than that
 // one, or than any after it.
@@ -242,21 +256,52 @@ type Attestation struct {
 // database's. A clean-up that is proved came after it, so the later of the two is said; a dump
 // counts when its date is not before it. An erasure that does not say whether it destroyed a key,
 // as a release up to v1.7.1 wrote it, is taken for one that did.
-func goneSince(ctx context.Context, tx pgx.Tx, att *Attestation, destroyed bool) error {
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM vault_dump)`).Scan(&att.DumpsRecorded); err != nil {
-		return fmt.Errorf("pgstore: looking for a record of dumps: %w", err)
+//
+// It is read after the commit, and only fills the answer: whatever goes wrong here is said in it, and
+// the erasure stands. The last of the reads needs a right that a hardened server may not give.
+func (s *Store) tellSince(ctx context.Context, att *Attestation, destroyed bool) {
+	ctx, done := context.WithTimeout(ctx, tellWithin)
+	defer done()
+	read := func(what string, unread *bool, q string, args []any, into ...any) {
+		if err := s.pool.QueryRow(ctx, q, args...).Scan(into...); err != nil {
+			*unread = true
+			att.Unread = errors.Join(att.Unread, fmt.Errorf("pgstore: reading %s: %w", what, err))
+		}
 	}
-	if destroyed {
-		return nil
+	read("what an operator said of servers and files", &att.LiveStoreUnread, `SELECT coalesce(`+remains.Words+`, '[]')`, nil, &att.OperatorsWord)
+	if !destroyed {
+		read("since when a key is gone from the live store", &att.LiveStoreUnread, `
+			SELECT CASE WHEN bool_and(live_store_gone_at IS NOT NULL) THEN max(greatest(live_store_gone_at, erased_at)) END
+			  FROM erasure_event WHERE canonical_id = ANY ($1) AND key_destroyed IS NOT FALSE`, []any{att.Identities}, &att.LiveStoreGoneAt)
 	}
-	if err := tx.QueryRow(ctx, `
-		SELECT CASE WHEN bool_and(live IS NOT NULL) THEN max(live) END, CASE WHEN bool_and(dumps IS NOT NULL) THEN max(dumps) END FROM (
-		       SELECT CASE WHEN live_store_gone_at IS NOT NULL THEN greatest(live_store_gone_at, erased_at) END AS live, (SELECT min(older_gone_at) FROM vault_dump
-		              WHERE number >= (SELECT min(number) FROM vault_dump WHERE e.id = ANY (erasures)) AND older_gone_at >= e.erased_at) AS dumps
-		         FROM erasure_event e WHERE canonical_id = ANY ($1) AND key_destroyed IS NOT FALSE) x`, att.Identities).Scan(&att.LiveStoreGoneAt, &att.DumpsGoneAt); err != nil {
-		return fmt.Errorf("pgstore: reading since when a key is gone: %w", err)
+	read("whether there is a record of dumps", &att.DumpsUnread, `SELECT EXISTS (SELECT 1 FROM vault_dump)`, nil, &att.DumpsRecorded)
+	if !destroyed {
+		read("since when a key is gone from the dumps", &att.DumpsUnread, `
+			SELECT CASE WHEN bool_and(dumps IS NOT NULL) THEN max(dumps) END FROM (
+			       SELECT (`+datedBy("older_gone_at")+`) AS dumps FROM erasure_event e WHERE canonical_id = ANY ($1) AND key_destroyed IS NOT FALSE) x`,
+			[]any{att.Identities}, &att.DumpsGoneAt)
 	}
-	return nil
+	// With a date everything that the rows with the dates relied on, which is written once, and without
+	// one everything there is. No times are compared, for the reason that remains.Words has.
+	read("what an operator said of dumps", &att.DumpsUnread, `
+		WITH d AS (SELECT d.relied_on FROM erasure_event e CROSS JOIN LATERAL (`+datedBy("*")+`) d
+		            WHERE $2::timestamptz IS NOT NULL AND e.canonical_id = ANY ($1) AND e.key_destroyed IS NOT FALSE)
+		SELECT coalesce(jsonb_agg(jsonb_build_object('id', w.id, 'target', w.target, 'about', w.about, 'by', w.said_by, 'at', w.said_at) ORDER BY w.id), '[]'),
+		       EXISTS (SELECT 1 FROM d WHERE relied_on IS NULL)
+		  FROM dump_word w
+		 WHERE $2::timestamptz IS NULL OR w.id IN (SELECT unnest(relied_on) FROM d)`, []any{att.Identities, att.DumpsGoneAt}, &att.DumpsWord, &att.DumpsWordUnknown)
+	if att.DumpsGoneAt == nil {
+		read("which places may keep a dump", &att.WaitForUnread, `SELECT ARRAY(SELECT dump_targets())`, nil, &att.DumpsWaitFor)
+	}
+}
+
+// tellWithin is how long an erasure that is done waits for the rest of its answer.
+var tellWithin = 5 * time.Second
+
+// datedBy is SQL for the row of vault_dump whose date an erasure e has.
+func datedBy(column string) string {
+	return `SELECT ` + column + ` FROM vault_dump WHERE number >= (SELECT min(number) FROM vault_dump WHERE e.id = ANY (erasures))
+		AND older_gone_at >= e.erased_at ORDER BY older_gone_at, number LIMIT 1`
 }
 
 // RetainedCopy is what survives an erasure under a legal obligation.
@@ -490,12 +535,6 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	if err := writeNotes(ctx, tx, dropped); err != nil {
 		return nil, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT coalesce(`+remains.Words("$1::text[]")+`, '[]')`, att.Identities).Scan(&att.OperatorsWord); err != nil {
-		return nil, fmt.Errorf("pgstore: reading what an operator said: %w", err)
-	}
-	if err := goneSince(ctx, tx, att, len(dropped) > 0); err != nil {
-		return nil, err
-	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("pgstore: commit: %w", err)
@@ -512,6 +551,7 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	// database", which on the next batch means minting a fresh key for someone
 	// the attestation says is gone.
 	s.index.NoteErased(att.Identities, now)
+	s.tellSince(ctx, att, len(dropped) > 0)
 	return att, nil
 }
 
