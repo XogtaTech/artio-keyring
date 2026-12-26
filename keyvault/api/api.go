@@ -574,8 +574,14 @@ func dumpsJSON(att *pgstore.Attestation) map[string]any {
 		out["note"] = "This vault has no record of dumps. Any that was made before the erasure, by whomever, has the wrapped key."
 	}
 	if len(att.DumpsWord) > len("[]") {
-		out["note"] = out["note"].(string) + " Of some places that kept dumps only an operator said that nothing is left there. " +
-			"Who, of which and when is under operators_word; a date relies on it."
+		out["note"] = out["note"].(string) + " Of some places that kept dumps only an operator said that nothing is left there; a date relies on it. " +
+			"Who, of which and when is under operators_word as this vault was given it, and is not verified."
+	}
+	if att.DumpsWordUnknown {
+		if len(att.DumpsWord) <= len("[]") {
+			out["operators_word"] = nil
+		}
+		out["note"] = out["note"].(string) + " Whether this date relied on an operator's word is not recorded: it was written before that was."
 	}
 	return out
 }

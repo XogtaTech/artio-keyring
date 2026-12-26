@@ -501,7 +501,7 @@ ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_gone_at timestampt
 -- name. NULL is from a release that did not say.
 ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS key_destroyed boolean;
 ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_run bigint; -- the first run that saw it
-ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_relied_on jsonb; -- as clean_run.relied_on, for this person's key
+ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_relied_on jsonb; -- every clean_word that there was then
 CREATE INDEX IF NOT EXISTS erasure_event_waiting_idx ON erasure_event (erased_at) WHERE live_store_gone_at IS NULL;
 
 -- The only thing that a standby's host may do here. An answer counts for the run at work, of
@@ -574,11 +574,12 @@ CREATE TABLE IF NOT EXISTS dump_word (
     target     text        NOT NULL CHECK (target ~ '^([0-9a-f]{32}|unknown)$'),
     about      text        NOT NULL, -- where it was, or why it is unknown
     said_by    text        NOT NULL CHECK (btrim(said_by) <> ''),
-    said_at    timestamptz NOT NULL, -- as given, by the clock of the vault's host
+    said_at    timestamptz NOT NULL, -- as given, by the clock of the vault's host; not a day ahead of this one's
     written_at timestamptz NOT NULL DEFAULT now(), -- this database's own time, whatever is given
     UNIQUE (target, said_by, said_at)
 );
--- The words that there were when the row got its date, by id. The trigger writes it.
+-- The words that there were when the row got its date, by id. The trigger writes it. With a date and
+-- without this, the date is from before that was recorded, and may have relied on one.
 ALTER TABLE vault_dump ADD COLUMN IF NOT EXISTS relied_on bigint[];
 
 CREATE OR REPLACE FUNCTION dump_word_is_evidence() RETURNS trigger AS $$
@@ -587,6 +588,10 @@ BEGIN
         RAISE EXCEPTION 'what an operator said is evidence, and is not changed or deleted' USING ERRCODE = 'restrict_violation';
     END IF;
     NEW.written_at := clock_timestamp();
+    IF NEW.said_at > NEW.written_at + interval '1 day' THEN
+        RAISE EXCEPTION 'what % said of % has the time %, which is still to come (it is %)', NEW.said_by, NEW.target, NEW.said_at, NEW.written_at
+            USING ERRCODE = 'restrict_violation', HINT = 'A clock was ahead when it was said, or this server''s is behind now. It has to be said again.';
+    END IF;
     RETURN NEW;
 END $$ LANGUAGE plpgsql;
 

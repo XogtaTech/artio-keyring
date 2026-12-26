@@ -19,19 +19,23 @@ func TestAnErasureSaysSinceWhenTheKeyIsGone(t *testing.T) {
 		at    any
 		says  string
 	}{
-		"live store, no date":       {pgstore.Attestation{}, liveStoreJSON, "pending", nil, "There is no such date yet"},
-		"live store":                {pgstore.Attestation{LiveStoreGoneAt: &at}, liveStoreJSON, "gone", "2026-02-03T04:05:06Z", "was proved to be gone"},
-		"dumps, no date":            {pgstore.Attestation{DumpsRecorded: true}, dumpsJSON, "pending", nil, "There is no date yet"},
-		"dumps":                     {pgstore.Attestation{DumpsRecorded: true, DumpsGoneAt: &at}, dumpsJSON, "gone", "2026-02-03T04:05:06Z", "Copies that others made are not covered"},
-		"dumps that nobody records": {pgstore.Attestation{LiveStoreGoneAt: &at}, dumpsJSON, "unknown", nil, "no record of dumps"},
-		"dumps, on somebody's word": {pgstore.Attestation{DumpsRecorded: true, DumpsGoneAt: &at, DumpsWord: []byte(`[{"id": 1}]`)}, dumpsJSON, "gone", "2026-02-03T04:05:06Z", "only an operator said"},
+		"live store, no date":               {pgstore.Attestation{}, liveStoreJSON, "pending", nil, "There is no such date yet"},
+		"live store":                        {pgstore.Attestation{LiveStoreGoneAt: &at}, liveStoreJSON, "gone", "2026-02-03T04:05:06Z", "was proved to be gone"},
+		"dumps, no date":                    {pgstore.Attestation{DumpsRecorded: true}, dumpsJSON, "pending", nil, "There is no date yet"},
+		"dumps":                             {pgstore.Attestation{DumpsRecorded: true, DumpsGoneAt: &at}, dumpsJSON, "gone", "2026-02-03T04:05:06Z", "Copies that others made are not covered"},
+		"dumps that nobody records":         {pgstore.Attestation{LiveStoreGoneAt: &at}, dumpsJSON, "unknown", nil, "no record of dumps"},
+		"dumps, on somebody's word":         {pgstore.Attestation{DumpsRecorded: true, DumpsGoneAt: &at, DumpsWord: []byte(`[{"id": 1}]`)}, dumpsJSON, "gone", "2026-02-03T04:05:06Z", "only an operator said"},
+		"dumps, not recorded on whose word": {pgstore.Attestation{DumpsRecorded: true, DumpsGoneAt: &at, DumpsWord: []byte(`[]`), DumpsWordUnknown: true}, dumpsJSON, "gone", "2026-02-03T04:05:06Z", "is not recorded"},
 	} {
 		got := c.f(&c.att)
 		if got["state"] != c.state || got["gone_at"] != c.at || !strings.Contains(got["note"].(string), c.says) {
 			t.Errorf("%s: %v", name, got)
 		}
-		if relies := strings.Contains(got["note"].(string), "only an operator said"); relies != (len(c.att.DumpsWord) > 0) {
+		if relies := strings.Contains(got["note"].(string), "only an operator said"); relies != (len(c.att.DumpsWord) > 2) {
 			t.Errorf("%s: says that it relies on somebody's word: %v", name, relies)
+		}
+		if c.att.DumpsWordUnknown && got["operators_word"] != nil {
+			t.Errorf("%s: %v reads as if nobody's word was needed", name, got["operators_word"])
 		}
 	}
 }

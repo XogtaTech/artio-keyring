@@ -233,8 +233,10 @@ type Attestation struct {
 	DumpsRecorded                bool
 
 	// DumpsWord is which places that kept dumps an operator said have none any more, as JSON: what
-	// DumpsGoneAt relied on, and without a date what one will rely on.
-	DumpsWord json.RawMessage
+	// DumpsGoneAt relied on, and without a date what one will rely on. DumpsWordUnknown is that
+	// the date is from before that was recorded, so that it may have relied on one.
+	DumpsWord        json.RawMessage
+	DumpsWordUnknown bool
 }
 
 // goneSince fills in the dates of an erasure that destroyed nothing any more, from those that did.
@@ -262,19 +264,18 @@ func goneSince(ctx context.Context, tx pgx.Tx, att *Attestation, destroyed bool)
 	return nil
 }
 
-// dumpsWord fills in what operators said of places that kept dumps. A place that was given up
-// before a person's key was made never had it, so that word does not matter for them; written_at
-// decides, as it is never before the word was said, by a clock that is right. With a
-// date it is what the rows with the dates relied on, and those are written once.
+// dumpsWord fills in what operators said of places that kept dumps: with a date everything that the
+// rows with the dates relied on, which is written once, and without one everything there is. No
+// times are compared, for the reason that remains.Words has.
 func dumpsWord(ctx context.Context, tx pgx.Tx, att *Attestation) error {
 	if err := tx.QueryRow(ctx, `
+		WITH d AS (SELECT d.relied_on FROM erasure_event e CROSS JOIN LATERAL (`+datedBy("*")+`) d
+		            WHERE $2::timestamptz IS NOT NULL AND e.canonical_id = ANY ($1) AND e.key_destroyed IS NOT FALSE)
 		SELECT coalesce(jsonb_agg(jsonb_build_object('id', w.id, 'target', w.target, 'about', w.about, 'by', w.said_by,
-		                                             'at', w.said_at, 'written_at', w.written_at) ORDER BY w.id), '[]')
+		                                             'at', w.said_at, 'written_at', w.written_at) ORDER BY w.id), '[]'),
+		       EXISTS (SELECT 1 FROM d WHERE relied_on IS NULL)
 		  FROM dump_word w
-		 WHERE coalesce(w.written_at >= (SELECT min(created_at) FROM subject WHERE subject_id = ANY ($1)), true)
-		   AND ($2::timestamptz IS NULL OR w.id IN (
-		       SELECT unnest(d.relied_on) FROM erasure_event e CROSS JOIN LATERAL (`+datedBy("*")+`) d
-		        WHERE e.canonical_id = ANY ($1) AND e.key_destroyed IS NOT FALSE))`, att.Identities, att.DumpsGoneAt).Scan(&att.DumpsWord); err != nil {
+		 WHERE $2::timestamptz IS NULL OR w.id IN (SELECT unnest(relied_on) FROM d)`, att.Identities, att.DumpsGoneAt).Scan(&att.DumpsWord, &att.DumpsWordUnknown); err != nil {
 		return fmt.Errorf("pgstore: reading what an operator said of dumps: %w", err)
 	}
 	return nil
@@ -517,7 +518,7 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	if err := writeNotes(ctx, tx, dropped); err != nil {
 		return nil, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT coalesce(`+remains.Words("$1::text[]")+`, '[]')`, att.Identities).Scan(&att.OperatorsWord); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT coalesce(`+remains.Words+`, '[]')`).Scan(&att.OperatorsWord); err != nil {
 		return nil, fmt.Errorf("pgstore: reading what an operator said: %w", err)
 	}
 	if err := goneSince(ctx, tx, att, len(dropped) > 0); err != nil {

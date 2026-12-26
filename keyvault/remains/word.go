@@ -10,12 +10,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Words is SQL for the places that an operator said are no more, of those that matter for the
-// key of a person with these identities: the key was there at the time, or came later.
-func Words(identities string) string {
-	return `(SELECT jsonb_agg(` + wordJSON + ` ORDER BY w.id) FROM clean_word w
-	          WHERE coalesce(w.said_at >= (SELECT min(created_at) FROM subject WHERE subject_id = ANY (` + identities + `)), true))`
-}
+// Words is SQL for the places that an operator said are no more. All of them, for everybody: that one
+// was said before a person's key was made would be a comparison of two clocks, and a word that is
+// missing makes the evidence wrong, where one too many does not.
+const Words = `(SELECT jsonb_agg(` + wordJSON + ` ORDER BY w.id) FROM clean_word w)`
 
 const wordJSON = `jsonb_build_object('id', w.id, 'forgotten', w.name, 'about', w.about, 'by', w.said_by, 'as', w.os_user, 'at', w.said_at)`
 

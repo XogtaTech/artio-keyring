@@ -154,9 +154,12 @@ does not have the number used again, and makes the dump on the primary.
 is left there. That is a person's word, and a wrong one brings a date too early. So it is written down in
 `dump_word`, with who said it of which place and when, once and for good, before it counts for anything. Each
 date then has the words that there were (`vault_dump.relied_on`), which the trigger sees to. The answer to an
-erasure names those that matter for the person under `dumps.operators_word`: a place that was given up before
-their key was made never had it. A database that was restored can lack a word. Whoever writes the
-dates writes it again first, with the time at which it was said.
+erasure names all of them under `dumps.operators_word`; one too many does no harm. For a date from before they
+were recorded it says that. A database that was restored can lack a word. Whoever writes the dates
+writes it again first, with the time at which it was said.
+
+The name and the time are as the nightly run was given them, and whoever has the vault's login can write
+any: compare them with the audit log on the operator's machine.
 
 ### After a restore from a dump
 

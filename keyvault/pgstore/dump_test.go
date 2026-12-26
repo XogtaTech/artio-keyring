@@ -251,6 +251,7 @@ func TestADateNamesTheWordThatItReliedOn(t *testing.T) {
 	}
 	refused(t, pool, "dump_word_target_check", said("a disk", "ann"))
 	refused(t, pool, "dump_word_said_by_check", said(place, " "))
+	refused(t, pool, "which is still to come", `INSERT INTO dump_word (target, about, said_by, said_at) VALUES ('unknown', '', 'eve', now() + interval '25 hours')`)
 
 	answer("a:1", "ann") // no date yet, and it will rely on that
 	refused(t, pool, "READ COMMITTED", `BEGIN ISOLATION LEVEL REPEATABLE READ; UPDATE vault_dump SET older_gone_at = now() WHERE number = 2`)
@@ -264,10 +265,23 @@ func TestADateNamesTheWordThatItReliedOn(t *testing.T) {
 	do(t, pool, `INSERT INTO vault_dump (number, begun_at, erasures, purges, relied_on) SELECT 3, now(), array_agg(id), '{}', '{77}' FROM erasure_event WHERE subject_id = 'b:2'`)
 	refused(t, pool, "only its date is written", `UPDATE vault_dump SET relied_on = '{1}' WHERE number = 3`)
 	do(t, pool, `UPDATE vault_dump SET older_gone_at = now() WHERE number = 3`)
+	answer("b:2", "ann bob")
+	// No clock leaves one out: the person's key was made while it was ahead, or the word was written so.
+	do(t, pool, `UPDATE subject SET created_at = now() + interval '40 days'`)
+	answer("b:2", "ann bob")
+	answer("a:1", "ann")
 	do(t, pool, `ALTER TABLE dump_word DISABLE TRIGGER USER`)
 	do(t, pool, `UPDATE dump_word SET written_at = now() + interval '1 day' WHERE said_by = 'bob'`)
 	answer("b:2", "ann bob")
-	// A place that was given up before the person's key was made never had it.
-	do(t, pool, `UPDATE dump_word SET written_at = (SELECT min(created_at) FROM subject) - interval '1 day' WHERE said_by = 'ann'`)
-	answer("b:2", "bob")
+	do(t, pool, `INSERT INTO clean_word (name, about, system_id, said_by, os_user) VALUES ('server:x', '', '1', 'cid', 'cid')`)
+	att, err := s.Shred(ctx, "b:2", "once more")
+	if err != nil || !strings.Contains(string(att.OperatorsWord), `"cid"`) || att.DumpsWordUnknown {
+		t.Errorf("the live store's word is %s, dumps unknown %v (%v)", att.OperatorsWord, att.DumpsWordUnknown, err)
+	}
+	// A date from before the words were recorded does not say that there was none.
+	do(t, pool, `ALTER TABLE vault_dump DISABLE TRIGGER USER`)
+	do(t, pool, `UPDATE vault_dump SET relied_on = NULL WHERE number = 3`)
+	if att, err = s.Shred(ctx, "b:2", "once more"); err != nil || !att.DumpsWordUnknown || string(att.DumpsWord) != "[]" {
+		t.Errorf("a date from before: %s, unknown %v (%v)", att.DumpsWord, att.DumpsWordUnknown, err)
+	}
 }
