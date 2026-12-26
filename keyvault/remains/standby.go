@@ -118,6 +118,9 @@ func (s *side) primary(ctx context.Context) (*pgx.Conn, error) {
 		return nil, errors.New("remains: the primary's DSN cannot be read") // which it would quote
 	}
 	c.RuntimeParams["application_name"] = answering
+	// An answer waits for no standby: that is this side, and in a failover it is the primary by
+	// now. It comes back with the log, or the run is over.
+	c.RuntimeParams["synchronous_commit"] = "local"
 	conn, err := pgx.ConnectConfig(ctx, c)
 	if err != nil {
 		return nil, fmt.Errorf("remains: the primary's database, to answer: %w", err)
@@ -144,7 +147,9 @@ func (s *side) tell(ctx context.Context, primary *pgx.Conn, run int64, step int,
 		return fmt.Errorf("remains: this side follows no primary: %w", err)
 	}
 	// Of the place that was asked for, which this side had replayed before it looked.
-	if _, err := primary.Exec(ctx, `SELECT clean_answered($1, $2, $3, $4, $5::text::pg_lsn, $6)`, run, step, s.system, own, place, raw); err != nil {
+	short, done := context.WithTimeout(ctx, time.Minute) // a primary that went without a word
+	defer done()
+	if _, err := primary.Exec(short, `SELECT clean_answered($1, $2, $3, $4, $5::text::pg_lsn, $6)`, run, step, s.system, own, place, raw); err != nil {
 		return fmt.Errorf("remains: answering step %d: %w", step, err)
 	}
 	// Until the answer has come back with the log, the question looks open.

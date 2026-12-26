@@ -304,7 +304,14 @@ case_alone() {
       q "INSERT INTO clean_ask (run, step, what, after) SELECT max(id), 1, 'index', pg_current_wal_insert_lsn() FROM clean_run"; sleep 1; fi
     side "$PRIMARY" -wait-others 20s >"$W/primary.log" 2>&1 & HERE=$!; ended || die "after a run that was cut${how:+, $how}: $(why)"
     [ -z "$how" ] || grep -q "not at work any more" "$W/standby.log" || die "the answer to the run before was not late: this shows nothing"
-    gone "after a cut"; n=$((n + 1)); done; }
+    gone "after a cut"; n=$((n + 1)); done;
+  # A primary whose commits wait for a standby that is there no more, as in a failover: the answer does not.
+  q "INSERT INTO clean_run (system_id, timeline) SELECT system_id, timeline FROM clean_run LIMIT 1"; q "INSERT INTO clean_ask (run, step, what, after) SELECT max(id), 1, 'hello', pg_current_wal_insert_lsn() FROM clean_run"
+  docker exec -e PGOPTIONS="-c synchronous_commit=local" "$PRIMARY" psql -U postgres -qAtc "ALTER SYSTEM SET synchronous_standby_names = 'nobody'" -c "SELECT pg_reload_conf()" >/dev/null; sleep 1; t=$SECONDS
+  side "$STANDBY" -wait-run 5s >"$W/standby.log" 2>&1 & THERE=$!; while kill -0 "$THERE" 2>/dev/null && [ $((SECONDS - t)) -lt 45 ]; do sleep 1; done
+  docker exec -e PGOPTIONS="-c synchronous_commit=local" "$PRIMARY" psql -U postgres -qAtc "ALTER SYSTEM SET synchronous_standby_names = 'standby1'" -c "SELECT pg_reload_conf()" >/dev/null
+  [ $((SECONDS - t)) -lt 45 ] || die "the standby's side waits for itself"; wait "$THERE" 2>/dev/null || true
+  [ "$(q "SELECT count(*) FROM clean_answer WHERE run = (SELECT max(id) FROM clean_run)")" = 1 ] || die "it gave no answer: this shows nothing"; echo "   it answered and ended after $((SECONDS - t)) s, though no commit gets through on the primary"; }
 
 case_pending() {
   say "what keeps it pending"
