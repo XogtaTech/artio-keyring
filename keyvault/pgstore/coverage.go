@@ -38,7 +38,11 @@ func (s *Store) Ping(ctx context.Context) error {
 // from the rotation index without visiting the rows.
 type CoverageSnapshot struct {
 	Versions map[int]bool
-	At       time.Time
+	// Unknown is the versions this vault holds of which it was not found out in time whether a
+	// key is under them, and LacksUnknown the same of any version that it does not hold.
+	Unknown      []int
+	LacksUnknown bool
+	At           time.Time
 	// Retained is the versions of the restricted KEK that retained copies sit under. Nil
 	// while it was not read: not yet, or by a vault without that KEK, which does not ask. That table has no index
 	// by version, so it is read less often.
@@ -87,7 +91,7 @@ func (s *Store) RetirableFrom(c CoverageSnapshot) []int {
 	current := s.CurrentKEKVersion()
 	var out []int
 	for _, v := range s.UnwrappableVersions() {
-		if v != current && !c.Versions[v] {
+		if v != current && !c.Versions[v] && !slices.Contains(c.Unknown, v) {
 			out = append(out, v)
 		}
 	}
@@ -95,40 +99,34 @@ func (s *Store) RetirableFrom(c CoverageSnapshot) []int {
 	return out
 }
 
-// coverageVersions lists the KEK versions live keys sit under.
+// coverageWithin finds the KEK versions that live keys sit under, with limit for each question.
 //
-// subject_rotation_idx is partial on exactly this predicate and ordered by
-// dek_version, so the recursive form below hops from one version to the next
-// with an index probe each (a loose index scan, which Postgres does not do for
-// SELECT DISTINCT before version 18). The cost is a handful of probes however
-// many rows there are, where DISTINCT or GROUP BY would read the index end to
-// end.
-func (s *Store) coverageVersions(ctx context.Context) (map[int]bool, error) {
-	rows, err := s.pool.Query(ctx, `
-		WITH RECURSIVE v(dek_version) AS (
-		    (SELECT dek_version FROM subject
-		      WHERE dek_ct IS NOT NULL AND shredded_at IS NULL
-		      ORDER BY dek_version LIMIT 1)
-		    UNION ALL
-		    SELECT (SELECT dek_version FROM subject
-		             WHERE dek_ct IS NOT NULL AND shredded_at IS NULL
-		               AND dek_version > v.dek_version
-		             ORDER BY dek_version LIMIT 1)
-		      FROM v WHERE v.dek_version IS NOT NULL)
-		SELECT dek_version FROM v WHERE dek_version IS NOT NULL`)
+// subject_rotation_idx is partial on exactly this predicate and ordered by dek_version, so each
+// question is a probe of it (a loose index scan, which Postgres does not do for SELECT DISTINCT
+// before version 18), however many rows there are, where DISTINCT or GROUP BY would read the
+// index end to end. It is not a probe for a version whose rows have all moved, until a VACUUM has
+// removed their entries. Hence a question for each version, so that one of them holds up no other.
+func (s *Store) coverageWithin(ctx context.Context, limit time.Duration) (c CoverageSnapshot, err error) {
+	lacking, known, err := s.versionsNotHeld(ctx, limit)
 	if err != nil {
-		return nil, fmt.Errorf("pgstore: reading coverage: %w", err)
+		return c, err
 	}
-	defer rows.Close()
-	out := map[int]bool{}
-	for rows.Next() {
-		var v int
-		if err := rows.Scan(&v); err != nil {
-			return nil, fmt.Errorf("pgstore: scanning coverage: %w", err)
+	c = CoverageSnapshot{Versions: map[int]bool{}, LacksUnknown: !known, At: time.Now()}
+	for _, v := range lacking {
+		c.Versions[v] = true
+	}
+	for _, v := range s.op.Versions() {
+		row, timedOut, err := s.lastSubjectIn(ctx, limit, v, v+1, "")
+		switch {
+		case err != nil:
+			return c, fmt.Errorf("pgstore: reading coverage: %w", err)
+		case timedOut:
+			c.Unknown = append(c.Unknown, v)
+		case row.found:
+			c.Versions[v] = true
 		}
-		out[v] = true
 	}
-	return out, rows.Err()
+	return c, nil
 }
 
 // retainedVersions lists the versions of the restricted KEK that retained copies sit under.
@@ -185,18 +183,29 @@ func (s *Store) RefreshCoverage(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c.reads.Add(1)
-	versions, err := s.coverageVersions(ctx)
 	c.mu.RLock()
-	next := CoverageSnapshot{Versions: versions, At: time.Now(), Retained: c.snap.Retained, retainedAt: c.snap.retainedAt}
+	first := !c.have
 	c.mu.RUnlock()
-	c.mu.Lock()
-	if err != nil {
-		c.err = err
+	next, err := CoverageSnapshot{}, error(nil)
+	// Whoever waits for the first answer gets what can be said at once, and the rest later.
+	for _, limit := range []time.Duration{kekCheckTimeout, timeout} {
+		if limit == kekCheckTimeout && !first {
+			continue
+		}
+		next, err = s.coverageWithin(ctx, limit)
+		c.mu.Lock()
+		if err != nil {
+			c.err = err
+			c.mu.Unlock()
+			return err
+		}
+		next.Retained, next.retainedAt = c.snap.Retained, c.snap.retainedAt
+		c.snap, c.have, c.err = next, true, nil
 		c.mu.Unlock()
-		return err
+		if len(next.Unknown) == 0 && !next.LacksUnknown {
+			break
+		}
 	}
-	c.snap, c.have, c.err = next, true, nil
-	c.mu.Unlock()
 	// The vault serves on the part above, so it does not wait for this one, nor for one that
 	// fails: what is known of the copies stays as it was, and it is asked again next time.
 	if s.restricted != nil && time.Since(next.retainedAt) > retainedCoverageEvery {

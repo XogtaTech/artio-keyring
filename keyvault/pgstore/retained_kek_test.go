@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,6 +213,7 @@ func TestADamagedKeyKeepsNoOtherUnderTheOldKEK(t *testing.T) {
 	if got, err := s.RetirableOf(ctx, KindOperational); err != nil || len(got) != 0 {
 		t.Errorf("the operational versions %v can go, %v", got, err)
 	}
+	startsWithWhatIsLeft(t, s, KindOperational)
 	// The ones that moved are the keys they were, read from the rows alone.
 	if s.op, err = subjectkey.NewSet(s.op.KEK(2)); err != nil {
 		t.Fatal(err)
@@ -252,6 +254,7 @@ func TestADamagedCopyKeepsNoOtherUnderTheOldKEK(t *testing.T) {
 	if got, err := s.RetirableOf(ctx, KindRestricted); err != nil || len(got) != 0 {
 		t.Errorf("the restricted versions %v can go, %v", got, err)
 	}
+	startsWithWhatIsLeft(t, s, KindRestricted)
 	for _, id := range who[1:] {
 		if _, err := s.Investigate(ctx, id, "FIU", "case-1"); err != nil {
 			t.Errorf("%s: %v", id, err)
@@ -325,5 +328,146 @@ func TestARotationGetsPastManyDamagedRows(t *testing.T) {
 		if _, err := s.RotateKind(ctx, kind, 7, "", auth, 1, 2, nil); !errors.Is(err, ErrKEKNotHeld) {
 			t.Errorf("%s: version 7, which nobody has: %v", kind, err)
 		}
+	}
+}
+
+// startsWithWhatIsLeft: under version 1 there are only the rows now that a rotation left because
+// they do not open. That is no reason to refuse a start, and it is said. So it is with a wrong KEK
+// in the place of version 1: nothing that is left would open with the right one either, and what
+// moved is under version 2. Before the rotation came to its end that is no longer so.
+func startsWithWhatIsLeft(t *testing.T, s *Store, kind string) {
+	t.Helper()
+	ctx := context.Background()
+	set := &s.op
+	if kind == KindRestricted {
+		set = &s.restricted
+	}
+	was := *set
+	defer func() { *set = was }()
+	for _, prior := range []*subjectkey.KEK{was.KEK(1), randomKEK(t, kind, 1)} {
+		var err error
+		if *set, err = subjectkey.NewSet(prior, was.KEK(2)); err != nil {
+			t.Fatal(err)
+		}
+		s.keks.wrong = nil
+		checks, err := s.CheckKEKs(ctx)
+		if err != nil || !slices.ContainsFunc(checks, func(c KEKCheck) bool {
+			return c.Kind == kind && c.Version == 1 && c.LeftBehind && !c.Wrong()
+		}) {
+			t.Errorf("after the rotation a start has %+v, %v", checks, err)
+		}
+		s.FinishKEKChecks(ctx, checks, nil, time.Second, time.Second, nil, nil)
+		if s.KEKsWrong()[kind] != 1 || len(s.KEKsUnchecked()) != 0 {
+			t.Errorf("it is not said that a KEK opens nothing: %v, open %v", s.KEKsWrong(), s.KEKsUnchecked())
+		}
+		// The way out is the person's erasure, or the purge of the copy: tried in the api's tests.
+		// More rows than the rotation left, and one that did not get to the end.
+		for _, q := range []string{
+			`UPDATE rotation_event SET remaining = remaining - 1`,
+			`UPDATE rotation_event SET rewrapped = 20000 WHERE id = (SELECT max(id) FROM rotation_event)`,
+			`UPDATE rotation_event SET from_version = 7`,
+		} {
+			tx, err := s.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, `CREATE TABLE kept_events AS SELECT * FROM rotation_event`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.CheckKEKs(ctx); err == nil || !strings.Contains(err.Error(), "opens none") {
+				t.Errorf("after %s: %v", q, err)
+			}
+			if _, err := s.pool.Exec(ctx, `DELETE FROM rotation_event`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.pool.Exec(ctx, `INSERT INTO rotation_event SELECT * FROM kept_events`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.pool.Exec(ctx, `DROP TABLE kept_events`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// A rotation that was cut in the middle, as by a caller that went away between two calls. With the
+// right prior KEK a start goes through, a damaged key among the others or not. With a wrong one it
+// is refused, although a rotation is on record: most of those under it could be served. And
+// nothing excuses the KEK in use.
+func TestAStartInTheMiddleOfARotation(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	who := subjectsN(9)
+	if _, err := s.Keys(ctx, "d", who); err != nil {
+		t.Fatal(err)
+	}
+	damage := func(where string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE subject SET dek_ct = set_byte(dek_ct, 20, get_byte(dek_ct, 20) # 1) WHERE `+where); err != nil {
+			t.Fatal(err)
+		}
+	}
+	damage(`subject_id = (SELECT max(subject_id) FROM subject)`)
+	grow(t, s, 2)
+	if _, err := s.Rotate(ctx, 1, approved(1, 2), 2, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A call that saw 20,000 rows and has five left.
+	if _, err := pool.Exec(ctx, `UPDATE rotation_event SET rewrapped = 20000`); err != nil {
+		t.Fatal(err)
+	}
+	checks, err := s.CheckKEKs(ctx)
+	if err != nil || checks[0].Rows != 5 || checks[0].Opened != 4 || checks[0].LeftBehind {
+		t.Errorf("with the right KEKs: %+v, %v", checks, err)
+	}
+	right := s.op
+	if s.op, err = subjectkey.NewSet(randomKEK(t, KindOperational, 1), right.KEK(2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CheckKEKs(ctx); err == nil || !strings.Contains(err.Error(), "version 1 opens none of 5") {
+		t.Errorf("with a wrong prior one: %v", err)
+	}
+
+	// To the end, and once more to another version: two that are not in use, and what is left.
+	s.op = right
+	if _, err := s.Rotate(ctx, 1, approved(1, 2), 100, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	damage(`subject_id = (SELECT min(subject_id) FROM subject)`)
+	grow(t, s, 3)
+	if p, err := s.Rotate(ctx, 2, approved(2, 3), 100, 0, nil); err != nil || p.Remaining != 1 {
+		t.Fatal(p, err)
+	}
+	if checks, err = s.CheckKEKs(ctx); err != nil || !checks[0].LeftBehind || !checks[1].LeftBehind || checks[2].Opened != 5 {
+		t.Errorf("one left under each of two: %+v, %v", checks, err)
+	}
+	// The other KEK's rotation comes later and leaves nothing: that says nothing of this one.
+	other := approved(1, 2)
+	other.MergeCommit = strings.Repeat("ab", 20)
+	if err := s.recordRotation(ctx, RotationProgress{Kind: KindRestricted, From: 1, To: 2, Rewrapped: 7}, other); err != nil {
+		t.Fatal(err)
+	}
+	if checks, err = s.CheckKEKs(ctx); err != nil || !checks[0].LeftBehind {
+		t.Errorf("after a rotation of the other KEK: %+v, %v", checks, err)
+	}
+	// More than it left: somebody brought rows back.
+	if _, err := pool.Exec(ctx, `INSERT INTO subject (subject_id, canonical_id, key_id, dek_ct, dek_version) VALUES ('z:1', 'z:1', 'k', '\x01', 1), ('z:2', 'z:2', 'k', '\x01', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CheckKEKs(ctx); err == nil || !strings.Contains(err.Error(), "A rotation left 1 rows under it that did not open, and there are 3 now") {
+		t.Errorf("more than a rotation left: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM subject WHERE subject_id LIKE 'z:%'`); err != nil {
+		t.Fatal(err)
+	}
+	damage(`dek_version = 3`)
+	if _, err := s.CheckKEKs(ctx); err == nil || !strings.Contains(err.Error(), "version 3 opens none") {
+		t.Errorf("the KEK in use opens nothing: %v", err)
 	}
 }

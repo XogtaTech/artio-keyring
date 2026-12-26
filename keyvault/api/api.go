@@ -242,7 +242,15 @@ func Routes(o Options) http.Handler {
 func WatchKEKs(ctx context.Context, store *pgstore.Store, reg *metrics.Registry) {
 	missing := reg.NewGauge("artio_keyring_missing_kek_versions",
 		"KEK versions that rows are recorded under and that this vault was not given.", "kind")
+	unchecked := reg.NewGauge("artio_keyring_kek_questions_open",
+		"KEK versions not tried on the rows under them yet, and whether one is missing where that is not known: 0 when all is known.", "kind")
+	wrong := reg.NewGauge("artio_keyring_wrong_kek_versions",
+		"KEK versions that open none of the rows under them.", "kind")
 	look := func() {
+		for _, kind := range []string{pgstore.KindOperational, pgstore.KindRestricted} {
+			unchecked.With(kind).Set(float64(store.KEKsUnchecked()[kind]))
+			wrong.With(kind).Set(float64(store.KEKsWrong()[kind]))
+		}
 		c, err := store.CachedCoverage(ctx)
 		if err != nil {
 			return

@@ -366,6 +366,14 @@ Operational flags worth knowing:
   rest. `-check-keks` ends with an error for it, `-match-hex-keks` with status 3 when everything
   that is here matches, `/readyz` has it under `warnings`, and
   `artio_keyring_missing_kek_versions` counts such versions.
+- **A KEK that is here and opens nothing:** the one in use ends the start. So does a prior one, unless
+  what is under it is what a rotation tried and left as damaged. Then the vault serves the others,
+  `/readyz` has a warning, and `artio_keyring_wrong_kek_versions` counts it. The log of the rotation names
+  the people: erase them, purge the copy, or bring the row back from a backup, and the KEK can go.
+- **What a start could not find out in two seconds** (`kek check: NOT CHECKED`) it asks again beside its work:
+  `artio_keyring_kek_questions_open` is 0 when all is known. `-check-keks` waits for it, and ends with 4 when
+  it does not get to know. After a rotation of a large vault that is a sign that no `VACUUM` could
+  clean up, because of an old transaction.
 
 ## Authorised reads
 

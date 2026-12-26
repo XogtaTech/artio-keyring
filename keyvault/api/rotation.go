@@ -26,7 +26,7 @@ import (
 // twenty thousand is about seven seconds — comfortably inside a client timeout
 // with room for a slower disk. Fifty thousand was eighteen seconds against a
 // thirty second timeout, which is not margin, it is luck.
-const maxRowsPerCall = 20_000
+const maxRowsPerCall = pgstore.MaxRowsPerCall
 
 type coverageResponse struct {
 	Current   int            `json:"current_version"`
@@ -118,7 +118,10 @@ type rotateRequest struct {
 	Kind  string `json:"kind,omitempty"`
 	From  int    `json:"from"`
 	Batch int    `json:"batch,omitempty"`
-	Max   int    `json:"max,omitempty"`
+	// Max is taken and makes no difference: each call looks at up to maxRowsPerCall rows. What
+	// the vault records of a call says by that number whether it saw every row, and a start relies
+	// on it (pgstore, leftBehind); one that looked at fewer would be on record as a whole rotation.
+	Max int `json:"max,omitempty"`
 	// Place is that of the answer before, to go on behind the rows it looked at. Without one a
 	// call begins at the first row that is left.
 	Place         string                 `json:"place,omitempty"`
@@ -160,14 +163,10 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 	// report nothing until it finished and lose the report if anything blinked.
 	// The work already done survives either way — each batch commits — so the
 	// caller simply asks again.
-	max := req.Max
-	if max <= 0 || max > maxRowsPerCall {
-		max = maxRowsPerCall
-	}
 	if req.Kind == "" {
 		req.Kind = pgstore.KindOperational
 	}
-	req.Batch = min(req.Batch, max)
+	req.Batch = min(req.Batch, maxRowsPerCall)
 	var at place
 	if req.Place != "" {
 		var known bool
@@ -176,7 +175,7 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	progress, err := s.store.RotateKind(r.Context(), req.Kind, req.From, at.after, req.Authorization, req.Batch, max, nil) // nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable -- Rotate returns the partial progress with its error by design (each batch commits), and the error branch reports only how many were rewrapped
+	progress, err := s.store.RotateKind(r.Context(), req.Kind, req.From, at.after, req.Authorization, req.Batch, maxRowsPerCall, nil) // nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable -- Rotate returns the partial progress with its error by design (each batch commits), and the error branch reports only how many were rewrapped
 	if s.writeReplicationPaused(w, err, "rotation is",
 		"batches already committed stand; retry once a standby is in sync to move the rest",
 		map[string]any{"rewrapped": progress.Rewrapped}) {
