@@ -606,8 +606,9 @@ CREATE TABLE IF NOT EXISTS dump_word (
 CREATE OR REPLACE FUNCTION dump_targets() RETURNS SETOF text AS $$
     SELECT id FROM dump_target t WHERE NOT EXISTS (SELECT 1 FROM dump_word w WHERE w.target = t.id)
     UNION ALL
-    SELECT 'unknown' FROM vault_database HAVING (count(*) > 1 OR NOT coalesce(bool_or(database = vault_database_here()), false))
-       AND NOT EXISTS (SELECT 1 FROM dump_word WHERE target = 'unknown' AND said_in = (SELECT max(id) FROM vault_database))
+    SELECT 'unknown' FROM vault_database
+    HAVING NOT coalesce(bool_or(database = vault_database_here()), false) -- restored, and nothing was said here yet
+        OR count(*) > 1 AND NOT EXISTS (SELECT 1 FROM dump_word WHERE target = 'unknown' AND said_in = (SELECT max(id) FROM vault_database))
     ORDER BY 1
 $$ LANGUAGE sql STABLE;
 
