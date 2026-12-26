@@ -86,7 +86,11 @@ func TestServe(t *testing.T) {
 		t.Fatalf("no server for %q", kms)
 	}
 	write := func(name, content string) {
-		if err := os.WriteFile(at(name), []byte(content), 0o600); err != nil {
+		// Beside it and then renamed, or a script that reads it meanwhile finds it empty.
+		if err := os.WriteFile(at(name+".new"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(at(name+".new"), at(name)); err != nil {
 			t.Fatal(err)
 		}
 	}
