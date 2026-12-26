@@ -79,6 +79,11 @@ func Send(c *http.Client, req *http.Request) ([]byte, *http.Response, error) {
 		clear(body)
 		return nil, resp, kms.Unavailable(err)
 	}
+	// A server whose handler ends because the caller has gone still sends an empty 200, and it can
+	// arrive just as the time is up. That is no answer.
+	if err := req.Context().Err(); err != nil && resp.StatusCode == http.StatusOK && len(body) == 0 {
+		return nil, resp, kms.Unavailable(err)
+	}
 	if len(body) > MaxAnswer {
 		clear(body)
 		return nil, resp, fmt.Errorf("the answer is over %d bytes", MaxAnswer)
