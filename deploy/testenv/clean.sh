@@ -70,7 +70,9 @@ server() { # server <container>
   docker exec -u root "$1" sh -c "mkdir -p /run/artio-keyring-clean && chown postgres /run/artio-keyring-clean && rm -f $CONF
     grep -q artio-keyring-clean $DATA/postgresql.conf || printf \"wal_compression = off\nwal_keep_size = 64MB\nmin_wal_size = 512MB\ninclude_if_exists = '$CONF'\n\" >>$DATA/postgresql.conf"
   docker cp -q "$W/clean" "$1:/usr/local/bin/keyring-clean"; docker cp -q "$W/looks-linux" "$1:/usr/local/bin/looks"; docker cp -q "$W/answer" "$1:/tmp/answer"
-  echo "host=/var/run/postgresql user=$VAULT password=vault dbname=$DB" >"$W/owner"; docker cp -q "$W/owner" "$1:/tmp/owner"
+  # The account of Postgres may log in as the vault's owner over the socket, and has no password for it.
+  docker exec -u postgres "$1" sh -c "grep -q map=vault $DATA/pg_hba.conf || { sed -i '1i local $DB $VAULT peer map=vault' $DATA/pg_hba.conf; echo 'vault postgres $VAULT' >>$DATA/pg_ident.conf; }"
+  echo "host=/var/run/postgresql user=$VAULT dbname=$DB" >"$W/owner"; docker cp -q "$W/owner" "$1:/tmp/owner"
   docker exec -u root "$1" sh -c 'chown postgres /tmp/answer /tmp/owner; chmod 600 /tmp/answer /tmp/owner'
   docker exec -u postgres "$1" psql -U postgres -qAtc "SELECT pg_reload_conf()" >/dev/null; }
 server "$PRIMARY"; server "$STANDBY"
@@ -457,7 +459,7 @@ case_hostile() {
   paths; from_now; clean || rc=$?; echo "   exit $rc, $(why | cut -c1-150)"; as_login operator function
   # Nor is the owner somebody with more rights, or somebody else.
   q "ALTER ROLE $VAULT SUPERUSER"; clean && die "a superuser as the owner"; grep -q "belong to a superuser" "$W/primary.log" || die "a superuser as the owner: $(tail -n 1 "$W/primary.log")"; q "ALTER ROLE $VAULT NOSUPERUSER"
-  docker exec "$PRIMARY" sh -c "sed 's/user=$VAULT password=vault/user=$DB password=answers/' /tmp/owner >/tmp/another; chown postgres /tmp/another; chmod 600 /tmp/another"
+  docker exec "$PRIMARY" sh -c "sed 's/user=$VAULT/user=$DB password=answers/' /tmp/owner >/tmp/another; chown postgres /tmp/another; chmod 600 /tmp/another"
   side "$PRIMARY" -owner-dsn-file /tmp/another >"$W/primary.log" 2>&1 && die "somebody else as the owner"; grep -q "does not own the table subject" "$W/primary.log" || die "somebody else: $(tail -n 1 "$W/primary.log")"
   v -c "SET search_path = public" -c "DROP SCHEMA evil CASCADE" -c "ALTER TABLE clean_run DROP COLUMN d" -c "ALTER TABLE clean_place DROP COLUMN IF EXISTS g" -c "ALTER TABLE clean_pass NO FORCE ROW LEVEL SECURITY" -c "ALTER TABLE clean_pass DISABLE ROW LEVEL SECURITY" >/dev/null 2>&1 || die "taking it away"
   q "ALTER DATABASE $DB RESET search_path"; "$W/artio-keyringd" -migrate >"$W/migrate.log" 2>&1 || die "the schema again"; stop; start -kek-version $KEK_VERSION; cleans "and then"; gone "and then"; }
