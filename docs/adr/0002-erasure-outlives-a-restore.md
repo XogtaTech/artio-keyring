@@ -170,7 +170,16 @@ than one the dates wait for the word `unknown`: that there are no dumps but at t
 Going back again asks for it again. A dump that is read into a new database is noticed by the database
 itself. One that went back in place, by an image, a base backup or a dump read into the same database, looks
 the same to it. The nightly run notices that by a dump that has no row in `vault_dump`, and writes it down
-in `vault_database`. If no place shows such a dump, nobody notices.
+in `vault_database`. If no place shows such a dump, nobody notices. Whoever put it back says so, with
+`estate.sh keyring-dumps restored`, or without the installer on the primary, as the login that owns the tables:
+
+    INSERT INTO vault_database (database)
+    VALUES (vault_database_here() || ' put back in place, said by <who> at ' || clock_timestamp());
+
+The name of the database has that of the server in it, so the vault's login needs `EXECUTE` on
+`pg_control_system()`. Everybody has it, unless somebody took it from `PUBLIC`. Without it no dump gets a row or a
+date. An erasure is not held up by that, nor by anything else that only fills its answer. That is read when
+the erasure is done, and the answer says what could not be read.
 
 ### After a restore from a dump
 

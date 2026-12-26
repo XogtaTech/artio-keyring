@@ -504,6 +504,9 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request) {
 		s.log.WarnContext(r.Context(), "erased without a synchronous standby under an authorised "+
 			"skip of the replication gate; a failover may bring the key back", "subject", att.Subject)
 	}
+	if att.Unread != nil {
+		s.log.WarnContext(r.Context(), "erased, and the answer lacks what could not be read", "subject", att.Subject, "error", att.Unread)
+	}
 	s.m.erasures.With().Inc()
 	s.m.destroyed.With().Add(float64(len(att.KeysDestroyed)))
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -543,8 +546,17 @@ func replicationJSON(confirmed bool, skipped string) map[string]any {
 	return out
 }
 
+// unread is the answer about what could not be read: nothing is claimed, either way.
+func unread(what string) map[string]any {
+	return map[string]any{"state": "unknown", "gone_at": nil, "operators_word": nil,
+		"note": "The erasure is done and recorded. " + what + " could not be read just now; the vault's log has why. Erasing the person once more asks again."}
+}
+
 // liveStoreJSON is since when the key is gone from the database's own files and log.
 func liveStoreJSON(att *pgstore.Attestation) map[string]any {
+	if att.LiveStoreUnread {
+		return unread("Since when the key is gone from the database's own files and log")
+	}
 	out := map[string]any{"state": "pending", "gone_at": nil, "operators_word": att.OperatorsWord,
 		"note": "No query and no pg_dump finds the wrapped key any more. What is left of it in " +
 			"the database's own files and log, on both hosts, is overwritten by the next run of " +
@@ -562,6 +574,11 @@ func liveStoreJSON(att *pgstore.Attestation) map[string]any {
 // dumpsJSON is since when the key is in no dump that Artio keeps. Without a date it says that
 // there is none, and never that it is complete.
 func dumpsJSON(att *pgstore.Attestation) map[string]any {
+	if att.DumpsUnread {
+		out := unread("Since when the key is in no dump")
+		out["waits_for"] = nil
+		return out
+	}
 	out := map[string]any{"state": "pending", "gone_at": nil, "operators_word": att.DumpsWord, "waits_for": orEmpty(att.DumpsWaitFor),
 		"note": "Dumps from before the erasure have the wrapped key. There is no date yet on which none of them was kept any more."}
 	switch {
@@ -572,6 +589,10 @@ func dumpsJSON(att *pgstore.Attestation) map[string]any {
 	case !att.DumpsRecorded:
 		out["state"] = "unknown"
 		out["note"] = "This vault has no record of dumps. Any that was made before the erasure, by whomever, has the wrapped key."
+	}
+	if att.WaitForUnread {
+		out["waits_for"] = nil
+		out["note"] = out["note"].(string) + " Which places the date waits for could not be read; the vault's log has why."
 	}
 	if len(att.DumpsWaitFor) > 0 {
 		out["note"] = out["note"].(string) + " The date waits until each place under waits_for has answered that it has none of them."

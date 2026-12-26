@@ -584,6 +584,7 @@ CREATE TABLE IF NOT EXISTS vault_database (
     database text        NOT NULL UNIQUE,
     began_at timestamptz NOT NULL
 );
+-- It needs EXECUTE on pg_control_system(), which PUBLIC has unless somebody took it away.
 CREATE OR REPLACE FUNCTION vault_database_here() RETURNS text AS $$
     SELECT (SELECT system_identifier::text FROM pg_control_system()) || '/' || (SELECT oid::text FROM pg_database WHERE datname = current_database())
 $$ LANGUAGE sql STABLE;
@@ -659,7 +660,13 @@ CREATE OR REPLACE TRIGGER dump_word_is_evidence_trg
 CREATE OR REPLACE TRIGGER dump_word_is_not_emptied_trg
     BEFORE TRUNCATE ON dump_word
     FOR EACH STATEMENT EXECUTE FUNCTION dumps_are_evidence();
-INSERT INTO vault_database (database) VALUES (vault_database_here()) ON CONFLICT DO NOTHING;
+-- Where the login may not ask for the server's name, the schema is applied all the same. No dump gets a
+-- row or a date until it may.
+DO $do$ BEGIN
+    INSERT INTO vault_database (database) VALUES (vault_database_here()) ON CONFLICT DO NOTHING;
+EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'the vault cannot tell in which database it is: GRANT EXECUTE ON FUNCTION pg_control_system() TO %', current_user;
+END $do$;
 
 CREATE OR REPLACE FUNCTION vault_dump_is_evidence() RETURNS trigger AS $$
 DECLARE

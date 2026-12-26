@@ -66,7 +66,12 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 		defer a.Close()
 		_, _ = a.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
 	})
+	return newStore(t, pool), pool
+}
 
+// newStore is a store over a database that has the schema.
+func newStore(t *testing.T, pool *pgxpool.Pool) *Store {
+	t.Helper()
 	mk := func(label string) *subjectkey.Set {
 		raw := make([]byte, 32)
 		if _, err := rand.Read(raw); err != nil {
@@ -89,7 +94,7 @@ func testStore(t *testing.T) (*Store, *pgxpool.Pool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, pool
+	return s
 }
 
 func TestMintAndResolve(t *testing.T) {

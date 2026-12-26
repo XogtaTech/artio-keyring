@@ -35,6 +35,10 @@ Earlier releases are described on the GitHub releases page.
 - A load with a retention class leaves a retained copy as it is when it has the person's present key,
   and only moves its expiry. It used to make it anew each time.
 
+### Fixed
+- A KMS whose empty answer came just as the time was up was called broken instead of unavailable, and was
+  not asked again.
+
 ## v1.7.1
 
 ### Fixed
