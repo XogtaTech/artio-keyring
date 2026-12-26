@@ -51,6 +51,7 @@ var tables = []table{
 type filler struct {
 	table
 	db      *pgx.Conn
+	super   *pgx.Conn // for the checkpoints
 	dir     string
 	path    string   // the table's first file, below the data directory
 	columns []string // in the table's order
@@ -58,11 +59,11 @@ type filler struct {
 	origin  string
 }
 
-func newFiller(ctx context.Context, db *pgx.Conn, dir string, t table) (*filler, error) {
-	f := &filler{table: t, db: db, dir: dir}
-	if err := db.QueryRow(ctx, `SELECT pg_relation_filepath($1::text::regclass), pg_relation_size($1::text::regclass) / 8192,
-			(SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute WHERE attrelid = $1::text::regclass AND attnum > 0 AND NOT attisdropped)`,
-		t.name).Scan(&f.path, &f.blocks, &f.columns); err != nil {
+func (s *side) newFiller(ctx context.Context, t table) (*filler, error) {
+	f := &filler{table: t, db: s.db, super: s.super, dir: s.DataDir}
+	if err := s.super.QueryRow(ctx, `SELECT pg_relation_filepath(c), pg_relation_size(c) / 8192,
+			(SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute WHERE attrelid = c AND attnum > 0 AND NOT attisdropped) FROM (SELECT $1::text::regclass) x(c)`,
+		s.table(t.name)).Scan(&f.path, &f.blocks, &f.columns); err != nil {
 		return nil, fmt.Errorf("remains: looking at the table %s: %w", t.name, err)
 	}
 	f.table.columns = len(f.columns)
@@ -129,7 +130,7 @@ func (f *filler) fill(ctx context.Context, blocks []int64) (left []int64, err er
 	left = blocks
 	for round := range 5 {
 		if round > 0 {
-			if _, err := f.db.Exec(ctx, `CHECKPOINT`); err != nil {
+			if _, err := f.super.Exec(ctx, `CHECKPOINT`); err != nil {
 				return nil, err
 			}
 		}

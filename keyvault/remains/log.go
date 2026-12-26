@@ -119,7 +119,7 @@ func (s *side) blank(ctx context.Context, file string, n uint64) (bool, error) {
 // logEnd is how far this side's log is written, or received.
 func (s *side) logEnd(ctx context.Context) (uint64, error) {
 	var at int64
-	err := s.db.QueryRow(ctx, `SELECT ((CASE WHEN pg_is_in_recovery() THEN pg_last_wal_receive_lsn() ELSE pg_current_wal_insert_lsn() END) - '0/0')::bigint`).Scan(&at)
+	err := s.super.QueryRow(ctx, `SELECT ((CASE WHEN pg_is_in_recovery() THEN pg_last_wal_receive_lsn() ELSE pg_current_wal_insert_lsn() END) - '0/0')::bigint`).Scan(&at)
 	return uint64(at), err // #nosec G115 -- a place in the log is not negative
 }
 

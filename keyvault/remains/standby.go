@@ -25,8 +25,11 @@ const notAtWork = "KR001"
 func (s *side) answer(ctx context.Context) error {
 	var ended int64
 	var slot *string
-	if err := s.db.QueryRow(ctx, `SELECT (SELECT coalesce(max(id) FILTER (WHERE ended_at IS NOT NULL), 0) FROM clean_run), (SELECT nullif(slot_name, '') FROM pg_stat_wal_receiver)`).Scan(&ended, &slot); err != nil {
+	if err := s.db.QueryRow(ctx, `SELECT coalesce(max(id) FILTER (WHERE ended_at IS NOT NULL), 0) FROM clean_run`).Scan(&ended); err != nil {
 		return fmt.Errorf("remains: the runs that there were: %w", err)
+	}
+	if err := s.super.QueryRow(ctx, `SELECT (SELECT nullif(slot_name, '') FROM pg_stat_wal_receiver)`).Scan(&slot); err != nil {
+		return fmt.Errorf("remains: the primary that this side follows: %w", err)
 	}
 	if slot == nil {
 		return errors.New("remains: this host's database follows no primary, or does so without a replication slot")
@@ -137,7 +140,7 @@ func (s *side) tell(ctx context.Context, primary *pgx.Conn, run int64, step int,
 	}
 	// Its own timeline, and not what the run says of itself: after a failover it is another.
 	var own string
-	if err := s.db.QueryRow(ctx, `SELECT upper(lpad(to_hex(received_tli), 8, '0')) FROM pg_stat_wal_receiver`).Scan(&own); err != nil {
+	if err := s.super.QueryRow(ctx, `SELECT upper(lpad(to_hex(received_tli), 8, '0')) FROM pg_stat_wal_receiver`).Scan(&own); err != nil {
 		return fmt.Errorf("remains: this side follows no primary: %w", err)
 	}
 	// Of the place that was asked for, which this side had replayed before it looked.
@@ -155,7 +158,7 @@ func (s *side) tell(ctx context.Context, primary *pgx.Conn, run int64, step int,
 func (s *side) step(ctx context.Context, run int64, what string, arg []byte) (out Findings, err error) {
 	switch what {
 	case "hello":
-		err = s.db.QueryRow(ctx, `SELECT coalesce(array_agg(n), '{}') FROM (SELECT DISTINCT application_name FROM pg_stat_replication) x(n)`).Scan(&out.Feeds)
+		err = s.super.QueryRow(ctx, `SELECT coalesce(array_agg(n), '{}') FROM (SELECT DISTINCT application_name FROM pg_stat_replication) x(n)`).Scan(&out.Feeds)
 		if err == nil {
 			out.Server, err = OwnName(filepath.Join(s.DataDir, serverName))
 		}
@@ -166,12 +169,12 @@ func (s *side) step(ctx context.Context, run int64, what string, arg []byte) (ou
 		if err := json.Unmarshal(arg, &a); err != nil {
 			return out, err
 		}
-		if _, err := s.db.Exec(ctx, `CHECKPOINT`); err != nil {
+		if _, err := s.super.Exec(ctx, `CHECKPOINT`); err != nil {
 			return out, err
 		}
 		for _, t := range tables {
 			if t.name == a.Table {
-				f, err := newFiller(ctx, s.db, s.DataDir, t)
+				f, err := s.newFiller(ctx, t)
 				if err != nil {
 					return out, err
 				}
@@ -194,12 +197,12 @@ func (s *side) step(ctx context.Context, run int64, what string, arg []byte) (ou
 			return out, err
 		}
 		// One that was at work when the setting came could still use an old file again.
-		if _, err := s.db.Exec(ctx, `CHECKPOINT`); err != nil {
+		if _, err := s.super.Exec(ctx, `CHECKPOINT`); err != nil {
 			return out, err
 		}
 		out.Log, err = s.logState(ctx, false)
 	case "log":
-		if _, err := s.db.Exec(ctx, `CHECKPOINT`); err != nil {
+		if _, err := s.super.Exec(ctx, `CHECKPOINT`); err != nil {
 			return out, err
 		}
 		out.Log, err = s.logState(ctx, true)
@@ -211,7 +214,7 @@ func (s *side) step(ctx context.Context, run int64, what string, arg []byte) (ou
 
 func (s *side) stillStandby(ctx context.Context) error {
 	var standby bool
-	if err := s.db.QueryRow(ctx, `SELECT pg_is_in_recovery()`).Scan(&standby); err != nil {
+	if err := s.super.QueryRow(ctx, `SELECT pg_is_in_recovery()`).Scan(&standby); err != nil {
 		return err
 	}
 	if !standby {

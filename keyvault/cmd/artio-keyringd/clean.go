@@ -29,6 +29,7 @@ func cleanCommand(args []string) error {
 	o := remains.Options{}
 	fs.StringVar(&o.DataDir, "data-dir", "", "this host's Postgres data directory")
 	fs.StringVar(&o.Local, "local", "", "this host's database over its socket, as Postgres's own superuser: \"host=/var/run/postgresql port=5432 dbname=keyring\"")
+	owner := fs.String("owner-dsn-file", "", "a file with the DSN of this host's database for the login that owns the vault's tables, which is the daemon's: every table is read and written with its rights, and none with the superuser's")
 	primary := fs.String("primary-dsn-file", "", "a file with the DSN of the primary's database, for the login that may answer; read on the standby's host only")
 	fs.StringVar(&o.Settings, "settings", "/run/artio-keyring-clean/postgresql.conf",
 		"the file through which the log is let go while this runs: Postgres's configuration has to have include_if_exists with it. Under /run, so that a restart of the host takes it away")
@@ -43,11 +44,23 @@ func cleanCommand(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *forget != "" {
-		if o.Local == "" {
-			return errors.New("-forget needs -local, the vault's database on the primary's host")
+	dsnIn := func(name, file string) (string, error) {
+		dsn, err := secretenv.ReadFile(file)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", name, err)
 		}
-		if err := remains.Forget(context.Background(), o.Local, *forget, *by); err != nil {
+		return string(dsn), nil
+	}
+	o.Owner = func() (string, error) { return dsnIn("-owner-dsn-file", *owner) }
+	if *owner == "" {
+		return errors.New("clean needs -owner-dsn-file")
+	}
+	if *forget != "" {
+		dsn, err := o.Owner()
+		if err != nil {
+			return err
+		}
+		if err := remains.Forget(context.Background(), dsn, *forget, *by); err != nil {
 			return err
 		}
 		logger.Warn("no run asks for it any more, and the evidence that relies on it says so", "place", *forget, "by", *by)
@@ -65,11 +78,7 @@ func cleanCommand(args []string) error {
 		if *primary == "" {
 			return "", errors.New("this host's database is the standby, and that needs -primary-dsn-file, to answer")
 		}
-		dsn, err := secretenv.ReadFile(*primary)
-		if err != nil {
-			return "", fmt.Errorf("-primary-dsn-file: %w", err)
-		}
-		return string(dsn), nil
+		return dsnIn("-primary-dsn-file", *primary)
 	}
 	// A cut in the middle takes the settings for the log back as well.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)

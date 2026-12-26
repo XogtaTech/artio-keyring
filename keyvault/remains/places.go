@@ -80,7 +80,7 @@ func (r *run) silent(ctx context.Context, kind string, answered []string) (missi
 func (r *run) present(ctx context.Context) (string, error) {
 	var there, away, others, slotless, second []string
 	var synchronous bool
-	if err := r.db.QueryRow(ctx, `
+	if err := r.super.QueryRow(ctx, `
 		WITH s AS (SELECT slot_name::text AS name, CASE WHEN slot_type <> 'physical' OR p.pid IS NOT NULL AND p.replay_lsn IS NULL THEN 'other'
 		                                                WHEN p.state = 'streaming' THEN 'there' ELSE 'away' END AS what, p.sync_state IN ('sync', 'quorum') AS sync
 		             FROM pg_replication_slots s LEFT JOIN pg_stat_replication p ON p.pid = s.active_pid WHERE NOT s.temporary)
@@ -126,7 +126,7 @@ func (r *run) stillThere(ctx context.Context) error {
 // its beginning to its end, so there is no waiting for one that has gone.
 func (r *run) atWork(ctx context.Context) error {
 	var there bool
-	if err := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_replication_slots s ON s.slot_name = $2
+	if err := r.super.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_replication_slots s ON s.slot_name = $2
 		  JOIN pg_stat_replication p ON p.pid = s.active_pid
 		 WHERE a.application_name = $1 AND a.client_addr IS NOT DISTINCT FROM p.client_addr)`, answering, r.standby).Scan(&there); err != nil {
 		return err
@@ -177,14 +177,14 @@ const (
 // keys can speak for a file, and with two of one name both have to say it.
 func (s *side) indexFiles(ctx context.Context, run int64) (x Indexes, err error) {
 	for i := 0; ; i++ {
-		if err := s.db.QueryRow(ctx, `
+		if err := s.super.QueryRow(ctx, `
 			WITH k AS (SELECT substr(a.application_name, length($1) + 1) AS name,
 			                  EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.granted AND l.classid::bigint = $2 AND l.objid::bigint = $3 AND l.objsubid = 2) AS clean
 			             FROM pg_stat_activity a WHERE a.datname = current_database() AND starts_with(a.application_name, $1)
-			              AND has_table_privilege(a.usesysid, 'subject', 'SELECT')),
+			              AND has_table_privilege(a.usesysid, $4, 'SELECT')),
 			     n AS (SELECT name, bool_and(clean) AS clean FROM k GROUP BY name)
 			SELECT coalesce(array_agg(name) FILTER (WHERE clean), '{}'), coalesce(array_agg(name) FILTER (WHERE NOT clean), '{}') FROM n`,
-			IndexKeeper, int64(IndexCleanLock), run).Scan(&x.Clean, &x.Not); err != nil {
+			IndexKeeper, int64(IndexCleanLock), run, s.table("subject")).Scan(&x.Clean, &x.Not); err != nil {
 			return x, fmt.Errorf("remains: asking the daemons about their index files: %w", err)
 		}
 		if len(x.Not) == 0 || i == 120 {

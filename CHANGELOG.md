@@ -11,7 +11,8 @@ Earlier releases are described on the GitHub releases page.
   README what it needs. `artio_keyring_erasures_waiting` and `..._oldest_seconds` say what waits for
   a run. A daemon with `-index` clears erased people from the file on disk at each run, also
   when `-build-index` put a new one there. The schema has new tables: run `-migrate`.
-  It looks after one standby. **The server has to be the vault's alone:** another database, or somebody
+  It reads and writes the vault's tables as the login that owns them (`-owner-dsn-file`), and never as
+  Postgres's superuser. It looks after one standby. **The server has to be the vault's alone:** another database, or somebody
   else's table, keeps erasures waiting, by name, until it is dropped.
   **At the upgrade build each index file anew, or delete it**: one that no daemon opens is known to
   nobody.

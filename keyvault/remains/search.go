@@ -38,7 +38,7 @@ func (f Found) String() string {
 // tablespace, and the shared ones. Of one that it does not have there may be none.
 func (s *side) serverFiles(ctx context.Context) (files []string, err error) {
 	var known []string
-	if err := s.db.QueryRow(ctx, `SELECT array_agg(oid::text) FROM pg_database`).Scan(&known); err != nil {
+	if err := s.super.QueryRow(ctx, `SELECT array_agg(oid::text) FROM pg_database`).Scan(&known); err != nil {
 		return nil, err
 	}
 	roots, err := filepath.Glob(filepath.Join(s.DataDir, "base", "[0-9]*"))
@@ -261,10 +261,10 @@ func (s *side) search(ctx context.Context) (out Findings, err error) {
 		// standby makes one only when it has replayed one of the primary's since its last:
 		// the primary made one just before it asked.
 		var since int64
-		if err := s.db.QueryRow(ctx, `SELECT ((CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_insert_lsn() END) - '0/0')::bigint`).Scan(&since); err != nil {
+		if err := s.super.QueryRow(ctx, `SELECT ((CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_insert_lsn() END) - '0/0')::bigint`).Scan(&since); err != nil {
 			return out, err
 		}
-		if _, err := s.db.Exec(ctx, `CHECKPOINT`); err != nil {
+		if _, err := s.super.Exec(ctx, `CHECKPOINT`); err != nil {
 			return out, err
 		}
 		var found []Found

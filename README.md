@@ -329,7 +329,8 @@ Operational flags worth knowing:
   time; each finds out what its part is.
 
       artio-keyringd clean -data-dir /var/lib/postgresql/17/main \
-        -local "host=/var/run/postgresql dbname=keyring" -primary-dsn-file /etc/keyring/clean-dsn
+        -local "host=/var/run/postgresql dbname=keyring" -owner-dsn-file /etc/keyring/owner-dsn \
+        -primary-dsn-file /etc/keyring/clean-dsn
 
   It runs as the account that Postgres runs as. It exits 0 when nothing waits, and 3 when something does;
   `clean_run.why` and its log say what. It needs:
@@ -338,6 +339,10 @@ Operational flags worth knowing:
     directory, writable for that account. Neither setting may be made with `ALTER SYSTEM`.
     A run that is killed leaves that file, and the server keeps no log beyond its slots' until the
     next run or a restart of the host: look for it when no run is at work;
+  - a DSN of each host's own database for the login that owns the vault's tables, which is the daemon's.
+    Every table is read and written with its rights, so it must be no superuser. Over the socket it needs no
+    password: a line `local keyring <login> peer map=<map>` in `pg_hba.conf`, and `<map> postgres <login>` in
+    `pg_ident.conf`;
   - one synchronous standby with a replication slot, and no other slot;
   - a server that is the vault's alone: another database, or a table of anybody else's in it or in
     `postgres`, keeps every erasure waiting until it is dropped. After a restore that is the database set aside;
@@ -349,7 +354,7 @@ Operational flags worth knowing:
   Each daemon with `-index` has to be running: it cleans its file and says so. Every server and index file
   that was ever seen is asked for in each later run: **after a failover the old primary, and a standby
   that was made anew.** When the server is lost for good, or its old directory or the file deleted, say so on
-  the primary's host: `clean -local ... -forget server:<name> -by <who>`, or `-forget index:<name>`; `why` has
+  the primary's host: `clean -owner-dsn-file ... -forget server:<name> -by <who>`, or `-forget index:<name>`; `why` has
   the names. The evidence says that it relied on that, and on whom.
   **At the upgrade** build each index file anew with `-build-index`, or delete it: nobody knows of one that
   an earlier release left and no daemon opens. A vault restored from a dump asks for the servers that

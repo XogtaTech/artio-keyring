@@ -135,6 +135,27 @@ never finds nothing to do in between.
 
 The program runs as the account that Postgres runs as, and reads the files itself. It holds no KEK.
 
+### Whose rights
+
+The daemon's login owns the vault's tables, and the database. So whoever has that login can put code on
+them: a trigger, a rule, a default, a check, an index on an expression, a view in the place of a table, an
+operator that is found first. Code like that runs with the rights of whoever reads or writes the table.
+With one session, as Postgres's superuser, the clean-up would have given a stolen login every command on
+both hosts. Tried on both, it did.
+
+So the program has two sessions on each host:
+
+- **As the login that owns the tables,** for each query that names one. It is a login of its own, over
+  the socket or with the daemon's DSN. The superuser's session looks who it is, and that it is no
+  superuser. `SET ROLE` would not do: the code can take it back. Nor would a function with fewer
+  rights: a deferred trigger runs after it, at the commit.
+- **As Postgres's superuser,** for the checkpoints, the settings, the log, the places of the files, the
+  catalogs and `pg_statistic`. It names none of the vault's tables in a query, and looks for every
+  name in `pg_catalog` alone, whatever path the database has been given.
+
+What the first one brings back is that login's word: it can spoil the evidence, as it can write it.
+It cannot get more rights. The triggers that guard the evidence stay in force for both.
+
 ### What keeps an erasure waiting
 
 - **A server that has not answered,** whatever it is now. The disk of one that is away has the key. The

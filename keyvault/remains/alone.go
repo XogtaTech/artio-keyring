@@ -26,7 +26,7 @@ var ownTable = regexp.MustCompile(`CREATE TABLE IF NOT EXISTS (\w+)`)
 // alone is that the server has nothing with rows but the vault's own tables, and Postgres's.
 func (r *run) alone(ctx context.Context) error {
 	var databases, strangers []string
-	if err := r.db.QueryRow(ctx, `SELECT coalesce(array_agg(datname::text ORDER BY datname), '{}') FROM pg_database
+	if err := r.super.QueryRow(ctx, `SELECT coalesce(array_agg(datname::text ORDER BY datname), '{}') FROM pg_database
 		WHERE datname <> ALL (ARRAY[current_database(), 'postgres', 'template0', 'template1'])`).Scan(&databases); err != nil {
 		return fmt.Errorf("remains: looking for other databases: %w", err)
 	}
@@ -42,8 +42,8 @@ func (r *run) alone(ctx context.Context) error {
 		// A sequence has a number, and an index or a TOAST table is some table's.
 		err := db.QueryRow(ctx, `SELECT coalesce(array_agg(what ORDER BY what), '{}') FROM (
 			SELECT format('%s.%s', relnamespace::regnamespace, relname) FROM pg_class WHERE relkind IN ('r', 'm') AND oid >= 16384
-			   AND NOT (current_database() = $1 AND relnamespace = current_schema()::regnamespace AND relname = ANY ($2))
-			UNION ALL SELECT 'large objects' WHERE pg_relation_size('pg_largeobject') > 0) x(what)`, r.db.Config().Database, own).Scan(&here)
+			   AND NOT (current_database() = $1 AND relnamespace::regnamespace::text = quote_ident($3) AND relname = ANY ($2))
+			UNION ALL SELECT 'large objects' WHERE pg_relation_size('pg_largeobject') > 0) x(what)`, r.super.Config().Database, own, r.schema).Scan(&here)
 		for _, h := range here {
 			strangers = append(strangers, h+" in "+name)
 		}
@@ -64,16 +64,14 @@ func (r *run) alone(ctx context.Context) error {
 // eachDatabase is for each one that can be connected to: the vault's, and Postgres's own.
 func (r *run) eachDatabase(ctx context.Context, do func(db *pgx.Conn, name string) error) error {
 	var names []string
-	if err := r.db.QueryRow(ctx, `SELECT array_agg(datname::text) FROM pg_database WHERE datallowconn AND datname <> current_database()`).Scan(&names); err != nil {
+	if err := r.super.QueryRow(ctx, `SELECT coalesce(array_agg(datname::text), '{}') FROM pg_database WHERE datallowconn AND datname <> current_database()`).Scan(&names); err != nil {
 		return err
 	}
-	if err := do(r.db, r.db.Config().Database); err != nil {
+	if err := do(r.super, r.super.Config().Database); err != nil {
 		return err
 	}
 	for _, name := range names {
-		c := r.db.Config().Copy()
-		c.Database = name
-		db, err := pgx.ConnectConfig(ctx, c)
+		db, err := connectSuper(ctx, r.Local, name)
 		if err != nil {
 			return err
 		}
@@ -94,10 +92,10 @@ func (r *run) eachDatabase(ctx context.Context, do func(db *pgx.Conn, name strin
 // reads this table, so it does not wait long for the lock.
 func (r *run) statistics(ctx context.Context) error {
 	var on []string
-	if err := r.db.QueryRow(ctx, `SELECT coalesce(array_agg(what), '{}') FROM (
-		SELECT format('%s.%s has statistics', attrelid::regclass, attname) FROM pg_attribute WHERE attrelid IN ('subject'::regclass, 'retained_copy'::regclass) AND attname = 'dek_ct'
+	if err := r.super.QueryRow(ctx, `SELECT coalesce(array_agg(what), '{}') FROM (
+		SELECT format('%s.%s has statistics', attrelid::regclass, attname) FROM pg_attribute WHERE attrelid IN ($1::text::regclass, $2::text::regclass) AND attname = 'dek_ct'
 		   AND (attstattarget IS DISTINCT FROM 0 OR EXISTS (SELECT 1 FROM pg_statistic WHERE starelid = attrelid AND staattnum = attnum))
-		UNION ALL SELECT format('%s has extended statistics', stxrelid::regclass) FROM pg_statistic_ext WHERE stxrelid IN ('subject'::regclass, 'retained_copy'::regclass)) x(what)`).Scan(&on); err != nil {
+		UNION ALL SELECT format('%s has extended statistics', stxrelid::regclass) FROM pg_statistic_ext WHERE stxrelid IN ($1::text::regclass, $2::text::regclass)) x(what)`, r.table("subject"), r.table("retained_copy")).Scan(&on); err != nil {
 		return fmt.Errorf("remains: looking for statistics of the keys: %w", err)
 	}
 	if len(on) > 0 {
@@ -112,7 +110,7 @@ func (r *run) statistics(ctx context.Context) error {
 		return err
 	}
 	var before int64
-	if err := r.db.QueryRow(ctx, `SELECT ($1::text::numeric % 4294967296)::bigint`, r.xid).Scan(&before); err != nil {
+	if err := r.super.QueryRow(ctx, `SELECT ($1::text::numeric % 4294967296)::bigint`, r.xid).Scan(&before); err != nil {
 		return err
 	}
 	var old []string
@@ -188,11 +186,14 @@ func (r *run) writeAnew(ctx context.Context, db *pgx.Conn, name string, before u
 // removes it at the checkpoint after the next.
 func (s *side) stillFiles(ctx context.Context, files []string) (left []string, err error) {
 	for i := 0; i < 20; i++ {
-		if _, err := s.db.Exec(ctx, `CHECKPOINT`); err != nil {
+		if _, err := s.super.Exec(ctx, `CHECKPOINT`); err != nil {
 			return nil, err
 		}
 		left = nil
 		for _, f := range files {
+			if !filepath.IsLocal(f) {
+				return nil, fmt.Errorf("remains: %q is no file of the database", f)
+			}
 			if st, err := os.Stat(filepath.Join(s.DataDir, f)); err == nil && st.Size() > 0 {
 				left = append(left, f)
 			}

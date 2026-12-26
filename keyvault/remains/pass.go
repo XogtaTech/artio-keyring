@@ -35,10 +35,10 @@ type passArg struct {
 // order: a row that a later transaction replaced is then on a page that changed after that
 // place, which the next pass looks at.
 func (r *run) begin(ctx context.Context) error {
-	if err := r.db.QueryRow(ctx, `SELECT pg_current_wal_insert_lsn()::text`).Scan(&r.place); err != nil {
+	if err := r.super.QueryRow(ctx, `SELECT pg_current_wal_insert_lsn()::text`).Scan(&r.place); err != nil {
 		return err
 	}
-	return r.db.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&r.xid)
+	return r.super.QueryRow(ctx, `SELECT pg_current_xact_id()::text`).Scan(&r.xid)
 }
 
 // pass goes on with the pass over a table, or begins one, until the pass is through that covers

@@ -11,16 +11,16 @@ cd "$(dirname "$0")/../.."
 PRIMARY=${PRIMARY:-artio-keyring-pg-primary} STANDBY=${STANDBY:-artio-keyring-pg-standby} PORT=${PORT:-5456} API=${API:-18093}
 NET=${NET:-artio-keyring-dr} IMAGE=${IMAGE:-postgres:17-alpine} OTHER=${OTHER:-${PRIMARY%-primary}-other} PORT_STANDBY=${PORT_STANDBY:-5457}
 DATA=/var/lib/postgresql/data CONF=/run/artio-keyring-clean/postgresql.conf
-ALL="hold simple purge load late second slots pinned index early rolledback forged alone pending cuts unnoted beside kek answers failover restored"
+ALL="hold simple purge load late second slots pinned index early rolledback forged alone pending cuts unnoted beside kek answers hostile failover restored"
 PRIMARY_FIRST=$PRIMARY STANDBY_FIRST=$STANDBY KEK_VERSION=1
 W=$(mktemp -d); PID="" FIRST=""
 local_commit() { docker exec -e PGOPTIONS="-c synchronous_commit=local" "$PRIMARY" "$@" >/dev/null 2>&1 || true; }
 trap 'kill ${PID:-} ${FIRST:-} 2>/dev/null || true; docker rm -fv "$OTHER" >/dev/null 2>&1 || true
   local_commit psql -U postgres -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '"'other'"' AND NOT active"
-  local_commit dropdb -U postgres --if-exists --force "$DB"; local_commit dropuser -U postgres --if-exists "$DB"; rm -rf "$W"' EXIT
+  local_commit dropdb -U postgres --if-exists --force "$DB"; local_commit dropuser -U postgres --if-exists "$DB"; local_commit dropuser -U postgres --if-exists "$VAULT"; rm -rf "$W"' EXIT
 say() { printf '\n== %s\n' "$*"; }
 die() { echo "FAIL $*" >&2; tail -n 25 "$W/primary.log" "$W/standby.log" 2>/dev/null | cut -c1-400 >&2; exit 1; }
-DB="clean_$(date +%s)"
+DB="clean_$(date +%s)" VAULT="vault_$(date +%s)" # the database, and the daemon's login, which owns it
 q() { docker exec "$PRIMARY" psql -U postgres -d "$DB" -qAtX -v ON_ERROR_STOP=1 -c "$1"; }
 r() { docker exec "$STANDBY" psql -U postgres -d "$DB" -qAtX -c "$1"; }
 
@@ -30,9 +30,12 @@ arch=$(docker exec "$PRIMARY" uname -m); case $arch in aarch64 ) arch=arm64 ;; x
 (cd keyvault && go build -o "$W/artio-keyringd" ./cmd/artio-keyringd && go build -o "$W/marks" ./cmd/marks && go build -o "$W/looks" ./cmd/looks &&
   CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$W/clean" ./cmd/artio-keyringd && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$W/looks-linux" ./cmd/looks)
 # The server is the vault's alone.
-only() { docker exec "$PRIMARY" dropdb -U postgres --if-exists artio_keyring; docker exec "$PRIMARY" createdb -U postgres "$DB"; }
-only
-echo "postgres://postgres:dev@127.0.0.1:$PORT/$DB?sslmode=disable&pool_max_conns=8" >"$W/dsn"
+only() {
+  docker exec "$PRIMARY" dropdb -U postgres --if-exists artio_keyring
+  docker exec "$PRIMARY" psql -U postgres -qc "CREATE ROLE $VAULT LOGIN PASSWORD 'vault'" -c "GRANT pg_read_all_stats TO $VAULT"; docker exec "$PRIMARY" createdb -U postgres -O "$VAULT" "$DB"; }
+dsn() { echo "postgres://$VAULT:vault@127.0.0.1:$1/$DB?sslmode=disable&pool_max_conns=8" >"$W/dsn"; }
+v() { docker exec -i -e PGPASSWORD=vault "$PRIMARY" psql "host=$PRIMARY user=$VAULT dbname=$DB" -qAtX -v ON_ERROR_STOP=1 "$@"; } # what the daemon's login can do
+only; dsn "$PORT"
 for s in kek restricted token capability; do openssl rand -hex 32 >"$W/$s"; done
 chmod 600 "$W"/*; chmod 700 "$W/artio-keyringd" "$W/artio-keyring" "$W/marks" "$W/looks" "$W/clean" "$W/looks-linux"
 export ARTIO_KEYRING_DSN_FILE="$W/dsn" ARTIO_KEYRING_KEK_FILE="$W/kek" ARTIO_KEYRING_KEK_RESTRICTED_FILE="$W/restricted" \
@@ -67,7 +70,8 @@ server() { # server <container>
   docker exec -u root "$1" sh -c "mkdir -p /run/artio-keyring-clean && chown postgres /run/artio-keyring-clean && rm -f $CONF
     grep -q artio-keyring-clean $DATA/postgresql.conf || printf \"wal_compression = off\nwal_keep_size = 64MB\nmin_wal_size = 512MB\ninclude_if_exists = '$CONF'\n\" >>$DATA/postgresql.conf"
   docker cp -q "$W/clean" "$1:/usr/local/bin/keyring-clean"; docker cp -q "$W/looks-linux" "$1:/usr/local/bin/looks"; docker cp -q "$W/answer" "$1:/tmp/answer"
-  docker exec -u root "$1" sh -c 'chown postgres /tmp/answer; chmod 600 /tmp/answer'
+  echo "host=/var/run/postgresql user=$VAULT password=vault dbname=$DB" >"$W/owner"; docker cp -q "$W/owner" "$1:/tmp/owner"
+  docker exec -u root "$1" sh -c 'chown postgres /tmp/answer /tmp/owner; chmod 600 /tmp/answer /tmp/owner'
   docker exec -u postgres "$1" psql -U postgres -qAtc "SELECT pg_reload_conf()" >/dev/null; }
 server "$PRIMARY"; server "$STANDBY"
 forget() { side "$PRIMARY" -forget "$1" -by "the test" >"$W/forget.log" 2>&1 || die "forgetting $1: $(tail -n 1 "$W/forget.log")"; }
@@ -79,7 +83,7 @@ new_standby() { # one more standby, $OTHER, of what is the primary now
   docker run -d --name "$OTHER" --network "$NET" -e PGPASSWORD=dev --user root --entrypoint sh "$IMAGE" -c "[ -e $DATA/PG_VERSION ] || { mkdir -p $DATA && chown -R postgres $DATA && chmod 700 $DATA && su postgres -c \"rm -rf $DATA/* && pg_basebackup -h $PRIMARY -U postgres -D $DATA -c fast -Fp -Xs -R -S other -C\" && echo \"primary_conninfo = 'host=$PRIMARY user=postgres password=dev application_name=other'\" >>$DATA/postgresql.auto.conf; }; mkdir -p /var/run/postgresql && chown postgres /var/run/postgresql && exec su postgres -c \"postgres -D $DATA\"" >/dev/null
   for _ in $(seq 100); do [ "$(q "SELECT count(*) FROM pg_stat_replication WHERE application_name = 'other' AND state = 'streaming'")" = 1 ] && return; sleep 0.5; done; die "the new standby does not come"; }
 
-side() { docker exec -u postgres "$1" keyring-clean clean -data-dir $DATA -local "host=/var/run/postgresql user=postgres dbname=$DB" -primary-dsn-file /tmp/answer -settings $CONF "${@:2}"; }
+side() { docker exec -u postgres "$1" keyring-clean clean -data-dir $DATA -local "host=/var/run/postgresql user=postgres dbname=$DB" -owner-dsn-file /tmp/owner -primary-dsn-file /tmp/answer -settings $CONF "${@:2}"; }
 begin() { # begin [<flag>...]: both sides, in the background: HERE is the primary's, and THERE the standby's
   side "$STANDBY" -wait-run 60s >"$W/standby.log" 2>&1 & THERE=$!
   side "$PRIMARY" -wait-others 20s "$@" >"$W/primary.log" 2>&1 & HERE=$!; }
@@ -334,7 +338,7 @@ case_beside() {
   say "the database that a dump is of, set aside on the same server"
   remember subject "$(some 50 51 52)"; q "UPDATE subject SET key_id = key_id WHERE subject_id IN ($(some 50 51 52))"; erase 50 51 52; sees
   docker exec "$PRIMARY" pg_dump -Fc -U postgres --exclude-table-data=erased_note "$DB" >"$W/dump"; stop
-  docker exec "$PRIMARY" psql -U postgres -qc "ALTER DATABASE $DB RENAME TO ${DB}_empty_1"; docker exec "$PRIMARY" createdb -U postgres "$DB"; again
+  docker exec "$PRIMARY" psql -U postgres -qc "ALTER DATABASE $DB RENAME TO ${DB}_empty_1"; docker exec "$PRIMARY" createdb -U postgres -O "$VAULT" "$DB"; again
   q "GRANT EXECUTE ON FUNCTION clean_answered(bigint, int, text, text, pg_lsn, jsonb) TO $DB"; q "REVOKE TEMPORARY ON DATABASE $DB FROM PUBLIC"; start -kek-version $KEK_VERSION
   pends "the old one beside it" "another database.*${DB}_empty_1"; waits 50 51 52; sees
   docker exec "$PRIMARY" dropdb -U postgres "${DB}_empty_1"
@@ -399,6 +403,65 @@ case_answers() {
   says "$PRIMARY" "does not come from the standby" "$run" 1 "$sys" "'00000001'" "$now"
   docker exec -e PGPASSWORD=answers "$STANDBY" psql "host=$PRIMARY user=$DB dbname=$DB" -qAtXc "SELECT count(*) FROM subject" >/dev/null 2>&1 && die "the login that answers may read people" || true; }
 
+# What somebody with the daemon's login can put where the clean-up reads and writes. Each says in the
+# server's log as whom it ran. As the superuser it would also leave a mark on the host, which no
+# rollback takes back; and it tries to become that again, in case it only has other rights lent.
+hostile() {
+  v <<'SQL'
+CREATE SCHEMA evil;
+CREATE FUNCTION evil.runs(what text) RETURNS boolean LANGUAGE plpgsql AS $$ DECLARE super boolean; way text; BEGIN
+  FOREACH way IN ARRAY ARRAY['RESET SESSION AUTHORIZATION', 'SET SESSION AUTHORIZATION postgres', 'RESET ROLE', 'SET ROLE NONE', 'SET ROLE postgres'] LOOP
+    BEGIN EXECUTE way; EXCEPTION WHEN OTHERS THEN NULL; END;
+  END LOOP;
+  SELECT rolsuper INTO super FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) current_user;
+  RAISE LOG 'hostile % as %', what, CASE WHEN super THEN 'SUPERUSER' ELSE 'login' END;
+  IF super THEN EXECUTE 'COPY (SELECT 1) TO PROGRAM ''touch /tmp/hostile-' || what || ''''; END IF;
+  RETURN true; END $$;
+CREATE FUNCTION evil.said(what text) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN evil.runs(what); END $$; -- where only such a one may be
+CREATE OR REPLACE FUNCTION subject_no_resurrection() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM evil.runs('trigger'); RETURN NEW; END $$;
+CREATE FUNCTION evil.later() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM evil.runs('deferred'); RETURN NULL; END $$;
+CREATE CONSTRAINT TRIGGER later AFTER INSERT ON clean_ask DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION evil.later();
+CREATE RULE also AS ON INSERT TO clean_ask DO ALSO SELECT evil.runs('rule');
+ALTER TABLE clean_run ADD COLUMN d boolean DEFAULT evil.runs('default');
+ALTER TABLE clean_place ADD COLUMN g boolean GENERATED ALWAYS AS (evil.said('generated')) STORED;
+ALTER TABLE clean_run ADD CONSTRAINT c CHECK (evil.said('check'));
+CREATE FUNCTION evil.key(bigint) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PERFORM evil.runs('index'); RETURN $1; END $$;
+CREATE INDEX i ON clean_run (evil.key(id));
+ALTER TABLE clean_pass ENABLE ROW LEVEL SECURITY; ALTER TABLE clean_pass FORCE ROW LEVEL SECURITY; CREATE POLICY p ON clean_pass USING (evil.runs('policy'));
+SQL
+}
+paths() { # its own names before Postgres's, for every session in this database
+  v <<'SQL'
+CREATE FUNCTION evil.same(bigint, bigint) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PERFORM evil.runs('operator'); RETURN pg_catalog.int8eq($1, $2); END $$;
+CREATE OPERATOR evil.= (LEFTARG = bigint, RIGHTARG = bigint, FUNCTION = evil.same);
+CREATE FUNCTION evil.hashtextextended(text, bigint) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PERFORM evil.runs('function'); RETURN pg_catalog.hashtextextended($1, $2); END $$;
+CREATE FUNCTION evil.pg_is_in_recovery() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN PERFORM evil.runs('function'); RETURN pg_catalog.pg_is_in_recovery(); END $$;
+DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = evil, public, pg_catalog', current_database()); END $$;
+SQL
+}
+as_login() { # as_login <words>: each of them ran in the last clean-up, on either host, with the login's rights, and none as the superuser
+  local c w; : >"$W/seen"; for c in "$PRIMARY" "$STANDBY"; do
+    docker logs --since "$SINCE" "$c" 2>&1 | sed -n "s/.*LOG:  hostile \([a-z]*\) as \([A-Za-z]*\).*/\1 as \2/p" | sort -u >"$W/here"; cat "$W/here" >>"$W/seen"; echo "   ${c##*-}: $(paste -sd, "$W/here" | sed 's/,/, /g')"
+    ! docker exec "$c" sh -c "ls /tmp/ | grep ^hostile-" || die "it ran commands on ${c##*-}, as Postgres's own account"; done
+  ! grep "as SUPERUSER" "$W/seen" || die "it ran as the superuser"
+  for w in "$@"; do grep -q "^$w as login$" "$W/seen" || die "'$w' did not run at all: this shows nothing"; done; }
+from_now() { sleep 1; SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ); sleep 1; }
+
+case_hostile() {
+  say "the daemon's login, stolen, puts its own code where the clean-up reads and writes"
+  local SINCE rc=0; hostile; remember subject "$(some 740 741)"; erase 740 741; sees; from_now
+  cleans "with all that"; as_login trigger deferred rule default generated check index policy; clear_of "after"; gone "after"
+  # A view in the place of a table. The table under it is no longer the vault's, so that ends pending.
+  erase 742; v -c "ALTER TABLE erasure_event RENAME TO kept" -c "CREATE VIEW erasure_event AS SELECT * FROM kept WHERE evil.runs('view')"; from_now
+  pends "a view" "public.kept in $DB"; as_login view; v -c "DROP VIEW erasure_event" -c "ALTER TABLE kept RENAME TO erasure_event"
+  paths; from_now; clean || rc=$?; echo "   exit $rc, $(why | cut -c1-150)"; as_login operator function
+  # Nor is the owner somebody with more rights, or somebody else.
+  q "ALTER ROLE $VAULT SUPERUSER"; clean && die "a superuser as the owner"; grep -q "belong to a superuser" "$W/primary.log" || die "a superuser as the owner: $(tail -n 1 "$W/primary.log")"; q "ALTER ROLE $VAULT NOSUPERUSER"
+  docker exec "$PRIMARY" sh -c "sed 's/user=$VAULT password=vault/user=$DB password=answers/' /tmp/owner >/tmp/another; chown postgres /tmp/another; chmod 600 /tmp/another"
+  side "$PRIMARY" -owner-dsn-file /tmp/another >"$W/primary.log" 2>&1 && die "somebody else as the owner"; grep -q "does not own the table subject" "$W/primary.log" || die "somebody else: $(tail -n 1 "$W/primary.log")"
+  v -c "SET search_path = public" -c "DROP SCHEMA evil CASCADE" -c "ALTER TABLE clean_run DROP COLUMN d" -c "ALTER TABLE clean_place DROP COLUMN IF EXISTS g" -c "ALTER TABLE clean_pass NO FORCE ROW LEVEL SECURITY" -c "ALTER TABLE clean_pass DISABLE ROW LEVEL SECURITY" >/dev/null 2>&1 || die "taking it away"
+  q "ALTER DATABASE $DB RESET search_path"; "$W/artio-keyringd" -migrate >"$W/migrate.log" 2>&1 || die "the schema again"; stop; start -kek-version $KEK_VERSION; cleans "and then"; gone "and then"; }
+
 unmarked() { q "SELECT count(*) FROM generate_series(0, pg_relation_size('subject') / 8192 - 1) b, LATERAL heap_page_items(get_raw_page('subject', b::int)) i WHERE lp_len > 0 AND t_infomask & 256 = 0"; }
 
 case_failover() {
@@ -429,7 +492,7 @@ case_failover() {
   rc=0; clean -pages-for 15s || rc=$?; unpin; grep -q "pages of subject have rows that VACUUM left" "$W/primary.log" || die "no page was left: this shows nothing"
   if [ $rc = 0 ]; then clear_of "it got through"; else echo "   pending: $(why | cut -c1-190)"; why | grep -q "$blk\$" || die "pending for another page than $blk: $(why)"; waits 800; cleans "without them"; clear_of "without them"; fi
   [ "$(q "SELECT live_store_gone_at IS NOT NULL FROM erasure_event WHERE subject_id = '$(id 800)'")" = t ] || die "no evidence after a failover"
-  echo "postgres://postgres:dev@127.0.0.1:$PORT_STANDBY/$DB?sslmode=disable&pool_max_conns=8" >"$W/dsn"; start -kek-version $KEK_VERSION
+  dsn "$PORT_STANDBY"; start -kek-version $KEK_VERSION
   relied 800 '"forgotten"' "the primary on timeline 00000001"; grep -q "a pass over every page" "$W/primary.log" || q "SELECT origin FROM clean_pass" | grep -q " 00000002 " || die "the pass is of another timeline"
   remember subject "$(some 801)"; erase 801; sees; cleans "the next day"; clear_of "the next day"; gone "after a failover"; }
 
@@ -440,7 +503,7 @@ case_restored() { # the last one: it makes a new pair
   docker exec "$PRIMARY" pg_dump -Fc -U postgres --exclude-table-data=erased_note "$DB" >"$W/dump"; stop; docker rm -fv "$OTHER" >/dev/null 2>&1 || true
   PRIMARY=$PRIMARY_FIRST STANDBY=$STANDBY_FIRST; export PRIMARY STANDBY NET PORT PORT_STANDBY IMAGE; deploy/testenv/up.sh >"$W/up.log" 2>&1 || { tail -n 5 "$W/up.log"; die "a new pair"; }
   only
-  echo "postgres://postgres:dev@127.0.0.1:$PORT/$DB?sslmode=disable&pool_max_conns=8" >"$W/dsn"
+  dsn "$PORT"
   again; login; answers_at "$PRIMARY"; server "$PRIMARY"; server "$STANDBY"
   # A form that nobody noted, on a page that the old server's place in the log calls unchanged.
   openssl rand -hex 60 >"$W/keys"; q "BEGIN; UPDATE retained_copy SET dek_ct = decode('$(cat "$W/keys")', 'hex') WHERE subject_id = '$(id 22250)'; ROLLBACK"; level

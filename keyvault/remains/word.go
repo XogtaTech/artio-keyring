@@ -21,8 +21,8 @@ const wordJSON = `jsonb_build_object('id', w.id, 'forgotten', w.name, 'about', w
 
 // Forget is an operator's word that a place is no more: a server whose disk is lost for good,
 // or an index file that was deleted. No program can find that out, and the evidence relies on
-// it; so it is written down with who said it and when.
-func Forget(ctx context.Context, local, place, by string) error {
+// it; so it is written down with who said it and when, by the login that owns the tables.
+func Forget(ctx context.Context, owner, place, by string) error {
 	if strings.TrimSpace(by) == "" {
 		return errors.New("remains: -by is needed: who says so, for the evidence")
 	}
@@ -30,9 +30,9 @@ func Forget(ctx context.Context, local, place, by string) error {
 	if u, err := user.Current(); err == nil {
 		as = u.Username
 	}
-	db, err := pgx.Connect(ctx, local)
+	db, err := pgx.Connect(ctx, owner)
 	if err != nil {
-		return fmt.Errorf("remains: this host's database: %w", err)
+		return fmt.Errorf("remains: this host's database, as the vault's login: %w", err)
 	}
 	defer func() { _ = db.Close(context.WithoutCancel(ctx)) }()
 	kind, name, _ := strings.Cut(place, ":")

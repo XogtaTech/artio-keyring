@@ -19,7 +19,9 @@ import (
 // local socket.
 type Options struct {
 	DataDir string // of this side's server
-	Local   string // this side's database, over the socket
+	Local   string // this side's database, over the socket, as the superuser
+	// Owner is the DSN of this side's database for the login that owns the vault's tables.
+	Owner func() (string, error)
 	// Primary is the DSN of the primary's database, to answer. Only a standby's side asks.
 	Primary  func() (string, error)
 	Settings string // the file that this side's server includes if it is there
@@ -42,7 +44,9 @@ func pending(format string, a ...any) error { return &Pending{fmt.Sprintf(format
 // side is one of the hosts at work.
 type side struct {
 	Options
-	db       *pgx.Conn
+	db       *pgx.Conn // the login that owns the vault's tables (session.go)
+	super    *pgx.Conn // Postgres's superuser, who never names one of them
+	schema   string
 	log      *slog.Logger
 	conf     settings
 	system   string
@@ -54,15 +58,24 @@ type side struct {
 
 // Run does this host's part: it leads on the primary's, and answers on a standby's.
 func Run(ctx context.Context, log *slog.Logger, o Options) error {
-	db, err := pgx.Connect(ctx, o.Local)
+	super, err := connectSuper(ctx, o.Local, "")
 	if err != nil {
-		return fmt.Errorf("remains: this host's database: %w", err)
+		return err
+	}
+	defer func() { _ = super.Close(context.WithoutCancel(ctx)) }()
+	owner, err := o.Owner()
+	if err != nil {
+		return err
+	}
+	db, schema, err := connectOwner(ctx, super, owner)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = db.Close(context.WithoutCancel(ctx)) }()
-	s := &side{Options: o, db: db, log: log, conf: settings{o.Settings, db}}
+	s := &side{Options: o, db: db, super: super, schema: schema, log: log, conf: settings{o.Settings, super}}
 	var standby bool
 	var blockSize, segment string
-	if err := db.QueryRow(ctx, `SELECT pg_is_in_recovery(), (SELECT system_identifier::text FROM pg_control_system()),
+	if err := super.QueryRow(ctx, `SELECT pg_is_in_recovery(), (SELECT system_identifier::text FROM pg_control_system()),
 		(SELECT oid FROM pg_database WHERE datname = current_database()), (SELECT setting::bigint FROM pg_settings WHERE name = 'wal_segment_size'),
 		current_setting('block_size'), current_setting('segment_size')`).Scan(&standby, &s.system, &s.database, &s.logSize, &blockSize, &segment); err != nil {
 		return fmt.Errorf("remains: this host's database: %w", err)
@@ -72,7 +85,7 @@ func Run(ctx context.Context, log *slog.Logger, o Options) error {
 	}
 	// One program for each server, and none beside a -migrate: before anything else, as
 	// what follows is another one's to do while that is at work.
-	hold, err := pgx.Connect(ctx, o.Local)
+	hold, _, err := connectOwner(ctx, super, owner)
 	if err != nil {
 		return err
 	}
@@ -116,8 +129,10 @@ type run struct {
 func (s *side) lead(ctx context.Context, hold *pgx.Conn) (err error) {
 	// What a run writes for itself waits for no standby, as that one may be away, which is then
 	// what there is to say. The evidence does wait.
-	if _, err := s.db.Exec(ctx, `SET synchronous_commit = local`); err != nil {
-		return err
+	for _, c := range []*pgx.Conn{s.db, s.super} {
+		if _, err := c.Exec(ctx, `SET synchronous_commit = local`); err != nil {
+			return err
+		}
 	}
 	r := &run{side: s, hold: hold, everyPage: map[string]bool{}}
 	// In one commit, or a standby's side sees no run at work in between and goes home. What it
@@ -238,7 +253,7 @@ func (r *run) locked(ctx context.Context, deadline time.Time) (again string, err
 	defer func() { _, _ = r.hold.Exec(context.WithoutCancel(ctx), `ROLLBACK`) }()
 	r.fillers = nil
 	for _, t := range tables {
-		f, err := newFiller(ctx, r.db, r.DataDir, t)
+		f, err := r.newFiller(ctx, t)
 		if err != nil {
 			return "", err
 		}
@@ -319,7 +334,7 @@ func (r *run) name(ctx context.Context, f Found) string {
 	}
 	var of *string
 	node := first[strings.LastIndexByte(first, '/')+1:]
-	if err := r.db.QueryRow(ctx, `SELECT max(oid::regclass::text) FROM pg_class WHERE pg_relation_filenode(oid)::text = $1`, node).Scan(&of); err != nil || of == nil {
+	if err := r.super.QueryRow(ctx, `SELECT max(oid::regclass::text) FROM pg_class WHERE pg_relation_filenode(oid)::text = $1`, node).Scan(&of); err != nil || of == nil {
 		return f.String()
 	}
 	if f.Row > 0 {
@@ -347,7 +362,7 @@ func (r *run) nobodySees(ctx context.Context) error {
 	deadline := time.Now().Add(r.Readers)
 	for {
 		var who string
-		if err := r.db.QueryRow(ctx, `
+		if err := r.super.QueryRow(ctx, `
 			SELECT coalesce(string_agg(w, '; '), '') FROM (
 				SELECT format('pid %s (%s) since %s', pid, coalesce(nullif(application_name, ''), backend_type), xact_start::timestamptz(0)) FROM pg_stat_activity
 				 WHERE pid <> pg_backend_pid() AND (backend_xmin IS NOT NULL AND age(backend_xmin) > age($1::text::xid8::xid) OR backend_xid IS NOT NULL AND age(backend_xid) > age($1::text::xid8::xid))
@@ -403,7 +418,7 @@ func (r *run) logs(ctx context.Context) error {
 			return err
 		}
 		// One that was at work when the setting came could still use an old file again.
-		_, err := r.db.Exec(ctx, `CHECKPOINT`)
+		_, err := r.super.Exec(ctx, `CHECKPOINT`)
 		return err
 	})
 	if err != nil {
@@ -419,7 +434,7 @@ func (r *run) logs(ctx context.Context) error {
 	// them all was made anew.
 	deadline := time.Now().Add(r.Log)
 	for switched := 0; ; switched++ {
-		if _, err := r.db.Exec(ctx, `SELECT pg_switch_wal()`); err != nil {
+		if _, err := r.super.Exec(ctx, `SELECT pg_switch_wal()`); err != nil {
 			return err
 		}
 		// A commit in each file, for whoever compares two sides by their commits.
@@ -464,7 +479,7 @@ func (r *run) logs(ctx context.Context) error {
 
 // level brings every side's files to where the database is now.
 func (r *run) level(ctx context.Context) error {
-	_, err := r.db.Exec(ctx, `CHECKPOINT`)
+	_, err := r.super.Exec(ctx, `CHECKPOINT`)
 	return err
 }
 

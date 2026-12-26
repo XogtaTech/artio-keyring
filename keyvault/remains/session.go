@@ -1,0 +1,73 @@
+package remains
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// The vault's tables belong to the daemon's login, and so does all that can be put on them: a
+// trigger, a rule, a default, a check, an index on an expression, a view in the place of a table.
+// Whatever reads or writes them runs that code, with the rights of whoever is connected. As
+// Postgres's superuser that would be any command on this host. So there are two sessions:
+//
+//   - db is logged in as the owner of the tables, and is the only one that names one in a query.
+//     Not by SET ROLE: the code could take that back, and a deferred trigger runs after it.
+//   - super is Postgres's own superuser, for the checkpoints, the settings, the log, the places of
+//     the files and the catalogs. It looks for every name in pg_catalog alone: the login owns the
+//     database too, and could have set another path for it.
+//
+// What db brings back is that login's word. It goes to super as a parameter, and to no file.
+
+// connectSuper is a session of the superuser.
+func connectSuper(ctx context.Context, dsn, database string) (*pgx.Conn, error) {
+	c, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("remains: the local database: %w", err)
+	}
+	if database != "" {
+		c.Database = database
+	}
+	c.RuntimeParams["search_path"] = "pg_catalog, pg_temp"
+	db, err := pgx.ConnectConfig(ctx, c)
+	if err != nil {
+		return nil, fmt.Errorf("remains: this host's database, as its superuser: %w", err)
+	}
+	return db, nil
+}
+
+// connectOwner is a session of the login that owns the vault's tables, which has no more rights
+// than that. Who it is, super says, and not the session itself. schema is where the tables are.
+func connectOwner(ctx context.Context, super *pgx.Conn, dsn string) (db *pgx.Conn, schema string, err error) {
+	c, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, "", errors.New("remains: the DSN of the vault's login cannot be read") // which it would quote
+	}
+	if db, err = pgx.ConnectConfig(ctx, c); err != nil {
+		return nil, "", fmt.Errorf("remains: this host's database, as the vault's login: %w", err)
+	}
+	var subject uint32
+	if err = db.QueryRow(ctx, `SELECT 'subject'::regclass::oid`).Scan(&subject); err == nil {
+		var powerful bool
+		err = super.QueryRow(ctx, `
+			SELECT n.nspname, r.rolsuper FROM pg_stat_activity a JOIN pg_roles r ON r.oid = a.usesysid
+			  JOIN pg_class c ON c.relowner = r.oid AND c.oid = $2 AND c.relname = 'subject' AND c.relkind = 'r' JOIN pg_namespace n ON n.oid = c.relnamespace
+			 WHERE a.pid = $1 AND a.datname = current_database()`, int32(db.PgConn().PID()), subject).Scan(&schema, &powerful) // #nosec G115 -- a process number
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			err = errors.New("remains: the vault's login (-owner-dsn-file) does not own the table subject in this host's database, or is connected to another one")
+		case err == nil && powerful:
+			err = errors.New("remains: the vault's tables belong to a superuser of Postgres. They have to belong to a login of the vault's own, or what is put on them would run with every right")
+		}
+	}
+	if err != nil {
+		_ = db.Close(context.WithoutCancel(ctx))
+		return nil, "", err
+	}
+	return db, schema, nil
+}
+
+// table is the vault's table of that name, for super.
+func (s *side) table(name string) string { return pgx.Identifier{s.schema, name}.Sanitize() }
