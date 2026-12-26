@@ -562,7 +562,7 @@ func liveStoreJSON(att *pgstore.Attestation) map[string]any {
 // dumpsJSON is since when the key is in no dump that Artio keeps. Without a date it says that
 // there is none, and never that it is complete.
 func dumpsJSON(att *pgstore.Attestation) map[string]any {
-	out := map[string]any{"state": "pending", "gone_at": nil, "operators_word": att.DumpsWord,
+	out := map[string]any{"state": "pending", "gone_at": nil, "operators_word": att.DumpsWord, "waits_for": orEmpty(att.DumpsWaitFor),
 		"note": "Dumps from before the erasure have the wrapped key. There is no date yet on which none of them was kept any more."}
 	switch {
 	case att.DumpsGoneAt != nil:
@@ -572,6 +572,9 @@ func dumpsJSON(att *pgstore.Attestation) map[string]any {
 	case !att.DumpsRecorded:
 		out["state"] = "unknown"
 		out["note"] = "This vault has no record of dumps. Any that was made before the erasure, by whomever, has the wrapped key."
+	}
+	if len(att.DumpsWaitFor) > 0 {
+		out["note"] = out["note"].(string) + " The date waits until each place under waits_for has answered that it has none of them."
 	}
 	if len(att.DumpsWord) > len("[]") {
 		out["note"] = out["note"].(string) + " Of some places that kept dumps only an operator said that nothing is left there; a date relies on it. " +

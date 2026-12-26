@@ -150,16 +150,27 @@ row is written in a transaction of its own, with Postgres's usual isolation, REA
 **Whoever writes the rows** commits each one to the standby too before its dump begins, so that a failover
 does not have the number used again, and makes the dump on the primary.
 
-**A place that is gone** cannot be asked what it keeps. Then the dates wait, until an operator says that nothing
-is left there. That is a person's word, and a wrong one brings a date too early. So it is written down in
-`dump_word`, with who said it of which place and when, once and for good, before it counts for anything. Each
-date then has the words that there were (`vault_dump.relied_on`), which the trigger sees to. The answer to an
-erasure names all of them under `dumps.operators_word`; one too many does no harm. For a date from before they
-were recorded it says that. A database that was restored can lack a word. Whoever writes the dates
-writes it again first, with the time at which it was said.
+**The vault knows the places itself.** `dump_target` has each one that may keep a dump, by its id, from before the
+first dump goes there. So a host that was the standby until now knows them too. A date has to name the
+places that answered that they keep no older dump (`vault_dump.answered`). It is refused while one that is known is
+missing, and the error names it. The answer to an erasure has the ids of those that its date waits for, under
+`dumps.waits_for`.
 
-The name and the time are as the nightly run was given them, and whoever has the vault's login can write
-any: compare them with the audit log on the operator's machine.
+**A place that is gone** cannot be asked. Then the dates wait, until an operator says that nothing is left there. That
+is a person's word, and a wrong one brings a date too early. So it is written down in `dump_word`, with who
+said it of which place and when, once and for good. The place is given up by that; if it answers again, the word was
+wrong, and a date with it is refused. Each date has the words that there were (`vault_dump.relied_on`), and
+the answer to an erasure names all of them under `dumps.operators_word`; one too many does no harm. For a
+date from before they were recorded it says that. The name is as it was given, and whoever has the
+vault's login can write any: compare it with the audit log on the operator's machine.
+
+**A vault that went back to an older state** does not know of a place that came later, nor of a word. Nothing in it
+looks as if something were missing. So `vault_database` has every database that it has lived in, and with more
+than one the dates wait for the word `unknown`: that there are no dumps but at the places in `dump_target`.
+Going back again asks for it again. A dump that is read into a new database is noticed by the database
+itself. One that went back in place, by an image, a base backup or a dump read into the same database, looks
+the same to it. The nightly run notices that by a dump that has no row in `vault_dump`, and writes it down
+in `vault_database`. If no place shows such a dump, nobody notices.
 
 ### After a restore from a dump
 

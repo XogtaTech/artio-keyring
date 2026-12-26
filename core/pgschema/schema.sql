@@ -563,62 +563,137 @@ CREATE TABLE IF NOT EXISTS vault_dump (
     older_gone_at timestamptz
 );
 
+-- Every place that may keep a dump, by its id. It is here so that every host knows it, also one that was
+-- the standby until now. A place that is in here is waited for: each date needs its answer that it
+-- has no older dump, or a word that nothing is left there.
+--
+-- For whoever writes them: the row is committed, to the standby too, before the first dump goes there.
+CREATE TABLE IF NOT EXISTS dump_target (
+    id       text        PRIMARY KEY CHECK (id ~ '^[0-9a-f]{32}$'),
+    about    text        NOT NULL, -- where it is, for whoever has to find it
+    known_at timestamptz NOT NULL  -- this database's own time, as all of these are, whatever is given
+);
+
+-- Every database that this vault has lived in, and every time that it went back to an older state. Then
+-- what came after that state is not known here, a place that may keep dumps included. A dump that
+-- is read into a new database gives it another name. One that went back in place, by an image or a
+-- base backup, keeps its name: whoever writes the dates notices it by a dump that has no row in
+-- vault_dump, and adds a row, with the name of here and what is missing.
+CREATE TABLE IF NOT EXISTS vault_database (
+    id       bigserial   PRIMARY KEY,
+    database text        NOT NULL UNIQUE,
+    began_at timestamptz NOT NULL
+);
+CREATE OR REPLACE FUNCTION vault_database_here() RETURNS text AS $$
+    SELECT (SELECT system_identifier::text FROM pg_control_system()) || '/' || (SELECT oid::text FROM pg_database WHERE datname = current_database())
+$$ LANGUAGE sql STABLE;
+
 -- That nothing is left at a place that kept dumps. No program can find that out when the place does
 -- not answer any more, so it is an operator's word, and each date after it relies on it.
---
--- For whoever writes them: the row is there before the word counts for anything. A word that a
--- restored database lacks is written again, with the time at which it was said, before the next date.
 CREATE TABLE IF NOT EXISTS dump_word (
-    id         bigserial   PRIMARY KEY,
-    -- The place's id; or 'unknown', when nobody knew which there had been, and all of their dumps are deleted.
-    target     text        NOT NULL CHECK (target ~ '^([0-9a-f]{32}|unknown)$'),
-    about      text        NOT NULL, -- where it was, or why it is unknown
-    said_by    text        NOT NULL CHECK (btrim(said_by) <> ''),
-    said_at    timestamptz NOT NULL, -- as given, by the clock of the vault's host; not a day ahead of this one's
-    written_at timestamptz NOT NULL DEFAULT now(), -- this database's own time, whatever is given
-    UNIQUE (target, said_by, said_at)
+    id      bigserial   PRIMARY KEY,
+    -- The id of the place, which is given up for good. Or 'unknown': there are no dumps but at the
+    -- places in dump_target. That one counts until the vault goes back to an older state again.
+    target  text        NOT NULL CHECK (target ~ '^([0-9a-f]{32}|unknown)$'),
+    about   text        NOT NULL, -- where it was, or why it is unknown
+    said_by text        NOT NULL CHECK (btrim(said_by) <> ''), -- as given
+    said_at timestamptz NOT NULL,
+    said_in bigint      NOT NULL -- the last vault_database then
 );
+
+-- dump_targets is what a date waits for: the places that no word gave up, and 'unknown' in a vault that
+-- went back to an older state, until somebody has said since that there are no others.
+CREATE OR REPLACE FUNCTION dump_targets() RETURNS SETOF text AS $$
+    SELECT id FROM dump_target t WHERE NOT EXISTS (SELECT 1 FROM dump_word w WHERE w.target = t.id)
+    UNION ALL
+    SELECT 'unknown' FROM vault_database HAVING (count(*) > 1 OR NOT coalesce(bool_or(database = vault_database_here()), false))
+       AND NOT EXISTS (SELECT 1 FROM dump_word WHERE target = 'unknown' AND said_in = (SELECT max(id) FROM vault_database))
+    ORDER BY 1
+$$ LANGUAGE sql STABLE;
+
 -- The words that there were when the row got its date, by id. The trigger writes it. With a date and
 -- without this, the date is from before that was recorded, and may have relied on one.
 ALTER TABLE vault_dump ADD COLUMN IF NOT EXISTS relied_on bigint[];
+-- The places that answered, for the date, that they keep no dump with a lower number.
+ALTER TABLE vault_dump ADD COLUMN IF NOT EXISTS answered text[];
 
-CREATE OR REPLACE FUNCTION dump_word_is_evidence() RETURNS trigger AS $$
+-- For the three of them: a row is written once, with this database's own time and name.
+CREATE OR REPLACE FUNCTION dumps_are_evidence() RETURNS trigger AS $$
 BEGIN
     IF TG_OP <> 'INSERT' THEN
-        RAISE EXCEPTION 'what an operator said is evidence, and is not changed or deleted' USING ERRCODE = 'restrict_violation';
+        RAISE EXCEPTION '% is evidence, and is not changed or deleted', TG_TABLE_NAME USING ERRCODE = 'restrict_violation';
     END IF;
-    NEW.written_at := clock_timestamp();
-    IF NEW.said_at > NEW.written_at + interval '1 day' THEN
-        RAISE EXCEPTION 'what % said of % has the time %, which is still to come (it is %)', NEW.said_by, NEW.target, NEW.said_at, NEW.written_at
-            USING ERRCODE = 'restrict_violation', HINT = 'A clock was ahead when it was said, or this server''s is behind now. It has to be said again.';
+    PERFORM pg_advisory_xact_lock(hashtextextended('vault_dump ' || TG_TABLE_SCHEMA, 0));
+    IF TG_TABLE_NAME = 'dump_target' THEN
+        NEW.known_at := clock_timestamp();
+    ELSIF TG_TABLE_NAME = 'vault_database' THEN
+        NEW.database := coalesce(NEW.database, vault_database_here());
+        IF NOT starts_with(NEW.database, vault_database_here()) THEN
+            RAISE EXCEPTION 'this vault is in the database %, and not in %', vault_database_here(), NEW.database USING ERRCODE = 'restrict_violation';
+        END IF;
+        NEW.began_at := clock_timestamp();
+    ELSE
+        NEW.said_at := clock_timestamp();
+        INSERT INTO vault_database (database) VALUES (vault_database_here()) ON CONFLICT DO NOTHING;
+        NEW.said_in := (SELECT max(id) FROM vault_database);
     END IF;
     RETURN NEW;
 END $$ LANGUAGE plpgsql;
 
+CREATE OR REPLACE TRIGGER dump_target_is_evidence_trg
+    BEFORE INSERT OR UPDATE OR DELETE ON dump_target
+    FOR EACH ROW EXECUTE FUNCTION dumps_are_evidence();
+CREATE OR REPLACE TRIGGER dump_target_is_not_emptied_trg
+    BEFORE TRUNCATE ON dump_target
+    FOR EACH STATEMENT EXECUTE FUNCTION dumps_are_evidence();
+CREATE OR REPLACE TRIGGER vault_database_is_evidence_trg
+    BEFORE INSERT OR UPDATE OR DELETE ON vault_database
+    FOR EACH ROW EXECUTE FUNCTION dumps_are_evidence();
+CREATE OR REPLACE TRIGGER vault_database_is_not_emptied_trg
+    BEFORE TRUNCATE ON vault_database
+    FOR EACH STATEMENT EXECUTE FUNCTION dumps_are_evidence();
 CREATE OR REPLACE TRIGGER dump_word_is_evidence_trg
     BEFORE INSERT OR UPDATE OR DELETE ON dump_word
-    FOR EACH ROW EXECUTE FUNCTION dump_word_is_evidence();
+    FOR EACH ROW EXECUTE FUNCTION dumps_are_evidence();
 CREATE OR REPLACE TRIGGER dump_word_is_not_emptied_trg
     BEFORE TRUNCATE ON dump_word
-    FOR EACH STATEMENT EXECUTE FUNCTION dump_word_is_evidence();
+    FOR EACH STATEMENT EXECUTE FUNCTION dumps_are_evidence();
+INSERT INTO vault_database (database) VALUES (vault_database_here()) ON CONFLICT DO NOTHING;
 
 CREATE OR REPLACE FUNCTION vault_dump_is_evidence() RETURNS trigger AS $$
 DECLARE
     latest timestamptz;
     what   text;
+    bad    text;
 BEGIN
     IF TG_OP IN ('DELETE', 'TRUNCATE') THEN
         RAISE EXCEPTION 'the record of a dump is evidence, and is not deleted' USING ERRCODE = 'restrict_violation';
     END IF;
     -- Two that begin at once come one after the other, and the second sees what the first named; and a
-    -- date sees every word there is. A snapshot from before would not.
+    -- date sees every place and every word there is. A snapshot from before would not.
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'a dump is recorded in a transaction that is READ COMMITTED' USING ERRCODE = 'restrict_violation';
     END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended('vault_dump ' || TG_TABLE_SCHEMA, 0));
     IF TG_OP = 'UPDATE' THEN
         IF OLD.older_gone_at IS NOT NULL OR NEW.older_gone_at IS NULL
            OR (NEW.number, NEW.begun_at, NEW.erasures, NEW.purges) IS DISTINCT FROM (OLD.number, OLD.begun_at, OLD.erasures, OLD.purges) THEN
             RAISE EXCEPTION 'the record of dump % is evidence: only its date is written, and that once', OLD.number USING ERRCODE = 'restrict_violation';
+        END IF;
+        NEW.answered := coalesce(NEW.answered, '{}');
+        SELECT string_agg(coalesce(a, 'NULL'), ', ' ORDER BY a) INTO bad FROM unnest(NEW.answered) a WHERE NOT EXISTS (SELECT 1 FROM dump_target WHERE id = a);
+        IF bad IS NOT NULL THEN
+            RAISE EXCEPTION 'dump % cannot have a date: these answered and are not in dump_target: %', NEW.number, bad USING ERRCODE = 'object_not_in_prerequisite_state';
+        END IF;
+        SELECT string_agg(a, ', ' ORDER BY a) INTO bad FROM unnest(NEW.answered) a WHERE EXISTS (SELECT 1 FROM dump_word WHERE target = a);
+        IF bad IS NOT NULL THEN
+            RAISE EXCEPTION 'dump % cannot have a date: these answered, and somebody had said that nothing is left there: %', NEW.number, bad USING ERRCODE = 'object_not_in_prerequisite_state';
+        END IF;
+        SELECT string_agg(t, ', ' ORDER BY t) INTO bad FROM dump_targets() t WHERE t <> ALL (NEW.answered);
+        IF bad IS NOT NULL THEN
+            RAISE EXCEPTION 'dump % cannot have a date: these may keep an older dump, and have not answered: %', NEW.number, bad
+                USING ERRCODE = 'object_not_in_prerequisite_state', HINT = 'Each has to answer, or somebody has to say that nothing is left there. '
+                    'unknown: this vault went back to an older state, and does not know of places that came after it.';
         END IF;
         NEW.older_gone_at := clock_timestamp();
         NEW.relied_on := ARRAY(SELECT id FROM dump_word ORDER BY id);
@@ -634,7 +709,11 @@ BEGIN
         RETURN NEW;
     END IF;
     NEW.relied_on := NULL;
-    PERFORM pg_advisory_xact_lock(hashtextextended('vault_dump ' || TG_TABLE_SCHEMA, 0));
+    NEW.answered := NULL;
+    INSERT INTO vault_database (database) VALUES (vault_database_here()) ON CONFLICT DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM dump_targets() t WHERE t <> 'unknown') THEN
+        RAISE EXCEPTION 'dump % has nowhere to go: no place is in dump_target that was not given up', NEW.number USING ERRCODE = 'object_not_in_prerequisite_state';
+    END IF;
     NEW.begun_at := clock_timestamp();
     IF NEW.older_gone_at IS NOT NULL THEN
         RAISE EXCEPTION 'dump % is only beginning, so the older ones cannot be gone', NEW.number USING ERRCODE = 'restrict_violation';

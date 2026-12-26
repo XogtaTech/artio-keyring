@@ -237,6 +237,9 @@ type Attestation struct {
 	// the date is from before that was recorded, so that it may have relied on one.
 	DumpsWord        json.RawMessage
 	DumpsWordUnknown bool
+	// DumpsWaitFor is the places, by id, that may keep dumps: each has to answer that it has none
+	// from before the erasure. 'unknown' is one that a restored vault does not know of.
+	DumpsWaitFor []string
 }
 
 // goneSince fills in the dates of an erasure that destroyed nothing any more, from those that did.
@@ -271,12 +274,17 @@ func dumpsWord(ctx context.Context, tx pgx.Tx, att *Attestation) error {
 	if err := tx.QueryRow(ctx, `
 		WITH d AS (SELECT d.relied_on FROM erasure_event e CROSS JOIN LATERAL (`+datedBy("*")+`) d
 		            WHERE $2::timestamptz IS NOT NULL AND e.canonical_id = ANY ($1) AND e.key_destroyed IS NOT FALSE)
-		SELECT coalesce(jsonb_agg(jsonb_build_object('id', w.id, 'target', w.target, 'about', w.about, 'by', w.said_by,
-		                                             'at', w.said_at, 'written_at', w.written_at) ORDER BY w.id), '[]'),
+		SELECT coalesce(jsonb_agg(jsonb_build_object('id', w.id, 'target', w.target, 'about', w.about, 'by', w.said_by, 'at', w.said_at) ORDER BY w.id), '[]'),
 		       EXISTS (SELECT 1 FROM d WHERE relied_on IS NULL)
 		  FROM dump_word w
 		 WHERE $2::timestamptz IS NULL OR w.id IN (SELECT unnest(relied_on) FROM d)`, att.Identities, att.DumpsGoneAt).Scan(&att.DumpsWord, &att.DumpsWordUnknown); err != nil {
 		return fmt.Errorf("pgstore: reading what an operator said of dumps: %w", err)
+	}
+	if att.DumpsGoneAt != nil {
+		return nil
+	}
+	if err := tx.QueryRow(ctx, `SELECT ARRAY(SELECT dump_targets())`).Scan(&att.DumpsWaitFor); err != nil {
+		return fmt.Errorf("pgstore: reading which places may keep a dump: %w", err)
 	}
 	return nil
 }
