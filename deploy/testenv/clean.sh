@@ -141,7 +141,11 @@ case_simple() {
   remember subject "$(some "${ids[@]}")"; erase "${ids[@]}"; recycled; sees; cleans "the first run"; clear_of "after"; gone "the first run"
   [ "$(r "SELECT count(*) FROM erasure_event WHERE live_store_gone_at IS NOT NULL")" -ge 10 ] || die "the standby does not have the evidence"
   [ "$(docker exec "$PRIMARY" psql -U postgres -qAtc 'SHOW wal_keep_size')" = 64MB ] || die "the primary does not keep its log"
-  cleans "a run with nothing to do"; [ "$(q "SELECT why FROM clean_run ORDER BY id DESC LIMIT 1")" = "nothing to do" ] || die "it did something: $(why)"; }
+  cleans "a run with nothing to do"; [ "$(q "SELECT why FROM clean_run ORDER BY id DESC LIMIT 1")" = "nothing to do" ] || die "it did something: $(why)"
+  # The standby's side comes when that is over, and has nothing to wait for. When something was erased since, it has.
+  side "$STANDBY" -wait-run 5s >"$W/standby.log" 2>&1 || die "the standby's side was late, and waits for a run that is over"
+  erase 77; q "SELECT count(*) FROM erasure_event WHERE live_store_gone_at IS NULL" | grep -qx 0 && erase 78
+  side "$STANDBY" -wait-run 5s >"$W/standby.log" 2>&1 && die "something was erased since, and the standby's side went home"; cleans "and that too"; }
 
 case_purge() {
   say "many copies purged in a row, which leaves pages without any row"

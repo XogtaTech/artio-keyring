@@ -94,6 +94,11 @@ func (s *side) answer(ctx context.Context) error {
 		if err := s.stillStandby(ctx); err != nil {
 			return err
 		}
+		if id == 0 {
+			if late, err := s.late(ctx); err != nil || late {
+				return err
+			}
+		}
 		if time.Now().After(deadline) {
 			return errors.New("remains: no run is at work on the primary's host")
 		}
@@ -106,6 +111,21 @@ func (s *side) answer(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+// late is that the run was over before this side came, and that nothing waits for another: where
+// nothing was erased, a run needs no standby and ends at once. If it is the next one that is
+// about to begin, that has nothing to do either.
+func (s *side) late(ctx context.Context) (over bool, err error) {
+	if err := s.db.QueryRow(ctx, `
+		SELECT coalesce((SELECT outcome = 'clean' AND ended_at > now() - interval '10 minutes' FROM clean_run ORDER BY id DESC LIMIT 1), false)
+		   AND NOT EXISTS (SELECT 1 FROM erased_note) AND NOT EXISTS (SELECT 1 FROM erasure_event WHERE live_store_gone_at IS NULL)`).Scan(&over); err != nil {
+		return false, fmt.Errorf("remains: looking whether the run is over: %w", err)
+	}
+	if over {
+		s.log.Info("the run was over before this side came, and nothing was erased since")
+	}
+	return over, nil
 }
 
 func (s *side) primary(ctx context.Context) (*pgx.Conn, error) {
