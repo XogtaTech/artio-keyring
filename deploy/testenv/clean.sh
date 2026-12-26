@@ -375,7 +375,7 @@ JSON
   in_postgres "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%'" >/dev/null
   k=$(q "SELECT lo_from_bytea(0, '\\x00')"); pends "a large object" "large objects in $DB"; q "SELECT lo_unlink($k)" >/dev/null; q "VACUUM FULL pg_largeobject"
   docker exec -d "$PRIMARY" psql -U postgres -d "$DB" -qc "BEGIN" -c "LOCK TABLE pg_statistic IN ACCESS SHARE MODE" -c "\\! sleep 30"; sleep 1
-  pends "the statistics in use" "somebody has pg_statistic of the database $DB in use"; waits 700; in_postgres "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LOCK TABLE%'" >/dev/null
+  pends "the statistics in use" "somebody has the statistics of the database $DB in use"; waits 700; in_postgres "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LOCK TABLE%'" >/dev/null
   cleans "after a rotation"; clear_of "after"; gone "after a rotation"; kill -0 "$FIRST" || die "the daemon with the old KEK is gone: this shows nothing"
   remember subject "$(some 711)"; erase 711; cleans "the next day"; grep -q "in new files" "$W/primary.log" && die "the statistics are written anew each time"
   # Somebody else's table, of which Postgres has made statistics before it goes.

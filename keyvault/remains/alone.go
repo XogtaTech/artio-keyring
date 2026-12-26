@@ -150,13 +150,13 @@ func (r *run) writeAnew(ctx context.Context, db *pgx.Conn, name string, before u
 		return err
 	}
 	defer func() { _, _ = db.Exec(context.WithoutCancel(ctx), `RESET lock_timeout`) }()
-	for _, t := range []string{"pg_statistic", "pg_statistic_ext_data"} {
-		_, err := db.Exec(ctx, `VACUUM FULL `+t)
+	for _, rewrite := range []string{`VACUUM FULL pg_statistic`, `VACUUM FULL pg_statistic_ext_data`} {
+		_, err := db.Exec(ctx, rewrite)
 		var refused *pgconn.PgError
 		if errors.As(err, &refused) && refused.Code == "55P03" {
-			return pending("somebody has %s of the database %s in use, and it has to be written anew", t, name)
+			return pending("somebody has the statistics of the database %s in use, and they have to be written anew", name)
 		} else if err != nil {
-			return fmt.Errorf("remains: writing %s anew: %w", t, err)
+			return fmt.Errorf("remains: %s: %w", rewrite, err)
 		}
 	}
 	if _, err := db.Exec(ctx, `CHECKPOINT`); err != nil {
