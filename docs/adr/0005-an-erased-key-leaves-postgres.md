@@ -167,12 +167,12 @@ It cannot get more rights. The triggers that guard the evidence stay in force fo
 - **Anything else that takes the log or the files:** a slot that belongs to no standby, a receiver without
   a slot, a standby of the standby. The run names it.
 - **A second standby.** This release looks after one.
-- **A daemon's index file** (`-index`). An erasure zeroes the record in the file that the daemon has
-  mapped, which is not the one on disk once `-build-index` has put a new one there. So in each run
-  every daemon with such a file zeroes the records in the one on disk, searches it, and says so.
-  `-build-index` writes down that there is a file before it writes any of it, so one that no daemon
-  has served yet keeps it waiting as well. That needs the primary's database, so it is refused at a
-  standby's.
+- **A daemon's index file** (`-index`), and every file beside it that a build has left. An erasure zeroes the
+  record in the file that the daemon has mapped. So in each run every daemon with such a file zeroes
+  the records of the erased in all of them, searches them, and says so. One that it cannot read or
+  write is not clean. `-build-index` writes down that there is a file before it writes any of it, so one
+  that no daemon has served yet keeps it waiting as well. That needs the primary's database, so it
+  is refused at a standby's.
 - **A pass over the tables that is not through,** or a page that somebody has in use each time.
 - **The bytes are in a live row** of the vault. Then a copy of the key is in the live store, and to say
   otherwise would be wrong. The run names table and row. Whoever wrote it had the wrapped key: find
@@ -195,7 +195,41 @@ has who, what and when. The run names what it relied on (`clean_run.relied_on`),
 (`erasure_event.live_store_relied_on`), with every word that there was. The answer to an erasure has them
 already, as `operators_word`.
 
+### Index files that a new one took the place of
+
+An index file has the wrapped key of everybody who was there when it was built, of those too who are
+erased later. So has each file that a build makes on the way. **None of them is removed before it is
+overwritten with zeros, and those are on the disk.**
+
+- The build gives the old file a second name, `<file>.old-<number>`, before the new one takes the first.
+  At every moment there is a whole file under the name in use.
+- It is overwritten when no process has it open. A daemon says so with a lock, which ends with it.
+  On Linux the kernel is asked too, so an older daemon that knows no locks is seen as well. It does not
+  say so to everybody: not to an account that neither owns the file nor has `CAP_LEASE`, and not on every
+  file system. Then the file counts as not in use, and is overwritten under such a daemon. That finds nobody in
+  it from then on and asks the database. A
+  daemon that still serves from it goes on with it. It is overwritten when that has ended, by the next
+  daemon that starts, the next build or the next run.
+- Nobody's evidence waits for that. In an old file that is still in use the records of the erased are zeroed.
+- After a crash the names are still there, and whoever comes next goes on.
+- No link is followed, and no file with a second name is overwritten: the directory belongs to the account
+  that serves the file, and a build may run as root.
+- To be rid of an index file: `artio-keyringd -index <file> -delete-index`, and not `rm`.
+
+**What an overwrite does not do.** An SSD puts the zeros into other blocks and keeps the old ones until it needs
+them. So does a file system that copies on write (Btrfs, ZFS), and a snapshot of a disk or a virtual
+machine keeps them too. There the old contents stay for a time that nobody can say. Files that were
+replaced before this release are deleted already, and nothing overwrites them.
+
+**Later:** a key of its own for each index file, kept in the database and destroyed with the file. Then what is
+left of one in free blocks opens nothing, whatever the disk does. It changes the file's format.
+
 ## What the date says, and what not
+
+**It speaks of files, and not of the free blocks of a disk.** Postgres deletes the old files of its log and does
+not overwrite them, and what this vault overwrites can stay on an SSD, as above. An encrypted disk
+covers that, and a vault's hosts should have one. The answer to an erasure says so.
+
 
 `live_store_gone_at` is when the person's key, as the vault served it, was proved to be gone from the
 files and the log of both hosts. **With a retained copy that is not all there is of the person's
@@ -207,8 +241,8 @@ the copy is purged, that gets a note, and the next run removes what is left of i
 
 - A retained copy is no longer made anew at each load. Each time left the form before it behind.
 - The evidence covers the live store on both sides. It does not cover directories set aside, base
-  backups, images of a disk, or logs that were shipped elsewhere. Blocks of deleted files are not
-  overwritten: the disk has to be encrypted.
+  backups, images of a disk, or logs that were shipped elsewhere. Of the free blocks
+  of a disk it says nothing (above).
 - **What was taken out of the server is beyond the clean-up:** a dump, a `COPY` to a file. That is what the
   30 days are for, after which none may be left (ADR 0002).
 - A copy of a table that was made, read by an `ANALYZE` and dropped, all between two runs, has left what
