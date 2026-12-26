@@ -83,6 +83,15 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 				out.Retirable = append(out.Retirable, v)
 			}
 		}
+		for _, v := range coverage.Unknown {
+			out.Warnings = append(out.Warnings, "whether anything still needs a KEK of version "+itoa(v)+" is not known yet, so it is not named as retirable")
+		}
+		if coverage.LacksUnknown || len(s.store.KEKsUnchecked()) > 0 {
+			out.Warnings = append(out.Warnings, "not every KEK is checked against the rows yet, or whether one is missing: see the log")
+		}
+		if len(s.store.KEKsWrong()) > 0 {
+			out.Warnings = append(out.Warnings, "a KEK does not open the rows under it: see the log")
+		}
 		out.RetirableRestricted = s.store.RetirableRestrictedFrom(coverage)
 		// The vault serves all it can, so this does not make it unready.
 		if len(s.store.UnopenableRestrictedFrom(coverage)) > 0 {
