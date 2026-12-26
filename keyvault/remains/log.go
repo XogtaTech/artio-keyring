@@ -152,15 +152,21 @@ func (s settings) unset(ctx context.Context) error {
 	return s.reload(ctx, false)
 }
 
-// reload has the server read its configuration, and waits until this session has it.
+// reload has the server read its configuration, and waits until this session has read it too. That
+// the settings hold is not enough: they may do so from a run that was cut, and the reading that is
+// still to come would look like somebody else's (held).
 func (s settings) reload(ctx context.Context, letGo bool) error {
+	var before string
+	if err := s.db.QueryRow(ctx, `SELECT pg_conf_load_time()::text`).Scan(&before); err != nil {
+		return err
+	}
 	if _, err := s.db.Exec(ctx, `SELECT pg_reload_conf()`); err != nil {
 		return err
 	}
 	return until(ctx, func() (bool, error) {
-		var keeps, recycles bool
-		err := s.db.QueryRow(ctx, `SELECT current_setting('wal_keep_size') <> '0', current_setting('wal_recycle')::boolean`).Scan(&keeps, &recycles)
-		return !keeps && !recycles || !letGo && recycles, err
+		var keeps, recycles, read bool
+		err := s.db.QueryRow(ctx, `SELECT current_setting('wal_keep_size') <> '0', current_setting('wal_recycle')::boolean, pg_conf_load_time()::text <> $1`, before).Scan(&keeps, &recycles, &read)
+		return read && (letGo && !keeps && !recycles || !letGo && recycles), err
 	}, fmt.Sprintf("the server does not take wal_keep_size and wal_recycle from %s, or not back: its configuration has to have include_if_exists = '%s' "+
 		"behind every other line that sets them, neither may be set by ALTER SYSTEM, and wal_recycle is on without it", s.file, s.file))
 }

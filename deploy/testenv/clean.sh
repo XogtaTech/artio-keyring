@@ -333,7 +333,16 @@ case_cuts() {
     i=$((i + 1)); remember subject "$(some $i)"; erase $i; begin; until_says "\"msg\":\"$at" || true
     for c in "$PRIMARY" "$STANDBY"; do docker exec -u root "$c" pkill -9 keyring-clean || true; done; wait "$HERE" "$THERE" 2>/dev/null || true
     if [ "$(q "SELECT count(*) FROM erasure_event WHERE live_store_gone_at IS NULL")" = 1 ]; then cleans "after a cut at '$at'"; else echo "   ($at: it was through already)"; for c in "$PRIMARY" "$STANDBY"; do docker exec -u root "$c" rm -f $CONF; docker exec "$c" psql -U postgres -qAtc "SELECT pg_reload_conf()" >/dev/null; done; fi
-    clear_of "cut at '$at'"; gone "after a cut"; done; }
+    clear_of "cut at '$at'"; gone "after a cut"; done
+  # One that was cut as it asked for the settings: the standby does that, and is asked again by the next.
+  # Its server is slow to read the settings again: it stands still until the log is through, or for 3 s.
+  remember subject "$(some 511)"; erase 511
+  q "INSERT INTO clean_run (system_id, timeline) SELECT system_id, timeline FROM clean_run LIMIT 1"; q "INSERT INTO clean_ask (run, step, what, after) SELECT max(id), 1, 'settings', pg_current_wal_insert_lsn() FROM clean_run"
+  side "$STANDBY" -wait-run 60s >"$W/standby.log" 2>&1 & THERE=$!
+  until [ "$(q "SELECT count(*) FROM clean_answer WHERE run = (SELECT max(id) FROM clean_run)")" = 1 ]; do kill -0 "$THERE" 2>/dev/null || die "the standby's side did not take the question: this shows nothing"; done
+  docker kill -s STOP "$STANDBY" >/dev/null; side "$PRIMARY" -wait-others 20s >"$W/primary.log" 2>&1 & HERE=$!
+  until_says '"msg":"every index file' || true; i=0; until grep -q '"msg":"through the log' "$W/primary.log" || [ $((i += 1)) -gt 30 ]; do sleep 0.1; done; docker kill -s CONT "$STANDBY" >/dev/null
+  ended || die "asked for the settings twice: $(why)"; clear_of "asked for the settings twice"; gone "asked twice"; }
 
 case_unnoted() {
   say "erased by a release that wrote no notes"
