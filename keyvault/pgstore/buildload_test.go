@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,6 +60,7 @@ func TestABuildWhileTheTableChanges(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 
 	gone := map[string]bool{}
+	var steps atomic.Int64 // that the others have made
 	pieces, busy, stop := 0, sync.WaitGroup{}, make(chan struct{})
 	buildPiece = 100
 	afterPiece = func(last string) {
@@ -112,6 +114,7 @@ func TestABuildWhileTheTableChanges(t *testing.T) {
 							return
 						default:
 						}
+						steps.Add(1)
 						switch pick(3) {
 						case 0:
 							step(give([]string{n(2001 + 2*(pick(300)*3+w))}))
@@ -135,6 +138,14 @@ func TestABuildWhileTheTableChanges(t *testing.T) {
 					}
 				}()
 			}
+		}
+	}
+	// However little the machine has to spare, the others get something done between two pieces.
+	each := afterPiece
+	afterPiece = func(last string) {
+		each(last)
+		for want, until := steps.Load()+12, time.Now().Add(10*time.Second); pieces > 8 && steps.Load() < want && time.Now().Before(until); {
+			time.Sleep(time.Millisecond)
 		}
 	}
 	defer func() { buildPiece, afterPiece = 20_000, nil }()
