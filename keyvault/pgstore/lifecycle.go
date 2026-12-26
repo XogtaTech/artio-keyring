@@ -221,8 +221,8 @@ type Attestation struct {
 	// not beyond reach, and the person asking has a right to be told which.
 	Retained *RetainedCopy
 
-	// OperatorsWord is what an operator has said of places that no run of artio-keyringd clean
-	// can look into, as JSON: the proof that this key is gone will rely on it.
+	// OperatorsWord is which places an operator said are no more, as JSON: the proof that this
+	// key is gone will rely on it.
 	OperatorsWord json.RawMessage
 }
 
@@ -331,9 +331,9 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	}
 
 	wasHeld := map[string]string{}
-	var notes []note
+	var dropped [][]byte
 	idRows, err := tx.Query(ctx, `
-		SELECT subject_id, key_id, dek_ct, dek_version FROM subject
+		SELECT subject_id, key_id, dek_ct FROM subject
 		 WHERE canonical_id = $1 AND dek_ct IS NOT NULL`, canonical)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: reading keys to destroy: %w", err)
@@ -341,12 +341,12 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	for idRows.Next() {
 		var id string
 		var keyID *string
-		n := note{kek: KindOperational}
-		if err := idRows.Scan(&id, &keyID, &n.wrapped, &n.version); err != nil {
+		var ct []byte
+		if err := idRows.Scan(&id, &keyID, &ct); err != nil {
 			idRows.Close()
 			return nil, err
 		}
-		notes = append(notes, n)
+		dropped = append(dropped, ct)
 		if keyID != nil {
 			wasHeld[id] = *keyID
 		}
@@ -444,18 +444,17 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 		return nil, err
 	}
 
-	var event int64
-	if err := tx.QueryRow(ctx, `
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO erasure_event
 			(subject_id, canonical_id, reason, identities, datasets, keys_destroyed,
-			 retained_until, erased_at, noted)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true) RETURNING id`,
+			 retained_until, erased_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		subject, canonical, reason, att.Identities, att.Datasets, att.KeysDestroyed,
 		retainedUntil(retained), now,
-	).Scan(&event); err != nil {
+	); err != nil {
 		return nil, fmt.Errorf("pgstore: recording attestation: %w", err)
 	}
-	if err := writeNotes(ctx, tx, &event, notes); err != nil {
+	if err := writeNotes(ctx, tx, dropped); err != nil {
 		return nil, err
 	}
 	if err := tx.QueryRow(ctx, `SELECT coalesce(`+remains.Words("$1::text[]")+`, '[]')`, att.Identities).Scan(&att.OperatorsWord); err != nil {

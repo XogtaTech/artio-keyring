@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,19 +34,28 @@ func (f Found) String() string {
 	return fmt.Sprintf("%s, block %d, %s", f.File, f.Block, where)
 }
 
-// databaseFiles are all files of one database, in every tablespace, and the shared ones.
-func databaseFiles(dir string, database uint32) ([]string, error) {
-	name := strconv.FormatUint(uint64(database), 10)
-	roots := []string{filepath.Join(dir, "base", name), filepath.Join(dir, "global")}
-	more, err := filepath.Glob(filepath.Join(dir, "pg_tblspc", "*", "PG_*", name))
+// serverFiles are all files with pages of every database that the server has, in every
+// tablespace, and the shared ones. Of one that it does not have there may be none.
+func (s *side) serverFiles(ctx context.Context) (files []string, err error) {
+	var known []string
+	if err := s.db.QueryRow(ctx, `SELECT array_agg(oid::text) FROM pg_database`).Scan(&known); err != nil {
+		return nil, err
+	}
+	roots, err := filepath.Glob(filepath.Join(s.DataDir, "base", "[0-9]*"))
 	if err != nil {
 		return nil, err
 	}
-	var files []string
-	for _, root := range append(roots, more...) {
+	more, err := filepath.Glob(filepath.Join(s.DataDir, "pg_tblspc", "*", "PG_*", "[0-9]*"))
+	if err != nil {
+		return nil, err
+	}
+	for _, root := range append(append(roots, more...), filepath.Join(s.DataDir, "global")) {
+		if of := filepath.Base(root); of != "global" && !slices.Contains(known, of) {
+			return nil, pending("there are files of a database that the server does not have any more: %s", root)
+		}
 		entries, err := os.ReadDir(root)
 		if err != nil {
-			return nil, fmt.Errorf("remains: listing the database's files: %w", err)
+			return nil, fmt.Errorf("remains: listing the databases' files: %w", err)
 		}
 		for _, e := range entries {
 			if e.Type().IsRegular() {
@@ -260,7 +270,7 @@ func (s *side) search(ctx context.Context) (out Findings, err error) {
 		var found []Found
 		if round == 0 {
 			var files []string
-			if files, err = databaseFiles(s.DataDir, s.database); err != nil {
+			if files, err = s.serverFiles(ctx); err != nil {
 				return out, err
 			}
 			found, again, err = search(ctx, s.DataDir, files, set, s.Workers, uint64(since)) // #nosec G115 -- a place in the log is not negative

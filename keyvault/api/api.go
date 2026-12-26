@@ -520,9 +520,9 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request) {
 		"live_store": map[string]any{
 			"state": "pending",
 			"note": "No query and no pg_dump finds the wrapped key any more. What is left of it in " +
-				"the database's own files and log, on every host, is overwritten by the next run of " +
+				"the database's own files and log, on both hosts, is overwritten by the next run of " +
 				"artio-keyringd clean, which records when it was proved to be gone. A retained copy stays until it is purged. " +
-				"What an operator has said of places that no run can look into, and the proof will rely on, is under operators_word.",
+				"Which servers or files an operator said are no more, as the proof will rely on it, is under operators_word.",
 			"operators_word": att.OperatorsWord,
 		},
 		"retained":   retainedJSON(att.Retained),

@@ -12,7 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// notAtWork is the code with which clean_answered refuses the answer to a run that is over.
+// notAtWork is the code with which clean_answered refuses the answer to a run that is over, or
+// that was on another timeline.
 const notAtWork = "KR001"
 
 // answer is a standby's part. What is asked comes with the primary's log, in clean_ask; what
@@ -30,7 +31,7 @@ func (s *side) answer(ctx context.Context) error {
 	if slot == nil {
 		return errors.New("remains: this host's database follows no primary, or does so without a replication slot")
 	}
-	primary, err := s.primary(ctx, *slot)
+	primary, err := s.primary(ctx)
 	if err != nil {
 		return err
 	}
@@ -44,7 +45,7 @@ func (s *side) answer(ctx context.Context) error {
 			}
 		}
 	}()
-	s.log.Info("waiting for a run", "after", ended, "slot", *slot)
+	s.log.Info("waiting for a run", "after", ended)
 	deadline := time.Now().Add(s.Idle)
 	var id int64
 	for i := 0; ; i++ {
@@ -59,8 +60,8 @@ func (s *side) answer(ctx context.Context) error {
 			SELECT r.id, r.ended_at IS NOT NULL, a.step, a.what, a.arg, a.after::text
 			  FROM clean_run r LEFT JOIN LATERAL (
 			       SELECT * FROM clean_ask a WHERE a.run = r.id AND a.after <= pg_last_wal_replay_lsn()
-			          AND NOT EXISTS (SELECT 1 FROM clean_answer w WHERE w.run = a.run AND w.step = a.step AND w.standby = $2) ORDER BY a.step LIMIT 1) a ON true
-			 WHERE r.id > $1 ORDER BY r.id DESC LIMIT 1`, ended, *slot).Scan(&now, &over, &step, &what, &arg, &place)
+			          AND NOT EXISTS (SELECT 1 FROM clean_answer w WHERE w.run = a.run AND w.step = a.step) ORDER BY a.step LIMIT 1) a ON true
+			 WHERE r.id > $1 ORDER BY r.id DESC LIMIT 1`, ended).Scan(&now, &over, &step, &what, &arg, &place)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("remains: waiting for the run's next step: %w", err)
 		}
@@ -73,17 +74,19 @@ func (s *side) answer(ctx context.Context) error {
 			s.log.Info("run ended", "run", id)
 			return nil
 		case err == nil && what != nil:
-			err := s.tell(ctx, primary, *slot, id, *step, *what, arg, *place)
+			err := s.tell(ctx, primary, id, *step, *what, arg, *place)
 			if err == nil {
 				deadline = time.Now().Add(s.Idle)
 				continue
 			}
-			// It was a question of a run that was cut, and the next one has begun since.
+			// It was a question of a run that was cut, by a failover for one, and is over. The next
+			// one has begun, or will.
 			var refused *pgconn.PgError
 			if !errors.As(err, &refused) || refused.Code != notAtWork {
 				return err
 			}
 			s.log.Info("that run is not at work any more", "run", id)
+			ended = id
 		}
 		if err := s.stillStandby(ctx); err != nil {
 			return err
@@ -102,7 +105,7 @@ func (s *side) answer(ctx context.Context) error {
 	}
 }
 
-func (s *side) primary(ctx context.Context, slot string) (*pgx.Conn, error) {
+func (s *side) primary(ctx context.Context) (*pgx.Conn, error) {
 	dsn, err := s.Primary()
 	if err != nil {
 		return nil, err
@@ -111,7 +114,7 @@ func (s *side) primary(ctx context.Context, slot string) (*pgx.Conn, error) {
 	if err != nil {
 		return nil, errors.New("remains: the primary's DSN cannot be read") // which it would quote
 	}
-	c.RuntimeParams["application_name"] = (answering + slot)[:min(63, len(answering)+len(slot))]
+	c.RuntimeParams["application_name"] = answering
 	conn, err := pgx.ConnectConfig(ctx, c)
 	if err != nil {
 		return nil, fmt.Errorf("remains: the primary's database, to answer: %w", err)
@@ -120,7 +123,7 @@ func (s *side) primary(ctx context.Context, slot string) (*pgx.Conn, error) {
 }
 
 // tell does what a step asks and answers it.
-func (s *side) tell(ctx context.Context, primary *pgx.Conn, slot string, run int64, step int, what string, arg []byte, place string) error {
+func (s *side) tell(ctx context.Context, primary *pgx.Conn, run int64, step int, what string, arg []byte, place string) error {
 	say, err := s.step(ctx, run, what, arg)
 	var p *Pending
 	if errors.As(err, &p) {
@@ -138,13 +141,13 @@ func (s *side) tell(ctx context.Context, primary *pgx.Conn, slot string, run int
 		return fmt.Errorf("remains: this side follows no primary: %w", err)
 	}
 	// Of the place that was asked for, which this side had replayed before it looked.
-	if _, err := primary.Exec(ctx, `SELECT clean_answered($1, $2, $3, $4, $5, $6::text::pg_lsn, $7)`, run, step, slot, s.system, own, place, raw); err != nil {
+	if _, err := primary.Exec(ctx, `SELECT clean_answered($1, $2, $3, $4, $5::text::pg_lsn, $6)`, run, step, s.system, own, place, raw); err != nil {
 		return fmt.Errorf("remains: answering step %d: %w", step, err)
 	}
 	// Until the answer has come back with the log, the question looks open.
 	return until(ctx, func() (there bool, err error) {
-		err = s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM clean_answer WHERE run = $1 AND step = $2 AND standby = $3)
-			OR EXISTS (SELECT 1 FROM clean_run WHERE id >= $1 AND ended_at IS NOT NULL)`, run, step, slot).Scan(&there)
+		err = s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM clean_answer WHERE run = $1 AND step = $2)
+			OR EXISTS (SELECT 1 FROM clean_run WHERE id >= $1 AND ended_at IS NOT NULL)`, run, step).Scan(&there)
 		return there, err
 	}, "the answer went to the primary and does not come back with its log")
 }
@@ -178,6 +181,12 @@ func (s *side) step(ctx context.Context, run int64, what string, arg []byte) (ou
 			}
 		}
 		err = fmt.Errorf("remains: the primary's host asks about a table %q", a.Table)
+	case "files":
+		var files []string
+		if err := json.Unmarshal(arg, &files); err != nil {
+			return out, err
+		}
+		out.Files, err = s.stillFiles(ctx, files)
 	case "index":
 		out.Indexes, err = s.indexFiles(ctx, run)
 	case "settings":

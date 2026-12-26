@@ -2,13 +2,10 @@ package remains
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // A note says what the wrapped key was when it was dropped. Other forms of the same key can be
@@ -53,12 +50,12 @@ func (r *run) pass(ctx context.Context, f *filler, deadline time.Time) (again st
 	// the same server has an older row here too, which is right of the pages in it.
 	tag, err := r.db.Exec(ctx, `
 		UPDATE clean_pass SET origin = $2, done_run = 0, done_lsn = '0/0', from_run = NULL, from_lsn = NULL, from_xid = NULL, next_block = 0
-		 WHERE of_table = $1 AND (origin <> $2 OR greatest(done_lsn, from_lsn) > pg_current_wal_insert_lsn())`, f.name, r.origin(f))
+		 WHERE of_table = $1 AND (origin <> $2 OR greatest(done_lsn, from_lsn) > pg_current_wal_insert_lsn())`, f.name, r.origin(f.path))
 	if err != nil {
 		return "", fmt.Errorf("remains: the pass over %s: %w", f.name, err)
 	}
 	if tag.RowsAffected() > 0 {
-		r.log.Info("a pass over every page, as the server, the timeline, the table's file or the standbys are others than before", "run", r.id, "table", f.name)
+		r.log.Info("a pass over every page, as the server, the timeline, the table's file or the standby is another than before", "run", r.id, "table", f.name)
 	}
 	for {
 		var doneRun, fromRun, next int64
@@ -72,7 +69,7 @@ func (r *run) pass(ctx context.Context, f *filler, deadline time.Time) (again st
 				from_xid = CASE WHEN p.from_run IS NULL THEN EXCLUDED.from_xid ELSE p.from_xid END,
 				next_block = CASE WHEN p.from_run IS NULL THEN 0 ELSE p.next_block END
 			RETURNING done_run, coalesce(from_run, 0), (done_lsn - '0/0')::bigint, (coalesce(from_xid::text::numeric, 0) % 4294967296)::bigint, next_block`,
-			f.name, r.id, r.xid, r.place, r.origin(f)).Scan(&doneRun, &fromRun, &since, &before, &next); err != nil {
+			f.name, r.id, r.xid, r.place, r.origin(f.path)).Scan(&doneRun, &fromRun, &since, &before, &next); err != nil {
 			return "", fmt.Errorf("remains: the pass over %s: %w", f.name, err)
 		}
 		if doneRun >= r.id {
@@ -110,7 +107,7 @@ func (r *run) range_(ctx context.Context, f *filler, arg passArg) (pages int, ag
 			return pages, "", err
 		}
 		var here, left []int64
-		there, err := r.everywhere(ctx, "pages", arg, func() (err error) { here, left, err = r.dirtyPages(ctx, f, arg); return err })
+		there, err := r.both(ctx, "pages", arg, func() (err error) { here, left, err = r.dirtyPages(ctx, f, arg); return err })
 		if err != nil {
 			return pages, "", err
 		}
@@ -123,9 +120,7 @@ func (r *run) range_(ctx context.Context, f *filler, arg passArg) (pages int, ag
 			r.everyPage[f.name], r.anew = true, left
 			return pages, fmt.Sprintf("%d pages of %s have rows that VACUUM left, as when somebody is reading there: %s", len(left), f.name, some(left)), nil
 		}
-		for _, a := range there {
-			here = append(here, a.Dirty...)
-		}
+		here = append(here, there.Dirty...)
 		slices.Sort(here)
 		if here = slices.Compact(here); len(here) == 0 {
 			return pages, "", nil
@@ -143,9 +138,9 @@ func (r *run) range_(ctx context.Context, f *filler, arg passArg) (pages int, ag
 	}
 }
 
-// origin is what a pass over the table is of.
-func (r *run) origin(f *filler) string {
-	return strings.Join(append([]string{r.system, r.timeline, f.path}, r.servers...), " ")
+// origin is what a pass over a table's file is of.
+func (r *run) origin(file string) string {
+	return strings.Join(append([]string{r.system, r.timeline, file}, r.servers...), " ")
 }
 
 // dirtyPages looks at a table's pages in this side's files: which have something in their free
@@ -204,25 +199,4 @@ func (s *side) dirtyPages(ctx context.Context, f *filler, arg passArg) (dirt, le
 		from += n
 	}
 	return dirt, left, nil
-}
-
-// withDB is for what is done over the local socket and is no run.
-func withDB(ctx context.Context, local string, do func(*side) error) error {
-	db, err := pgx.Connect(ctx, local)
-	if err != nil {
-		return fmt.Errorf("remains: this host's database: %w", err)
-	}
-	defer func() { _ = db.Close(context.WithoutCancel(ctx)) }()
-	var standby bool
-	if err := db.QueryRow(ctx, `SELECT pg_is_in_recovery()`).Scan(&standby); err != nil {
-		return err
-	}
-	if standby {
-		return errors.New("remains: this host's database is a standby; do it on the primary's host")
-	}
-	s := &side{db: db}
-	if err := db.QueryRow(ctx, `SELECT system_identifier::text FROM pg_control_system()`).Scan(&s.system); err != nil {
-		return err
-	}
-	return do(s)
 }

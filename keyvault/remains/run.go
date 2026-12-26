@@ -24,7 +24,7 @@ type Options struct {
 	Primary  func() (string, error)
 	Settings string // the file that this side's server includes if it is there
 	Workers  int
-	// How long a run waits for the other hosts' programs, and for a transaction that still sees
+	// How long a run waits for the other host's program, and for a transaction that still sees
 	// what was erased; and spends on files of the log, and on pages. The next run goes on.
 	Others, Readers, Log, Pages time.Duration
 	// Idle is how long a standby's side waits for a run to begin.
@@ -102,8 +102,8 @@ type run struct {
 	id       int64
 	timeline string
 	step     int
-	standbys []string // by their slots
-	servers  []string // all of them by their own names, sorted
+	standby  string   // by its slot
+	servers  []string // both by their own names, sorted
 	fillers  []*filler
 	place    string // in the log, before xid
 	xid      string // older transactions are over, once nobodySees has said so
@@ -160,7 +160,7 @@ func (s *side) lead(ctx context.Context, hold *pgx.Conn) (err error) {
 	if nothing, err := r.nothing(ctx); err != nil || nothing {
 		return err
 	}
-	for _, part := range []func(context.Context) error{r.gather, r.tables, r.indexes, r.logs, r.evidence} {
+	for _, part := range []func(context.Context) error{r.gather, r.alone, r.tables, r.indexes, r.logs, r.evidence} {
 		if err := part(ctx); err != nil {
 			return err
 		}
@@ -187,6 +187,9 @@ func (r *run) tables(ctx context.Context) error {
 		return err
 	}
 	if err := r.nobodySees(ctx); err != nil {
+		return err
+	}
+	if err := r.statistics(ctx); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(r.Pages)
@@ -252,15 +255,13 @@ func (r *run) locked(ctx context.Context, deadline time.Time) (again string, err
 			return "", err
 		}
 		var here Findings
-		there, err := r.everywhere(ctx, "search", nil, func() (err error) { here, err = r.search(ctx); return err })
+		there, err := r.both(ctx, "search", nil, func() (err error) { here, err = r.search(ctx); return err })
 		if err != nil {
 			return "", err
 		}
 		found := map[Found]bool{}
-		for _, a := range append(there, here) {
-			for _, f := range a.Found {
-				found[f] = true
-			}
+		for _, f := range append(there.Found, here.Found...) {
+			found[f] = true
 		}
 		if len(found) == 0 {
 			r.log.Info("nothing of an erased key is in the database's files, on any side", "run", r.id, "marks", here.Marks, "rounds", round)
@@ -313,7 +314,7 @@ func (r *run) locked(ctx context.Context, deadline time.Time) (again string, err
 // name says what table or index a file is of, for whoever has to look.
 func (r *run) name(ctx context.Context, f Found) string {
 	first, block, err := f.block()
-	if err != nil {
+	if err != nil || !strings.HasPrefix(f.File, fmt.Sprintf("base/%d/", r.database)) {
 		return f.String()
 	}
 	var of *string
@@ -372,14 +373,11 @@ func (r *run) nobodySees(ctx context.Context) error {
 // this. It is a file of the daemon's, which it alone reads and writes.
 func (r *run) indexes(ctx context.Context) error {
 	var here Indexes
-	there, err := r.everywhere(ctx, "index", nil, func() (err error) { here, err = r.indexFiles(ctx, r.id); return err })
+	there, err := r.both(ctx, "index", nil, func() (err error) { here, err = r.indexFiles(ctx, r.id); return err })
 	if err != nil {
 		return err
 	}
-	clean, not := []string{}, []string{}
-	for _, a := range append(there, Findings{Indexes: here}) {
-		clean, not = append(clean, a.Clean...), append(not, a.Not...)
-	}
+	clean, not := append([]string{}, append(here.Clean, there.Clean...)...), append(here.Not, there.Not...)
 	for _, n := range append(slices.Clone(clean), not...) {
 		if err := r.seen(ctx, "index", n, ""); err != nil {
 			return err
@@ -400,7 +398,7 @@ func (r *run) indexes(ctx context.Context) error {
 
 // logs lets the log go on every side, up to a place after the last page was overwritten.
 func (r *run) logs(ctx context.Context) error {
-	there, err := r.everywhere(ctx, "settings", nil, func() error {
+	there, err := r.both(ctx, "settings", nil, func() error {
 		if err := r.conf.set(ctx); err != nil {
 			return err
 		}
@@ -415,11 +413,8 @@ func (r *run) logs(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	loaded := []string{here.Loaded}
-	last := here.Newest
-	for _, a := range there {
-		last, loaded = max(last, a.Log.Newest), append(loaded, a.Log.Loaded)
-	}
+	loaded := []string{here.Loaded, there.Log.Loaded}
+	last := max(here.Newest, there.Log.Newest)
 	// Go through every file that any side had, and one more: only a file with a number above
 	// them all was made anew.
 	deadline := time.Now().Add(r.Log)
@@ -443,37 +438,22 @@ func (r *run) logs(ctx context.Context) error {
 			return pending("%d files of old log are still to go through; the next run goes on", last-at/r.logSize+1)
 		}
 	}
-	// A checkpoint leaves what a slot still needs, and whoever is behind one says only every ten
-	// seconds how far it is, unless a commit waits for it. A slot that stays behind shows below.
-	for range 60 {
-		var passed bool
-		if err := r.db.QueryRow(ctx, `SELECT coalesce(bool_and((restart_lsn - '0/0') >= $1::numeric), true) FROM pg_replication_slots WHERE restart_lsn IS NOT NULL`,
-			fmt.Sprint((last+1)*r.logSize)).Scan(&passed); err != nil {
-			return err
-		}
-		if passed {
-			break
-		}
-		if err := pause(ctx, time.Second); err != nil {
-			return err
-		}
-	}
 	// Each side's checkpoint removes what is older than the one before it on the other.
 	for range 2 {
-		if there, err = r.levelThen(ctx, "log", func() (err error) { here, err = r.logState(ctx, true); return err }); err != nil {
+		if err := r.level(ctx); err != nil {
+			return err
+		}
+		if there, err = r.both(ctx, "log", nil, func() (err error) { here, err = r.logState(ctx, true); return err }); err != nil {
 			return err
 		}
 	}
-	for i, st := range append([]LogState{here}, logsOf(there)...) {
-		where := "here"
-		if i > 0 {
-			where = "on standby " + r.standbys[i-1]
-		}
+	for i, st := range []LogState{here, there.Log} {
+		where := []string{"on the primary", "on the standby"}[i]
 		switch {
 		case st.Loaded != loaded[i]:
-			return pending("the server %s read its configuration again while the log was let go, so the settings may not have held", where)
+			return pending("the server read its configuration again %s while the log was let go, so the settings may not have held", where)
 		case st.Oldest <= last:
-			return pending("old log is still there %s: its files begin at %d, and were to go up to %d. A replication slot or wal_keep_size keeps them", where, st.Oldest, last)
+			return pending("old log is still there %s: its files begin at %d, and were to go up to %d", where, st.Oldest, last)
 		case st.Old != "":
 			return pending("the file %s of the log %s has old contents ahead of where the log is", st.Old, where)
 		}
@@ -482,33 +462,23 @@ func (r *run) logs(ctx context.Context) error {
 	return r.conf.unset(ctx)
 }
 
-func logsOf(all []Findings) (out []LogState) {
-	for _, a := range all {
-		out = append(out, a.Log)
-	}
-	return out
-}
-
 // level brings every side's files to where the database is now.
 func (r *run) level(ctx context.Context) error {
 	_, err := r.db.Exec(ctx, `CHECKPOINT`)
 	return err
 }
 
-func (r *run) levelThen(ctx context.Context, what string, here func() error) ([]Findings, error) {
-	if err := r.level(ctx); err != nil {
-		return nil, err
-	}
-	return r.everywhere(ctx, what, nil, here)
-}
-
-// evidence says of the erasures that they are gone from the live store, in one commit that a
-// standby has: on the timeline that the run began on, with every standby still there.
+// evidence says of the erasures that this run or an earlier one saw that they are gone from the
+// live store: a whole pass has begun since. It is one commit that the standby has, on the timeline
+// that the run began on.
 func (r *run) evidence(ctx context.Context) error {
-	if err := r.allThere(ctx); err != nil {
+	if err := r.stillThere(ctx); err != nil {
 		return err
 	}
-	var gone, held, waiting int64
+	if err := r.alone(ctx); err != nil {
+		return err
+	}
+	var notes, gone int64
 	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		var timeline string
 		if err := tx.QueryRow(ctx, `SELECT left(pg_walfile_name(pg_current_wal_lsn()), 8)`).Scan(&timeline); err != nil {
@@ -520,55 +490,26 @@ func (r *run) evidence(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = on`); err != nil {
 			return err
 		}
-		// Only what this run or an earlier one saw when it began, and only when a whole pass
-		// over both tables has begun since. A form of the key from before a rotation is of no use
-		// without the KEK of that time, so that one has to be gone too.
-		const covered = `(SELECT count(*) = $2 AND coalesce(min(done_run), 0) >= x.run FROM clean_pass)`
-		var noted []int64
-		if err := tx.QueryRow(ctx, `
-			WITH done AS (DELETE FROM erased_note x WHERE x.run <= $1 AND `+covered+`
-			   AND EXISTS (SELECT 1 FROM vault_kek k WHERE k.kind = x.kek AND k.system_id = $3)
-			   AND NOT EXISTS (SELECT 1 FROM vault_kek k WHERE k.kind = x.kek AND k.system_id = $3 AND k.version < x.kek_version) RETURNING coalesce(erasure_id, 0) AS e)
-			SELECT coalesce(array_agg(e), '{}') FROM done`, r.id, len(tables), r.system).Scan(&noted); err != nil {
-			return err
-		}
-		r.log.Info("notes done with", "run", r.id, "notes", len(noted))
-		// What an operator said counts for a person whose key was there at the time, or came
-		// later. One without a note is of an earlier release, or came with a dump that left the
-		// notes out.
-		tag, err := tx.Exec(ctx, `
-			UPDATE erasure_event e SET live_store_gone_at = now(), live_store_relied_on = `+Words("e.identities")+`
-			  FROM (SELECT id, live_store_run AS run FROM erasure_event WHERE live_store_gone_at IS NULL AND live_store_run <= $1) x
-			 WHERE e.id = x.id AND `+covered+`
-			   AND NOT EXISTS (SELECT 1 FROM erased_note n WHERE n.erasure_id = e.id)
-			   AND (e.id = ANY ($4) OR EXISTS (SELECT 1 FROM vault_kek WHERE system_id = $3) AND NOT EXISTS (
-			        SELECT 1 FROM vault_kek a JOIN vault_kek b ON a.kind = b.kind AND a.version < b.version WHERE a.kind = 'operational' AND a.system_id = $3 AND b.system_id = $3))`,
-			r.id, len(tables), r.system, noted)
+		tag, err := tx.Exec(ctx, `DELETE FROM erased_note WHERE run <= $1`, r.id)
 		if err != nil {
 			return err
 		}
-		gone = tag.RowsAffected()
-		if err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM erased_note WHERE run <= $1), (SELECT count(*) FROM erasure_event WHERE live_store_gone_at IS NULL AND live_store_run <= $1)`,
-			r.id).Scan(&held, &waiting); err != nil {
+		notes = tag.RowsAffected()
+		if tag, err = tx.Exec(ctx, `UPDATE erasure_event e SET live_store_gone_at = now(), live_store_relied_on = `+Words("e.identities")+`
+			 WHERE live_store_gone_at IS NULL AND live_store_run <= $1`, r.id); err != nil {
 			return err
 		}
+		gone = tag.RowsAffected()
 		_, err = tx.Exec(ctx, `
 			UPDATE clean_run SET ended_at = now(), outcome = 'clean', why = '', relied_on = (
-			       SELECT jsonb_agg(`+wordJSON+` ORDER BY w.id) FROM clean_word w
-			        WHERE w.what = 'elsewhere' AND w.withdrawn_at IS NULL AND w.system_id = $2
-			           OR EXISTS (SELECT 1 FROM erasure_event e, jsonb_array_elements(e.live_store_relied_on) o
-			                       WHERE e.live_store_gone_at = now() AND (o->>'id')::bigint = w.id))
-			 WHERE id = $1`, r.id, r.system)
+			       SELECT jsonb_agg(DISTINCT o) FROM erasure_event e, jsonb_array_elements(e.live_store_relied_on) o WHERE e.live_store_gone_at = now())
+			 WHERE id = $1`, r.id)
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	r.log.Info("evidence", "run", r.id, "erasures_gone", gone, "erasures_that_wait", waiting, "notes_that_stay", held)
-	if held+waiting > 0 {
-		return pending("nothing of the last form of the keys is left; %d erasures and %d notes wait all the same: the vault still holds a KEK from before a rotation, "+
-			"or has not said which it holds, or the pass over its tables is not through", waiting, held)
-	}
+	r.log.Info("evidence", "run", r.id, "erasures_gone", gone, "notes_done_with", notes)
 	return nil
 }
 
@@ -606,6 +547,7 @@ type Findings struct {
 	Dirty []int64  `json:"dirty,omitempty"`
 	Log   LogState `json:"log,omitzero"`
 	Indexes
+	Files []string `json:"files,omitempty"` // that are still there
 	// Feeds are standbys of the standby.
 	Feeds []string `json:"feeds,omitempty"`
 	// Server is that side's own name.
@@ -614,7 +556,7 @@ type Findings struct {
 	Why string `json:"why,omitempty"`
 }
 
-// ask puts a question for the standbys' hosts, of the place that the log is at now.
+// ask puts a question for the standby's host, of the place that the log is at now.
 func (r *run) ask(ctx context.Context, what string, arg any) (step int, err error) {
 	r.step++
 	raw, err := json.Marshal(arg)
@@ -625,42 +567,38 @@ func (r *run) ask(ctx context.Context, what string, arg any) (step int, err erro
 		raw = []byte(`{}`)
 	}
 	if _, err := r.db.Exec(ctx, `INSERT INTO clean_ask (run, step, what, arg, after) VALUES ($1, $2, $3, $4, pg_current_wal_insert_lsn())`, r.id, r.step, what, raw); err != nil {
-		return 0, fmt.Errorf("remains: asking the standbys' hosts: %w", err)
+		return 0, fmt.Errorf("remains: asking the standby's host: %w", err)
 	}
 	return r.step, nil
 }
 
-// everywhere asks every standby's host, does the same here meanwhile, and returns their
-// answers in the order of r.standbys.
-func (r *run) everywhere(ctx context.Context, what string, arg any, here func() error) ([]Findings, error) {
+// both asks the standby's host, does the same here meanwhile, and returns its answer.
+func (r *run) both(ctx context.Context, what string, arg any, here func() error) (there Findings, err error) {
 	step, err := r.ask(ctx, what, arg)
 	if err != nil {
-		return nil, err
+		return there, err
 	}
 	if err := here(); err != nil {
-		return nil, err
+		return there, err
 	}
-	out := make([]Findings, len(r.standbys))
-	for i, name := range r.standbys {
-		var raw []byte
-		if err := until(ctx, func() (bool, error) {
-			err := r.db.QueryRow(ctx, `SELECT answer FROM clean_answer WHERE run = $1 AND step = $2 AND standby = $3`, r.id, step, name).Scan(&raw)
-			if errors.Is(err, pgx.ErrNoRows) {
-				if err := r.allThere(ctx); err != nil {
-					return false, err
-				}
-				return false, r.atWork(ctx, name)
+	var raw []byte
+	if err := until(ctx, func() (bool, error) {
+		err := r.db.QueryRow(ctx, `SELECT answer FROM clean_answer WHERE run = $1 AND step = $2`, r.id, step).Scan(&raw)
+		if errors.Is(err, pgx.ErrNoRows) {
+			if err := r.stillThere(ctx); err != nil {
+				return false, err
 			}
-			return err == nil, err
-		}, ""); err != nil {
-			return nil, err
+			return false, r.atWork(ctx)
 		}
-		if err := json.Unmarshal(raw, &out[i]); err != nil {
-			return nil, fmt.Errorf("remains: the answer of standby %s: %w", name, err)
-		}
-		if out[i].Why != "" {
-			return nil, pending("on standby %s: %s", name, out[i].Why)
-		}
+		return err == nil, err
+	}, ""); err != nil {
+		return there, err
 	}
-	return out, nil
+	if err := json.Unmarshal(raw, &there); err != nil {
+		return there, fmt.Errorf("remains: the standby's answer: %w", err)
+	}
+	if there.Why != "" {
+		return there, pending("on the standby: %s", there.Why)
+	}
+	return there, nil
 }

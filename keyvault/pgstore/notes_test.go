@@ -10,20 +10,14 @@ import (
 	"github.com/xogtatech/artio-keyring/keyvault/remains"
 )
 
-type noted struct {
-	KEK     string  `db:"kek"`
-	Version int     `db:"kek_version"`
-	Marks   []int64 `db:"marks"`
-	Erasure *int64  `db:"erasure_id"`
-}
-
-func notesOf(t *testing.T, s *Store) []noted {
+// notesOf are the marks of each note.
+func notesOf(t *testing.T, s *Store) [][]int64 {
 	t.Helper()
-	rows, err := s.pool.Query(context.Background(), `SELECT kek, kek_version, marks, erasure_id FROM erased_note ORDER BY id`)
+	rows, err := s.pool.Query(context.Background(), `SELECT marks FROM erased_note ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := pgx.CollectRows(rows, pgx.RowToStructByName[noted])
+	out, err := pgx.CollectRows(rows, pgx.RowTo[[]int64])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +35,7 @@ func wrappedOf(t *testing.T, s *Store, table, subject string) (ct []byte) {
 // Whatever drops a wrapped key notes it, in the same transaction: an erasure that of each of
 // the person's identifiers, and a purge that of the copy.
 func TestWhatDropsAWrappedKeyNotesIt(t *testing.T) {
-	s, pool := testStore(t)
+	s, _ := testStore(t)
 	ctx := context.Background()
 	s.classes = Classes{"aml": 1825}
 	if _, err := s.KeysWithRetention(ctx, "d", "aml", []string{"a:1", "b:2"}); err != nil {
@@ -59,21 +53,16 @@ func TestWhatDropsAWrappedKeyNotesIt(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("%d notes of a person with two keys", len(got))
 	}
-	var event int64
-	if err := pool.QueryRow(ctx, `SELECT id FROM erasure_event WHERE noted`).Scan(&event); err != nil {
-		t.Fatal(err)
-	}
 	for _, n := range got {
-		if n.KEK != KindOperational || n.Version != 1 || n.Erasure == nil || *n.Erasure != event ||
-			!slices.ContainsFunc(want, func(w []int64) bool { return slices.Equal(w, n.Marks) }) {
-			t.Errorf("the note is %+v", n)
+		if !slices.ContainsFunc(want, func(w []int64) bool { return slices.Equal(w, n) }) {
+			t.Errorf("the note is %v", n)
 		}
 	}
 	if _, err := s.Purge(ctx, "a:1", "court order", true); err != nil {
 		t.Fatal(err)
 	}
 	got = notesOf(t, s)
-	if len(got) != 3 || got[2].KEK != KindRestricted || got[2].Erasure != nil || !slices.Equal(got[2].Marks, copied) {
+	if len(got) != 3 || !slices.Equal(got[2], copied) {
 		t.Errorf("after the purge the notes are %+v", got)
 	}
 	if r, err := s.Remains(ctx); err != nil || r.Waiting != 1 || r.Oldest.IsZero() || !r.LastRun.IsZero() {
@@ -119,7 +108,7 @@ func TestARetainedCopyIsMadeAnewOnlyWhenItHasTo(t *testing.T) {
 	}
 	do(t, pool, `UPDATE retained_copy SET dek_ct = '\x`+hexOf(ct)+`' WHERE subject_id = 'a:1'`)
 	load("aml")
-	if n := notesOf(t, s); len(n) != 1 || n[0].KEK != KindRestricted || !slices.Equal(n[0].Marks, remains.Marks(ct)) {
+	if n := notesOf(t, s); len(n) != 1 || !slices.Equal(n[0], remains.Marks(ct)) {
 		t.Errorf("a copy of another key was replaced, and the notes are %+v", n)
 	}
 	inv, err := s.Investigate(ctx, "a:1", "FIU", "case-1")
@@ -132,15 +121,8 @@ func TestARetainedCopyIsMadeAnewOnlyWhenItHasTo(t *testing.T) {
 
 	growRestricted(t, s, 2)
 	load("aml")
-	if n := notesOf(t, s); len(n) != 2 || n[1].Version != 1 {
-		t.Errorf("a copy under an older KEK was replaced, and the notes are %+v", n)
-	}
-	if err := s.RecordKEKs(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var held string
-	if err := pool.QueryRow(ctx, `SELECT string_agg(kind || version, ' ' ORDER BY kind, version) FROM vault_kek`).Scan(&held); err != nil || held != "operational1 restricted1 restricted2" {
-		t.Errorf("held: %q, %v", held, err)
+	if n := notesOf(t, s); len(n) != 2 {
+		t.Errorf("a copy under an older KEK was replaced, and the notes are %v", n)
 	}
 }
 

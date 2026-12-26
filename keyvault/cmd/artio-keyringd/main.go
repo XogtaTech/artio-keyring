@@ -409,11 +409,6 @@ func main() {
 	if whole, ierr := store.HasRotationIndex(ctx); ierr == nil && !whole {
 		warnf("subject_rotation_idx is missing, or was left half built: until it is there a rotation and the KEK coverage read the whole table. artio-keyringd -migrate builds it, beside the vault's work")
 	}
-	if role != pgstore.RoleReadOnly && !*checkOnly && !*matchHexFlag && err == nil {
-		if kerr := store.RecordKEKs(ctx); kerr != nil {
-			warnf("which KEKs this vault holds was not recorded, and until it is no evidence says that an erased key is gone from the live store: %v", kerr)
-		}
-	}
 	if *checkOnly && err == nil {
 		fmt.Printf("opened: the operational KEK versions %v", op.Versions())
 		if res != nil {

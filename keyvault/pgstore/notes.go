@@ -10,51 +10,15 @@ import (
 	"github.com/xogtatech/artio-keyring/keyvault/remains"
 )
 
-// note is a wrapped key that a transaction drops from the database.
-type note struct {
-	kek     string
-	version int
-	wrapped []byte
-}
-
-// writeNotes notes, in the transaction that drops them, what is left of those keys in
+// writeNotes notes, in the transaction that drops them, what is left of these wrapped keys in
 // Postgres's files until a run of artio-keyringd clean: fingerprints, and nothing of the keys.
-func writeNotes(ctx context.Context, tx pgx.Tx, erasure *int64, notes []note) error {
-	for _, n := range notes {
-		if _, err := tx.Exec(ctx, `INSERT INTO erased_note (kek, kek_version, marks, erasure_id) VALUES ($1, $2, $3, $4)`,
-			n.kek, n.version, remains.Marks(n.wrapped), erasure); err != nil {
+func writeNotes(ctx context.Context, tx pgx.Tx, wrapped [][]byte) error {
+	for _, w := range wrapped {
+		if _, err := tx.Exec(ctx, `INSERT INTO erased_note (marks) VALUES ($1)`, remains.Marks(w)); err != nil {
 			return fmt.Errorf("pgstore: noting what an erasure leaves in the files: %w", err)
 		}
 	}
 	return nil
-}
-
-// RecordKEKs writes down which versions of each KEK this vault holds. While it holds one from
-// before a rotation, what the rotation left of an erased key could still be opened, and no
-// evidence says that the key is gone.
-func (s *Store) RecordKEKs(ctx context.Context) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		// Written again at each start, so it is worth no wait for a standby.
-		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = local`); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM vault_kek`); err != nil {
-			return fmt.Errorf("pgstore: recording the KEKs that are held: %w", err)
-		}
-		for kind, set := range map[string][]int{KindOperational: s.op.Versions(), KindRestricted: s.restrictedVersions()} {
-			for _, v := range set {
-				if _, err := tx.Exec(ctx, `INSERT INTO vault_kek (kind, version, system_id) SELECT $1, $2, system_identifier::text FROM pg_control_system()`, kind, v); err != nil {
-					return fmt.Errorf("pgstore: recording the KEKs that are held: %w", err)
-				}
-			}
-		}
-		return nil
-	})
-}
-
-func (s *Store) restrictedVersions() []int {
-	_, all := s.RestrictedKEKVersions()
-	return all
 }
 
 // Remains is how many erasures wait for the evidence that they are gone from the live store.

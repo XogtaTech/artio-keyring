@@ -17,7 +17,7 @@ Doing that every 30 days was rejected: it takes custodians and an approval each 
 ## Decision
 
 A run, once a day and on demand, finds each remainder, overwrites it where it is, lets the old log go
-on every side, and searches again. Only an empty search on every side writes
+on both sides, and searches again. Only an empty search on both sides writes
 `erasure_event.live_store_gone_at`.
 
 A run is about the notes and erasures that it sees when it begins, each marked with the run's number
@@ -67,7 +67,8 @@ A note is of the last form of a key. Others can be in the free space: what a tra
 rolled back, what was there before a rotation, what an earlier release dropped. So a run overwrites the
 free space of **both** tables wherever anything is in it, on every page that changed since the last pass,
 on whatever side. The first pass goes over all pages, and may take several runs. There is evidence
-only for erasures from before a pass that is through, over `subject` and `retained_copy` alike.
+only for erasures from before a pass that is through, over `subject` and `retained_copy` alike. So it
+does not matter which KEKs the vault, or one of its daemons, still holds.
 
 "Changed since" compares places in the log. That holds for one database, one timeline, one file of the
 table and the same servers, which are written down with the pass; when any of them is another, a pass
@@ -80,10 +81,31 @@ On a page that people write to, something comes into the free space all the time
 was there at the first look: it stays in its place or is written over, so a byte that was ever another
 one is gone for good.
 
+### Where else a form can be
+
+The pass is over the vault's two tables. Forms that no note is of can be elsewhere on the server, and
+each such place is closed:
+
+- **`pg_statistic`.** Releases before v1.7.0 let Postgres copy wrapped keys into it. Deleting them left the
+  bytes, in its TOAST file too. A run writes it anew with `VACUUM FULL`, once for a pair of servers and
+  again with each new pass over everything, in the vault's database and in `postgres` and `template1`.
+  It is done with nobody left who could see what was deleted, as `VACUUM FULL` takes along what an old
+  snapshot sees; the new file is looked through for such rows, and the old one has to be gone on both
+  servers. Planning any query reads this table, so the run waits two seconds for the lock and is then
+  pending. It takes Postgres's superuser, which the clean-up has on the host and the daemon does not
+  need. If a column with keys has statistics again, that is pending as well.
+- **Any table that is not the vault's,** in its database or in Postgres's own, with materialized views and
+  large objects: pending, by name. A key can be in a column of any type, so none is looked at.
+- **Any other database of the server:** pending, by name. After a restore that is the one set aside.
+
+The way out is to drop it, and no word of an operator replaces that. Dropping a database removes its
+directory on both servers at once; a run looks that none is left over. What the log has of it goes
+with the log.
+
 ### The log
 
-While the log goes, `wal_keep_size` is 0 and `wal_recycle` off, on every side, from a file under
-`/run`. The log is switched past every file that any side had, so that the one in use was made anew:
+While the log goes, `wal_keep_size` is 0 and `wal_recycle` off, on both sides, from a file under
+`/run`. The log is switched past every file that either side had, so that the one in use was made anew:
 Postgres uses old files again, with their old contents in them until it gets there. Checkpoints then
 remove the rest. The proof is here, as the log is compressed and cannot be searched: no older file is
 left, every file ahead of the log has only zeros, and so has the one in use behind the log's end; and
@@ -94,43 +116,41 @@ restarts. The server then keeps no log beyond what its slots need. Whoever check
 (`verify`) has to look for that file while no run is at work. A run takes them back only once it has the
 lock, as before that they may be those of another run.
 
-Afterwards all sides have their last checkpoint in the same file and all log from there on, which is
+Afterwards both sides have their last checkpoint in the same file and all log from there on, which is
 what a comparison of the two after a failover needs. With thousands of files to go through (84 ms each
 with 825, measured) a run stops after its time and the next one goes on.
 
-### The hosts
+### The two hosts
 
-One program is on each, and there may be more than one standby. The primary's writes what it asks into
-`clean_ask`, which reaches the standby like all else. The standby's answers through `clean_answered`,
-the only thing its login may do. An answer counts for the run at work, from the same database and
-timeline, at the place in the log that was asked for or later, and from the address of the standby whose
-slot it names. That function runs with its owner's rights, so it names the schema of each table: the
-caller's temporary tables could stand in for them otherwise. A failover voids the run.
+One program is on each. The primary's writes what it asks into `clean_ask`, which reaches the standby
+like all else. The standby's answers through `clean_answered`, the only thing its login may do. An
+answer counts for the run at work, from the same database and timeline, at the place in the log that
+was asked for or later, and from the standby's address. That function runs with its owner's rights, so
+it names the schema of each table: the caller's temporary tables could stand in for them otherwise. A
+failover voids the run.
 
-The program stays connected to the primary while it is at work. When it is not there, the run ends and
-says so. Ending the run before and beginning the new one is one commit, so that a standby's program
+The standby's program stays connected to the primary while it is at work. When it is not there, the run
+ends and says so. Ending the run before and beginning the new one is one commit, so that the standby's
 never finds nothing to do in between.
 
 The program runs as the account that Postgres runs as, and reads the files itself. It holds no KEK.
 
 ### What keeps an erasure waiting
 
-- **A server that has not answered,** whatever it is now. The disk of one that is away has the key. A
-  slot that is not in use is one, and so is every server that an earlier run saw: after a failover the
-  old primary too. A receiver without a slot, and a standby of a standby, cannot be asked, and keep
-  it waiting as well.
+- **A server that has not answered,** whatever it is now. The disk of one that is away has the key. The
+  standby whose slot is not in use is one, and so is every server that an earlier run saw: after a
+  failover the old primary too.
+- **Anything else that takes the log or the files:** a slot that belongs to no standby, a receiver without
+  a slot, a standby of the standby. The run names it.
+- **A second standby.** This release looks after one.
 - **A daemon's index file** (`-index`). An erasure zeroes the record in the file that the daemon has
   mapped, which is not the one on disk once `-build-index` has put a new one there. So in each run
   every daemon with such a file zeroes the records in the one on disk, searches it, and says so.
   `-build-index` writes down that there is a file before it writes any of it, so one that no daemon
   has served yet keeps it waiting as well. That needs the primary's database, so it is refused at a
   standby's.
-- **A KEK from before a rotation is still held.** The rotation left an earlier form of the key, with
-  other bytes, which that KEK opens. The daemon records at each start which versions it holds.
-- **A vault that has not said which KEKs it holds** since it is on this server. What a dump says of that is
-  of another.
 - **A pass over the tables that is not through,** or a page that somebody has in use each time.
-- **The bytes are in a live row,** of any table. Then a copy of the key is in the live store, and to say
+- **The bytes are in a live row** of the vault. Then a copy of the key is in the live store, and to say
   otherwise would be wrong. The run names table and row. Whoever wrote it had the wrapped key: find
   that out, delete the row, run again.
 
@@ -145,22 +165,16 @@ servers with one name keep a run waiting.
 
 ### What only an operator knows
 
-That a disk was destroyed, or that a slot feeds an archive, no program finds out. An operator says so on
-the primary's host, with `-by`:
-
-- `clean -forget server:<name>` or `-forget index:<name>`: it is no more.
-- `clean -elsewhere <slot>`: it feeds something that the evidence does not cover. Refused when a standby
-  is behind the slot, or could be, unless it is said again with `-confirm <slot>`. `-withdraw <slot>` takes
-  it back.
-
-`clean_word` has who, what and when. The run names what it relied on (`clean_run.relied_on`), and so does
-each erasure (`erasure_event.live_store_relied_on`) for as long as that person's key was there at the
-time. The answer to an erasure has it already, as `operators_word`.
+That a server is lost for good, no program finds out. An operator says so on the primary's host, with a
+name: `clean -forget server:<name> -by <who>`, or `index:<name>` for a file that was deleted. `clean_word`
+has who, what and when. The run names what it relied on (`clean_run.relied_on`), and so does each erasure
+(`erasure_event.live_store_relied_on`) when that person's key was there at the time or later. The answer to
+an erasure has it already, as `operators_word`.
 
 ## What the date says, and what not
 
 `live_store_gone_at` is when the person's key, as the vault served it, was proved to be gone from the
-files and the log of every host. **With a retained copy that is not all there is of the person's
+files and the log of both hosts. **With a retained copy that is not all there is of the person's
 key.** The copy is kept by law or by a contract, under the restricted KEK, in a live row, and opens what
 the key opened. The date says that no *other* form is left, former ones of that copy included. When
 the copy is purged, that gets a note, and the next run removes what is left of it.
@@ -168,12 +182,15 @@ the copy is purged, that gets a note, and the next run removes what is left of i
 ## Consequences
 
 - A retained copy is no longer made anew at each load. Each time left the form before it behind.
-- The evidence covers the live store on every side. It does not cover directories set aside, base
+- The evidence covers the live store on both sides. It does not cover directories set aside, base
   backups, images of a disk, or logs that were shipped elsewhere. Blocks of deleted files are not
   overwritten: the disk has to be encrypted.
+- **What was taken out of the server is beyond the clean-up:** a dump, a `COPY` to a file. That is what the
+  30 days are for, after which none may be left (ADR 0002).
+- A copy of a table that was made, read by an `ANALYZE` and dropped, all between two runs, has left what
+  it had in `pg_statistic`. The last form of a key is found there; one from before a rotation is not.
+- The server is the vault's alone. A database or a table of anybody else keeps every erasure waiting.
 - A dump has the notes unless told otherwise: `pg_dump --exclude-table-data='erased_note'`.
 - **An index file from a release before this one** that no daemon of this release has opened, and that
   `-build-index` has not written again, is known to nobody. Build it anew or delete it at the upgrade.
 - An old primary is known from the first run on. One that a failover left behind before that is not.
-- A daemon records its KEKs over those of another one. With several, restart all of them without the
-  old KEK before the evidence counts on that.

@@ -108,7 +108,7 @@ while an older snapshot is open it copies erased keys as well. The log had all 1
 There are two ways to be rid of them:
 
 - **The usual one is a clean-up of the live store, each day** (`artio-keyringd clean`, ADR 0005). It
-  overwrites what is left in the pages, lets the old log go on every host, and says that the keys
+  overwrites what is left in the pages, lets the old log go on both hosts, and says that the keys
   are gone only after a search of the files has found none.
 - **A rotation of the operational KEK, with the old one destroyed everywhere,** makes every
   remainder useless, in the files, the log and each copy made of them. Nobody has to rotate for
