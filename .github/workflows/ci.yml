@@ -242,7 +242,10 @@ jobs:
         with:
           go-version-file: go.work
           cache-dependency-path: "**/go.sum"
-      - run: make dr-up test-clean
+      # The daemon locks its keys in memory and refuses to start where it cannot.
+      - run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          make dr-up test-clean
         env:
           IMAGE: postgres:${{ matrix.postgres }}-alpine
 
