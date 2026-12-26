@@ -309,7 +309,7 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	set := new(shardSet)
 	if keyWatermark.Unix() == 0 {
 		// Not for more than there may be room for: what is not filled is locked too.
-		keyHint := min(s.rowEstimate(ctx, "subject"), 1<<20)
+		keyHint := min(s.rowEstimate(ctx, "subject"), 1<<18)
 		for n := range set {
 			set[n].keys = make(map[string]wrappedKey, keyHint/indexShards)
 		}
