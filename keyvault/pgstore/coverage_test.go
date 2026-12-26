@@ -127,7 +127,17 @@ func TestBackgroundRefreshKeepsTheSnapshotCurrent(t *testing.T) {
 		t.Errorf("probes triggered %d reads beside the loop", grew)
 	}
 
+	// A vault gets its KEKs when it starts, and not while the loop runs.
+	cancel()
+	for running := true; running; time.Sleep(5 * time.Millisecond) {
+		s.coverage.mu.RLock()
+		running = s.coverage.running
+		s.coverage.mu.RUnlock()
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
 	grow(t, s, 2)
+	s.StartCoverageRefresh(ctx, 40*time.Millisecond, time.Minute)
 	if _, err := s.Rotate(ctx, 1, approved(1, 2), 2, 1, nil); err != nil {
 		t.Fatal(err)
 	}

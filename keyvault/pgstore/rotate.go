@@ -83,7 +83,7 @@ type RotationProgress struct {
 	Elapsed time.Duration
 }
 
-// MaxRowsPerCall is how many rows a caller of the vault may have one call of a rotation look at.
+// MaxRowsPerCall is how many rows one call of a rotation looks at, for every caller of the vault.
 // What a call records says by it whether it saw every row (leftBehind).
 const MaxRowsPerCall = 20_000
 

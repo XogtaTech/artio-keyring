@@ -1,10 +1,14 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/xogtatech/artio-keyring/core/rotation"
+	"github.com/xogtatech/artio-keyring/core/subjectkey"
 )
 
 // Both endpoints are restricted. Reading which versions the estate sits under
@@ -107,5 +111,37 @@ func TestAPlaceInARotationIsANameOfTheVaultsOwn(t *testing.T) {
 	}
 	if code, body := call(t, testService(t), "POST", "/v1/rotate", `{"from":1,"place":"customer:1"}`, "test-cap"); code != http.StatusConflict {
 		t.Errorf("a place that the vault never gave: %d, %v", code, body)
+	}
+}
+
+// A caller cannot have a call look at fewer rows. It would be on record as a rotation that saw them
+// all, and that is what lets a start go through with a prior KEK that opens nothing.
+func TestACallOfARotationLooksAtAllThatItMay(t *testing.T) {
+	h, store := testServiceWithStore(t)
+	kek := fixtureKEK(t, "operational")
+	next, err := subjectkey.NewKEK(bytes.Repeat([]byte{7}, 32), 2, "operational")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, keks := range [][]*subjectkey.KEK{{kek}, {kek, next}} {
+		set, err := subjectkey.NewSet(keks...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.UseOperationalSet(set)
+		if len(keks) == 1 {
+			if code, body := call(t, h, "POST", "/v1/encrypt", `{"dataset":"d","subjects":["a:1","b:2","c:3","d:4","e:5"],"values":["1","2","3","4","5"]}`, ""); code != 200 {
+				t.Fatal(code, body)
+			}
+		}
+	}
+	const head = "9f3ac40b9f3ac40b9f3ac40b9f3ac40b9f3ac40b"
+	payload, _ := json.Marshal(map[string]any{"from": 1, "batch": 1, "max": 2, "authorization": rotation.Authorization{
+		Request: rotation.Request{From: 1, To: 2}, Repository: "xogtatech/keyring-ops", PullRequest: 41, Requester: "alice", Merged: true, MergeCommit: head,
+		Approvals: []rotation.Approval{{Reviewer: "bob", Commit: head}, {Reviewer: "carol", Commit: head}},
+	}})
+	code, body := call(t, h, "POST", "/v1/rotate", string(payload), "test-cap")
+	if code != http.StatusOK || body["rewrapped"] != float64(5) || body["remaining"] != float64(0) || body["place"] != nil {
+		t.Errorf("with a max of 2 it is %d, %v", code, body)
 	}
 }

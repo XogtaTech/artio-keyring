@@ -13,6 +13,12 @@ Earlier releases are described on the GitHub releases page.
   rotation names the people. Erase them, or purge the retained copy, or bring back that row from a
   backup; then the old KEK can go. A wrong KEK is refused as before: the one in use always, and a
   prior one unless a rotation explains it.
+  Two limits, as the record of a rotation does not name the kind of KEK: where a version was rotated
+  away from more than once, the largest number that one of those left counts; and up to v1.7.0
+  a caller of the API could stop a rotation early with `max` and leave a record that looks whole.
+- **`max` in `POST /v1/rotate` makes no difference any more.** Each call looks at up to 20,000 rows. A caller
+  with a smaller one gets more done by a call, with the same answer: `rewrapped`, `remaining`, and a
+  `place` while there is more. It takes about seven seconds, so allow for that.
 - **A start could take minutes in a rotation or after it,** and `/readyz` said 503 for as long. It read
   every index entry of the rows that had moved, until a `VACUUM` had removed them, which a long
   transaction such as a `pg_dump` prevents. With 3 million people that took 24 s, and 6 s once they were in

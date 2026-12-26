@@ -301,6 +301,21 @@ func TestWhatAStartLeavesOpenIsFinished(t *testing.T) {
 	}
 }
 
+// The KEKs in use are asked about first: everybody new is put under those, and each of the others
+// can take minutes.
+func TestTheKEKInUseIsFinishedFirst(t *testing.T) {
+	s, _ := testStore(t)
+	grow(t, s, 3)
+	growRestricted(t, s, 2)
+	var asked []string
+	s.FinishKEKChecks(context.Background(), []KEKCheck{
+		{Kind: KindOperational, Version: 1}, {Kind: KindOperational, Version: 3}, {Kind: KindRestricted, Version: 1}, {Kind: KindRestricted, Version: 2},
+	}, nil, time.Minute, time.Minute, func(c KEKCheck) { asked = append(asked, fmt.Sprint(c.Kind, " ", c.Version)) }, nil)
+	if want := []string{"operational 3", "restricted 2", "operational 1", "restricted 1"}; !slices.Equal(asked, want) {
+		t.Errorf("asked about %v, want %v", asked, want)
+	}
+}
+
 // A sample that cannot finish in time is reported by kind and version, and is
 // neither a pass nor a failure to start.
 func TestCheckKEKsSaysWhatItCouldNotSample(t *testing.T) {

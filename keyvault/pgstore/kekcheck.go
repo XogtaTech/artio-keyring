@@ -319,9 +319,8 @@ func (s *Store) checkKEK(ctx context.Context, limit time.Duration, set *subjectk
 // refused.
 //
 // A call of rotate looks at up to MaxRowsPerCall rows, and records how many it moved and how many
-// are left. Where the two together are fewer, it saw them all, or the call before it did. (Not one
-// that was told to look at fewer, which the program for it never does.) What counts is the last
-// call of a rotation. The record has no column for the kind; but an approval is for one kind and
+// are left. Where the two together are fewer, it saw them all, or the call before it did. (Up to
+// v1.7.0 a caller of the API could have it look at fewer.) What counts is the last call of a rotation. The record has no column for the kind; but an approval is for one kind and
 // one pair of versions, so the calls under one are one rotation. That the rows are of this kind,
 // the count says: no more than that rotation left.
 //
@@ -434,6 +433,13 @@ func (s *Store) KEKsWrong() map[string]int {
 	return maps.Clone(s.keks.wrong)
 }
 
+func (s *Store) setOf(kind string) *subjectkey.Set {
+	if kind == KindRestricted {
+		return s.restricted
+	}
+	return s.op
+}
+
 // noteKEKs keeps what is still open, and that a version was found to be wrong.
 func (s *Store) noteKEKs(open []KEKCheck, unknown []string, found KEKCheck) {
 	s.keks.mu.Lock()
@@ -459,17 +465,21 @@ func (s *Store) noteKEKs(open []KEKCheck, unknown []string, found KEKCheck) {
 func (s *Store) FinishKEKChecks(ctx context.Context, checks []KEKCheck, unknown []string, limit, every time.Duration,
 	checked func(KEKCheck), lacking func([]MissingKEK)) {
 	open := slices.DeleteFunc(slices.Clone(checks), func(c KEKCheck) bool { return c.Sampled })
+	// The ones in use first: each question may take long, and everybody new is put under those.
+	inUse := func(c KEKCheck) int {
+		if c.Version == s.setOf(c.Kind).Version() {
+			return 0
+		}
+		return 1
+	}
+	slices.SortStableFunc(open, func(a, b KEKCheck) int { return inUse(a) - inUse(b) })
 	for _, c := range append(checks, KEKCheck{}) {
 		s.noteKEKs(open, unknown, c)
 	}
 	for len(open)+len(unknown) > 0 {
 		var still []KEKCheck
 		for i, c := range open {
-			set := s.op
-			if c.Kind == KindRestricted {
-				set = s.restricted
-			}
-			got, err := s.checkKEK(ctx, limit, set, c.Version)
+			got, err := s.checkKEK(ctx, limit, s.setOf(c.Kind), c.Version)
 			if err != nil || !got.Sampled {
 				still = append(still, c)
 				continue
