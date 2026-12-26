@@ -3,7 +3,12 @@ package pgstore
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -50,11 +55,270 @@ func TestHowMuchRoomThereIs(t *testing.T) {
 		"a quarter is the index's":     {memory{8 * gb, 6 * gb, 2*gb + 1}, true},
 		"others took theirs":           {memory{8 * gb, 2*gb - 1, gb}, true},
 		"a small vault on a full host": {memory{8 * gb, 0, 100 << 20}, false},
+		"a quarter of little":          {memory{gb / 4, gb / 8, 65 << 20}, true},
+		"little, and all of it used":   {memory{gb / 4, 0, 60 << 20}, false},
 	} {
 		r := room{memory: func() memory { return c.m }}
 		if r.has(5, true) == c.full {
 			t.Errorf("%s: full is not %v", name, c.full)
 		}
+	}
+}
+
+// Place for people who may never come is not made out of more than the index may have.
+func TestPlaceIsMadeForNoMoreThanFit(t *testing.T) {
+	for name, c := range map[string]struct {
+		total uint64
+		max   int64
+		want  int
+	}{"plenty": {64 << 30, 0, 1 << 18}, "little": {256 << 20, 0, 1 << 16}, "a number": {64 << 30, 100, 100}, "nobody says": {0, 0, 1 << 18}} {
+		r := room{memory: func() memory { return memory{total: c.total} }}
+		r.max.Store(c.max)
+		if n := r.hint(); n != c.want {
+			t.Errorf("%s: %d", name, n)
+		}
+	}
+}
+
+// Whoever was asked of the database for want of room is not counted there any more once they are held,
+// so the warning ends when there is nothing to warn of.
+func TestTheCountOfTheOthersGoesDown(t *testing.T) {
+	t.Run("without a file", func(t *testing.T) { countOfTheOthers(t, 0) })
+	t.Run("with one", func(t *testing.T) { countOfTheOthers(t, 1000) })
+}
+
+func countOfTheOthers(t *testing.T, file int) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	subs := subjectsN(1000)
+	ask := func(r *Store, ids []string) {
+		t.Helper()
+		for len(ids) > 0 {
+			n := min(100, len(ids))
+			if _, err := r.Keys(ctx, "orders", ids[:n]); err != nil {
+				t.Fatal(err)
+			}
+			ids = ids[n:]
+		}
+	}
+	ask(s, subs)
+	path := filepath.Join(t.TempDir(), "resolve.idx")
+	var more []string
+	if file > 0 {
+		if _, err := s.BuildIndex(ctx, path); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 500 {
+			more = append(more, fmt.Sprintf("later:%d", i))
+		}
+		ask(s, more)
+	} else {
+		more = subs
+	}
+	full := true
+	r := secondStore(t, s)
+	r.UseMappedIndex(path)
+	r.index.room.memory = func() memory {
+		if full {
+			return memory{8 << 30, 0, 1 << 30}
+		}
+		return memory{8 << 30, 6 << 30, 1 << 30}
+	}
+	if err := r.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	is := func(what string, memory, database int) {
+		t.Helper()
+		p := r.IndexPeople()
+		if p.File != file || p.Memory != memory || p.Database != database || (p.Warning() != "") != (database > 0) || int(r.index.held.Load()) != memory {
+			t.Errorf("%d in the file, %s: %+v, held %d, %q; want %d and %d", file, what, p, r.index.held.Load(), p.Warning(), memory, database)
+		}
+	}
+	all := len(more)
+	is("no room", 0, all)
+	ask(r, more[:200])
+	is("they were asked for, and there is no room yet", 0, all)
+	full = false
+	r.index.room.looked.Store(0)
+	ask(r, more[:200])
+	ask(r, more[:200])
+	is("there is room", 200, all-200)
+	if file > 0 {
+		ask(r, subs[:200])
+		is("others were asked for, who are in the file", 200, all-200)
+		r.index.DropKey(subs[3])
+		ask(r, subs[3:4])
+		is("one of the file's, whose record is doubted", 201, all-200)
+		r.index.Forget(subs[3:4])
+		is("and is forgotten", 200, all-200)
+	}
+	r.index.DropKey(more[5])
+	is("a key was dropped", 200, all-200)
+	ask(r, more[5:6])
+	is("and read again", 200, all-200)
+	r.index.Forget(more[6:8])
+	is("two were forgotten", 198, all-198)
+	if _, err := r.Shred(ctx, more[7], "DSR"); err != nil {
+		t.Fatal(err)
+	}
+	is("one of them was erased", 198, all-199)
+	if _, err := r.Shred(ctx, more[8], "DSR"); err != nil {
+		t.Fatal(err)
+	}
+	is("and one who was held", 197, all-199)
+	ask(r, append([]string{fmt.Sprintf("new:%d", file)}, more[6]))
+	is("somebody new, and one again", 199, all-200)
+	ask(r, more[9:])
+	is("everybody", all-1, 0)
+	// Whom another daemon minted was never counted here.
+	ask(s, []string{"other:1"})
+	ask(r, []string{"other:1"})
+	is("one of another daemon's", all, 0)
+}
+
+// Millions can have been erased or linked since the file was built. A start that is short of memory
+// remembers none of them whom the file cannot answer for, and refuses the erased all the same.
+func TestTheErasedAndTheLinkedNeedNoMemory(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	subs := subjectsN(600)
+	want, err := s.Keys(ctx, "orders", subs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "resolve.idx")
+	if _, err := s.BuildIndex(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 100 {
+		if _, err := s.Shred(ctx, subs[i], "DSR"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Link(ctx, subs[100+i], subs[200+i], "mdm", "ref"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// All but the last ten were erased an hour ago.
+	if _, err := pool.Exec(ctx, `UPDATE subject SET shredded_at = shredded_at - interval '1 hour' WHERE shredded_at IS NOT NULL AND subject_id <> ALL($1)`, subs[90:100]); err != nil {
+		t.Fatal(err)
+	}
+	count := func(r *Store) (erased, stale int) {
+		set := r.index.set.Load()
+		for n := range set {
+			erased += len(set[n].erased)
+			stale += len(set[n].stale)
+		}
+		return erased, stale
+	}
+	for _, c := range []struct {
+		name          string
+		mode          os.FileMode
+		full          bool
+		erased, stale int
+	}{
+		// First the file that cannot be written: in it are all of them still.
+		{"no room and a file that cannot be written", 0o400, true, 100, 200},
+		{"no room", 0o600, true, 10, 0},
+		{"room", 0o600, false, 100, 0},
+		{"no room, once more", 0o600, true, 10, 0},
+	} {
+		if c.mode == 0o400 && os.Geteuid() == 0 {
+			continue // root can write it
+		}
+		if err := os.Chmod(path, c.mode); err != nil {
+			t.Fatal(err)
+		}
+		r := secondStore(t, s)
+		r.UseMappedIndex(path)
+		if c.full {
+			r.index.room.memory = func() memory { return memory{8 << 30, 0, 1 << 30} }
+		}
+		if err := r.LoadIndex(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if erased, stale := count(r); erased != c.erased || stale != c.stale {
+			t.Errorf("%s: %d erased and %d linked are held, want %d and %d", c.name, erased, stale, c.erased, c.stale)
+		}
+		if at, n, err := r.resync(ctx, r.index.SyncedTo()); err != nil || n != 0 {
+			t.Errorf("%s: the first look says that %d erasures were missed (%v, %v)", c.name, n, at, err)
+		}
+		for i, id := range subs[:400] {
+			k, _, ok, _ := r.index.ResolveKey(id)
+			if i < 200 && ok {
+				t.Errorf("%s: %s is answered from memory with %s", c.name, id, k.keyID)
+			}
+			got, err := r.Keys(ctx, "orders", []string{id})
+			var was *ErrShredded
+			switch {
+			case i < 100:
+				if !errors.As(err, &was) {
+					t.Errorf("%s: %s is erased and got %v, %v", c.name, id, got, err)
+				}
+				if back, err := r.Resolve(ctx, []string{id}, nil); !errors.As(err, &was) {
+					t.Errorf("%s: %s is erased and resolves to %v, %v", c.name, id, back, err)
+				}
+			case err != nil:
+				t.Errorf("%s: %s: %v", c.name, id, err)
+			case i < 200 && !bytes.Equal(got[0].DEK, want[i+100].DEK), i >= 200 && !bytes.Equal(got[0].DEK, want[i].DEK):
+				t.Errorf("%s: %s got another key", c.name, id)
+			}
+		}
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM subject`).Scan(&n); err != nil || n != 600 {
+		t.Errorf("%d people, and there were 600 (%v)", n, err)
+	}
+}
+
+// Whoever is linked or erased by another daemon after a start has read them, and before it is ready, is
+// not answered with what it read.
+func TestWhoChangesWhileAStartReads(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "resolve.idx")
+	if _, err := s.Keys(ctx, "orders", subjectsN(4)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BuildIndex(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	later := []string{"later:1", "later:2", "later:3"}
+	want, err := s.Keys(ctx, "orders", later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := secondStore(t, s)
+	r.UseMappedIndex(path)
+	var once sync.Once
+	r.index.room.memory = func() memory {
+		// The first row is here, so the query has its snapshot.
+		once.Do(func() {
+			if _, err := s.Link(ctx, "later:1", "later:2", "mdm", "ref"); err != nil {
+				t.Error(err)
+			}
+			if _, err := s.Shred(ctx, "later:3", "DSR"); err != nil {
+				t.Error(err)
+			}
+		})
+		return memory{8 << 30, 6 << 30, 1 << 30}
+	}
+	if err := r.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"later:1", "later:3"} {
+		if k, _, ok, _ := r.index.ResolveKey(id); ok {
+			t.Errorf("%s is answered from memory with %s", id, k.keyID)
+		}
+	}
+	if p := r.IndexPeople(); p.Memory != 2 || int(r.index.held.Load()) != 2 {
+		t.Errorf("%+v, held %d; two are left", p, r.index.held.Load())
+	}
+	if got, err := r.Keys(ctx, "orders", later[:1]); err != nil || !bytes.Equal(got[0].DEK, want[1].DEK) {
+		t.Errorf("later:1 is not given the key of later:2 (%v)", err)
+	}
+	var was *ErrShredded
+	if _, err := r.Keys(ctx, "orders", later[2:]); !errors.As(err, &was) {
+		t.Errorf("later:3 is erased, and the answer is %v", err)
 	}
 }
 

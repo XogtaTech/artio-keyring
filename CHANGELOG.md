@@ -34,8 +34,9 @@ Earlier releases are described on the GitHub releases page.
   for the file itself. The evidence speaks of files, and not of the free blocks of a disk: ADR 0005 has
   what an overwrite does not do on an SSD. **Encrypt the disks of the vault's hosts.**
 - **A daemon is no longer killed at its start for want of memory.** People who are not in the index file cost
-  some 640 bytes of locked memory each, and 10 million of them were too much for a host with 8 GB. It
-  holds as many as fit now and asks the database for the others, which is slower. `/readyz`
+  some 640 bytes of locked memory each, and 10 million of them were too much for a host with 8 GB. They
+  cost half of that now, and the daemon holds as many as fit and asks the database for the others, which is
+  slower. Whoever was erased, or linked since the file was built, needs no memory at a start. `/readyz`
   (`index_outside_percent`, `index_built_at`, a warning) and `artio_keyring_index_people` say how it stands.
 - **`-build-index -when-it-pays`** can be called each night: it builds when a tenth of the people are not in the file,
   and not while a clean-up is at work. A build reads the table in pieces, and holds no transaction

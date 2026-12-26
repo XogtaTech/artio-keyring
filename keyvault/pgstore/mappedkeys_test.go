@@ -351,7 +351,7 @@ func TestLoadDistrustsRecordsLinkedSinceTheBuild(t *testing.T) {
 	if _, _, ok, _ := r.index.ResolveKey("customer:1"); ok {
 		t.Error("a linked subject's own key was served as its group's")
 	}
-	if c, _, found, _ := r.index.Lookup("customer:1"); found {
+	if c, _, found, _ := r.index.Lookup("customer:1"); found && c != "customer:2" {
 		t.Errorf("the file's stale canonical %q was answered", c)
 	}
 	keys, err := r.Keys(ctx, "orders", []string{"customer:1", "customer:2"})

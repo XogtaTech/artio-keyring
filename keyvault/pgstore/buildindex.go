@@ -22,7 +22,7 @@ import (
 //     Whoever was created after it is read again by Load, whether the file has them or not.
 //   - Whoever was erased since: Load reads every tombstone, and those records are zeroed here before
 //     the file gets its name.
-//   - Whoever was linked since: Load distrusts them (linkedSinceSQL), and those records are zeroed too.
+//   - Whoever was linked since: Load does the same for them (linkedSinceSQL), and so does this.
 //   - Whoever was rotated since has the same key in an older wrap. It opens for as long as this
 //     vault has that KEK, and after that the row is read.
 //   - A sighting that is missing is looked for in the table.
@@ -94,11 +94,10 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 	// Postgres, so the watermark has to come from the same clock or the comparison is between two
 	// of them. They are the time at which a transaction began, and it may commit after its piece
 	// was read. So this is before the beginning of every one that is open now.
-	var watermark time.Time
-	if err := s.pool.QueryRow(ctx, `SELECT least(clock_timestamp(), min(xact_start)) - interval '1 microsecond' FROM pg_stat_activity WHERE datname = current_database()`).Scan(&watermark); err != nil {
-		return 0, fmt.Errorf("pgstore: reading the database clock: %w", err)
+	watermark, err := s.beforeAllOpen(ctx)
+	if err != nil {
+		return 0, err
 	}
-	watermark = watermark.UTC()
 
 	tmp := path + ".building"
 	w, err := shardidx.Create(tmp, vaultMarker(vaultID), watermark.UnixNano())
@@ -181,6 +180,42 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 	return built, sweepIndex(ctx, path, nil, nil)
 }
 
+// beforeAllOpen is a time before the beginning of every transaction that is open now or comes later.
+//
+// The clock is read first, in a statement of its own. One that begins after that is younger than
+// the clock said, and one from before is seen, unless it has just begun and has not said so yet:
+// that is what the margin is for. A role that may not see when another role's transaction began
+// goes as far back as a resync does.
+func (s *Store) beforeAllOpen(ctx context.Context) (time.Time, error) {
+	var clock time.Time
+	if err := s.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&clock); err != nil {
+		return time.Time{}, fmt.Errorf("pgstore: reading the database clock: %w", err)
+	}
+	if afterClock != nil {
+		afterClock()
+	}
+	var oldest *time.Time
+	var hidden bool
+	if err := s.pool.QueryRow(ctx, `SELECT min(xact_start), coalesce(bool_or(query = '<insufficient privilege>' OR state = 'disabled'), false)
+		FROM pg_stat_activity WHERE datname = current_database()`).Scan(&oldest, &hidden); err != nil {
+		return time.Time{}, fmt.Errorf("pgstore: reading which transactions are open: %w", err)
+	}
+	at := clock
+	if oldest != nil && oldest.Before(at) {
+		at = *oldest
+	}
+	if hidden {
+		return at.Add(-resyncOverlap).UTC(), nil
+	}
+	return at.Add(-watermarkMargin).UTC(), nil
+}
+
+// watermarkMargin costs a start that it reads again whoever came in that time. A test makes it small.
+var watermarkMargin = 10 * time.Second
+
+// afterClock, when a test sets it, runs between the two.
+var afterClock func()
+
 // buildPiece is how many people are read at once. A test makes it small.
 var buildPiece = 20_000
 
@@ -205,14 +240,22 @@ func (s *Store) IndexPays(ctx context.Context, path string) (pays bool, why stri
 	}
 	defer func() { _ = r.Close() }()
 	var vaultID string
-	var outside int
-	if err := s.pool.QueryRow(ctx, `SELECT (SELECT vault_id FROM vault_state), (SELECT count(*) FROM subject WHERE shredded_at IS NULL AND created_at > $1)`,
-		time.Unix(0, r.Watermark()).UTC()).Scan(&vaultID, &outside); err != nil {
-		return false, "", fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
+	if err := s.pool.QueryRow(ctx, `SELECT vault_id FROM vault_state`).Scan(&vaultID); err != nil {
+		return false, "", fmt.Errorf("pgstore: reading vault identity: %w", err)
 	}
 	if r.VaultID() != vaultMarker(vaultID) || !r.HasKeys() {
 		return true, "the one there is of another vault, or of an older form", nil
 	}
-	p := People{File: r.Total(), Memory: outside}
+	// The watermark is from before the build, so some who are younger are in the file.
+	p := People{File: r.Total()}
+	var id string
+	if err := s.stream(ctx, `SELECT subject_id FROM subject WHERE shredded_at IS NULL AND created_at > $1`, time.Unix(0, r.Watermark()).UTC(), []any{&id}, func() bool {
+		if !r.Has(id) {
+			p.Memory++
+		}
+		return true
+	}); err != nil {
+		return false, "", fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
+	}
 	return p.OutsidePercent() >= 10, fmt.Sprintf("%d people are in it and %d are not", p.File, p.Memory), nil
 }

@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// People who are not in the index file cost memory, some 640 bytes each, and all of it is locked: it
+// People who are not in the index file cost memory, some 320 bytes each, and all of it is locked: it
 // cannot go to swap, and a daemon that takes too much is killed, at each start again. So only as
 // many are held as there is room for. The others are asked of the database, which is slower and as
 // right: not to be in the index means "ask", and never "new" (Index.Lookup).
@@ -36,8 +36,8 @@ type memory struct {
 
 const (
 	lookEvery = time.Second
-	// roomForAny is what the index may always have: enough for a small vault on a host that is
-	// short of memory for other reasons.
+	// roomForAny is what the process may always have, and no more than a quarter of the memory:
+	// enough for a small vault on a host that is short of it for other reasons.
 	roomForAny = 128 << 20
 )
 
@@ -60,15 +60,31 @@ func (r *room) has(people int, now bool) bool {
 // rest is for Postgres, which takes much of its own only when it is used, and for whoever else
 // is on the host.
 func (r *room) isFull() bool {
-	read := r.memory
-	if read == nil {
-		read = readMemory
-	}
-	m := read()
-	if m.total == 0 || m.heap < roomForAny {
+	m := r.read()
+	if m.total == 0 || m.heap < min(roomForAny, m.total/4) {
 		return false
 	}
 	return m.heap > m.total/4 || m.free < m.total/4
+}
+
+func (r *room) read() memory {
+	if r.memory != nil {
+		return r.memory()
+	}
+	return readMemory()
+}
+
+// hint is for how many people place is made before the first is read. An empty place is locked
+// memory too.
+func (r *room) hint() int {
+	most := 1 << 18
+	if m := r.read(); m.total > 0 {
+		most = min(most, int(m.total/4/1024)) // #nosec G115 -- a share of a machine's memory
+	}
+	if m := r.max.Load(); m > 0 {
+		most = min(most, int(m))
+	}
+	return most
 }
 
 func readMemory() memory {

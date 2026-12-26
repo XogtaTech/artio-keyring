@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/xogtatech/artio-keyring/core/shardidx"
 )
@@ -148,7 +151,9 @@ func TestABuildWhileTheTableChanges(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	defer func() { buildPiece, afterPiece = 20_000, nil }()
+	margin := watermarkMargin
+	watermarkMargin = time.Microsecond // or it alone would be older than the one that was open
+	defer func() { buildPiece, afterPiece, watermarkMargin = 20_000, nil, margin }()
 	path := filepath.Join(t.TempDir(), "resolve.idx")
 	built, err := s.BuildIndex(ctx, path)
 	close(stop)
@@ -281,6 +286,88 @@ func TestABuildWhileTheTableChanges(t *testing.T) {
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM subject WHERE dek_ct IS NOT NULL`).Scan(&after); err != nil || before != after {
 		t.Errorf("%d keys, and %d after everybody was asked for (%v)", before, after, err)
+	}
+}
+
+// A transaction that begins just when the build looks which are open, and that links somebody after
+// their piece was read, is younger than the watermark says: a reader hears of it.
+func TestALinkThatBeganWhileTheWatermarkWasRead(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	want, err := s.Keys(ctx, "orders", subjectsN(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	margin := watermarkMargin
+	defer func() { watermarkMargin, afterClock, afterPiece = margin, nil, nil }()
+	watermarkMargin = time.Microsecond // the order alone has to do it
+	tx, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Release()
+	step := func(q string, args ...any) {
+		t.Helper()
+		if _, err := tx.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	afterClock = func() { step(`BEGIN`) }
+	afterPiece = func(string) {
+		step(`INSERT INTO identity_link (subject_id, master_id, authority, reference) VALUES ('customer:1', 'customer:2', 'mdm', 'just then')`)
+		step(`UPDATE subject SET canonical_id = 'customer:2' WHERE subject_id = 'customer:1'`)
+		// Not over before the file has its name, or the build itself would see it.
+		afterPiece = nil
+	}
+	path := filepath.Join(t.TempDir(), "resolve.idx")
+	if _, err := s.BuildIndex(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	step(`COMMIT`)
+	r := reload(t, s, path)
+	if k, _, ok, _ := r.index.ResolveKey("customer:1"); ok {
+		t.Errorf("the key %s of somebody who was linked is answered from the file", k.keyID)
+	}
+	got, err := r.Keys(ctx, "orders", []string{"customer:1"})
+	if err != nil || !bytes.Equal(got[0].DEK, want[2].DEK) {
+		t.Errorf("customer:1 is not given the key of customer:2 (%v)", err)
+	}
+}
+
+// The watermark keeps its distance, and goes back further when it may not see everything.
+func TestTheWatermarkIsBeforeEverythingOpen(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	at := func(s *Store) time.Duration {
+		t.Helper()
+		var now time.Time
+		if err := pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+			t.Fatal(err)
+		}
+		w, err := s.beforeAllOpen(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return now.Sub(w)
+	}
+	if d := at(s); d < watermarkMargin-time.Second {
+		t.Errorf("it is %v before now", d)
+	}
+	name := fmt.Sprintf("other_%d", time.Now().UnixNano())
+	do(t, pool, `CREATE ROLE `+name+` LOGIN PASSWORD 'other'`)
+	defer do(t, pool, `DROP ROLE `+name)
+	c, err := pgxpool.ParseConfig(os.Getenv("ARTIO_KEYRING_TEST_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ConnConfig.User, c.ConnConfig.Password = name, "other"
+	other, err := pgxpool.NewWithConfig(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if d := at(&Store{pool: other}); d < resyncOverlap-time.Second {
+		t.Errorf("a role that may not see what others do has it %v before now", d)
 	}
 }
 

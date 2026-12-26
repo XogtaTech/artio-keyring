@@ -423,6 +423,16 @@ func (r *Reader) LookupKeyed(subject string) (KeyedRecord, KeyedState) {
 	return out, KeyedLive
 }
 
+// Has is whether the file has a record of a subject, in whatever state.
+func (r *Reader) Has(subject string) bool {
+	defer runtime.KeepAlive(r)
+	if i, _ := r.findKeyed(subject); i >= 0 {
+		return true
+	}
+	_, ok := r.lookupIdentifier(subject)
+	return ok
+}
+
 // Erase zeroes a subject's record in place, keeping only its hash so the file
 // stays searchable, and reports whether a record was there to zero.
 //

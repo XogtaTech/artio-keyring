@@ -198,7 +198,7 @@ func main() {
 	buildIndex := flag.Bool("build-index", false,
 		"write the mapped index from the database and exit")
 	maxInMemory := flag.Int("max-people-in-memory", 0,
-		"how many people who are not in the index file are held in memory at most, at some 640 bytes each; the others are asked of the database. "+
+		"how many people who are not in the index file are held in memory at most, at some 320 bytes each; the others are asked of the database. "+
 			"0 is as many as fit: up to a quarter of the host's memory, or of the limit on this process, and while a quarter is free")
 	whenItPays := flag.Bool("when-it-pays", false,
 		"with -build-index: build only when there is no usable file yet or a tenth of the people are not in it, and never while artio-keyringd clean is at work. "+
