@@ -197,6 +197,12 @@ func main() {
 		"path to the mapped resolve index; empty keeps every subject in the heap")
 	buildIndex := flag.Bool("build-index", false,
 		"write the mapped index from the database and exit")
+	maxInMemory := flag.Int("max-people-in-memory", 0,
+		"how many people who are not in the index file are held in memory at most, at some 640 bytes each; the others are asked of the database. "+
+			"0 is as many as fit: up to a quarter of the host's memory, or of the limit on this process, and while a quarter is free")
+	whenItPays := flag.Bool("when-it-pays", false,
+		"with -build-index: build only when there is no usable file yet or a tenth of the people are not in it, and never while artio-keyringd clean is at work. "+
+			"Exits 0 either way, so it can be called each night")
 	deleteIndex := flag.Bool("delete-index", false,
 		"overwrite and remove the file that -index names, and what is beside it, and exit. No daemon may be serving from it")
 	devUnprotected := flag.Bool("dev-allow-unprotected-memory", false,
@@ -532,6 +538,17 @@ func main() {
 		if *indexPath == "" {
 			fatalf("-build-index needs -index to say where to write it")
 		}
+		if *whenItPays {
+			pays, why, err := store.IndexPays(ctx, *indexPath)
+			if err != nil {
+				fatalf("building index: %v", err)
+			}
+			if !pays {
+				infof("no index is built: %s", why)
+				return
+			}
+			infof("an index is built: %s", why)
+		}
 		started := time.Now()
 		n, err := store.BuildIndex(ctx, *indexPath)
 		if err != nil {
@@ -551,6 +568,7 @@ func main() {
 	}
 
 	store.UseMappedIndex(*indexPath)
+	store.LimitIndexMemory(*maxInMemory)
 	if err := store.LoadIndex(ctx); err != nil {
 		fatalf("loading the resolve index: %v", err)
 	}
@@ -560,6 +578,10 @@ func main() {
 		"%d in the delta, %d sightings in the delta, loaded in %s",
 		live, erased, store.IndexMappedKeys(), keysHeld, sightingsHeld,
 		time.Since(start).Round(time.Millisecond))
+	people := store.IndexPeople()
+	if w := people.Warning(); w != "" {
+		warnf("%s. %d people are in the file, %d in memory beside it, and %d only in the database", w, people.File, people.Memory, people.Database)
+	}
 
 	go store.KeepIndexClean(ctx, logger)
 

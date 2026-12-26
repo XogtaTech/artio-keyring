@@ -315,6 +315,15 @@ Operational flags worth knowing:
   every live subject's wrapped DEK in 100-byte records. It is written 0600 and
   is to be handled like a backup. Never `rm` one: `-delete-index` overwrites it first, and a new build
   does so with the one before it.
+- **Whoever is not in the index file** is held in memory at some 640 bytes each, and is read at every start: that
+  is everybody who came since the last build. The daemon holds as many as fit: up to a quarter
+  of the memory of the host or of its own limit, and only while a quarter is free
+  (`-max-people-in-memory` sets a number). The others are asked of the database. That is
+  slower, and nobody gets another key. The log of a start and `/readyz` warn then, and
+  `artio_keyring_index_people{where="database"}` says how many. The cure is a build, and a start with it.
+- **Build it each night, after the clean-up has ended:** `-build-index -when-it-pays -index <file>` on each host with
+  the primary's DSN. It builds when a tenth of the people are not in the file, and otherwise ends at
+  once, also while a clean-up is at work. A daemon that runs keeps the file it has until its next start.
 - **KEK rotation:** `artio-keyring rotation` shows what is under each version of each KEK, and
   `artio-keyring rotate -from N -authorization approved.json` moves the subjects' keys off the
   operational one. The copies retained past an erasure are under the **restricted** KEK, which

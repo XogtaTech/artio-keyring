@@ -282,12 +282,28 @@ func WatchKEKs(ctx context.Context, store *pgstore.Store, reg *metrics.Registry)
 		}
 		oldest.With().Set(age)
 	}
+	people := reg.NewGauge("artio_keyring_index_people",
+		"People by where a lookup finds them: in the index file, in memory beside it, or only in the database, which is slower.", "where")
+	built := reg.NewGauge("artio_keyring_index_built_timestamp_seconds",
+		"When the index file in use was built, in Unix time; 0 without one.")
+	index := func() {
+		p := store.IndexPeople()
+		people.With("file").Set(float64(p.File))
+		people.With("memory").Set(float64(p.Memory))
+		people.With("database").Set(float64(p.Database))
+		at := 0.0
+		if !p.Built.IsZero() {
+			at = float64(p.Built.Unix())
+		}
+		built.With().Set(at)
+	}
 	go func() {
 		t := time.NewTicker(15 * time.Second)
 		defer t.Stop()
 		for {
 			look()
 			remains()
+			index()
 			select {
 			case <-ctx.Done():
 				return

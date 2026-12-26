@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"sort"
+	"time"
 )
 
 // Liveness and readiness, which answer different questions and must not be
@@ -41,7 +42,11 @@ type readiness struct {
 	Retirable           []int    `json:"retirable_kek_versions,omitempty"`
 	RetirableRestricted []int    `json:"retirable_restricted_kek_versions,omitempty"`
 	Warnings            []string `json:"warnings,omitempty"`
-	Reasons             []string `json:"not_ready_because,omitempty"`
+	// IndexOutside is how many of a hundred people are not in the index file, and IndexBuilt when that
+	// was built. The numbers of people are in the metrics, as anyone may read this.
+	IndexOutside int      `json:"index_outside_percent"`
+	IndexBuilt   string   `json:"index_built_at,omitempty"`
+	Reasons      []string `json:"not_ready_because,omitempty"`
 }
 
 // ready reports whether this vault should be sent work.
@@ -60,6 +65,15 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 	}
 	if !out.Index {
 		out.Reasons = append(out.Reasons, "the resolve index has not loaded")
+	}
+
+	people := s.store.IndexPeople()
+	out.IndexOutside = people.OutsidePercent()
+	if !people.Built.IsZero() {
+		out.IndexBuilt = people.Built.Format(time.RFC3339)
+	}
+	if w := people.Warning(); w != "" && out.Index {
+		out.Warnings = append(out.Warnings, w)
 	}
 
 	// Two cheap reads, because a probe runs every few seconds on every box:
