@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -40,16 +42,25 @@ func beside(t *testing.T, dir string) (names []string) {
 	return names
 }
 
-// Whoever looks at the blocks of a file that was removed finds zeros. A second name shows them.
+// zeroed is what each file had, by its path, just before it lost its name: true for nothing but zeros.
+func zeroed(t *testing.T) map[string]bool {
+	t.Helper()
+	seen := map[string]bool{}
+	Overwritten = func(path string, f *os.File) {
+		raw, err := io.ReadAll(io.NewSectionReader(f, 0, 1<<40))
+		seen[path] = err == nil && len(raw) > 0 && len(bytes.Trim(raw, "\x00")) == 0
+	}
+	t.Cleanup(func() { Overwritten = nil })
+	return seen
+}
+
+// Whoever looks at the blocks of a file that was removed finds zeros.
 func TestAFileIsOverwrittenBeforeItGoes(t *testing.T) {
 	dir := t.TempDir()
-	path, blocks := filepath.Join(dir, "x.idx"), filepath.Join(dir, "blocks")
+	path, zeros := filepath.Join(dir, "x.idx"), zeroed(t)
 	builtAt(t, path, 9000) // more than one piece
 	if got := beside(t, dir); len(got) != 1 {
 		t.Errorf("a build leaves %v", got)
-	}
-	if err := os.Link(path, blocks); err != nil {
-		t.Fatal(err)
 	}
 	r, err := Open(path)
 	if err != nil {
@@ -64,13 +75,11 @@ func TestAFileIsOverwrittenBeforeItGoes(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	before, _ := os.ReadFile(blocks)
 	if err := Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	after, err := os.ReadFile(blocks)
-	if err != nil || len(after) != len(before) || !bytes.Contains(before, bytes.Repeat([]byte{0xAB}, 60)) || len(bytes.Trim(after, "\x00")) != 0 {
-		t.Errorf("%d bytes were there, and of %d are left that are not zero: %d (%v)", len(before), len(after), len(bytes.Trim(after, "\x00")), err)
+	if !zeros[path] {
+		t.Error("it was removed as it was")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("it is still there: %v", err)
@@ -99,20 +108,14 @@ func TestABuildThatStopsLeavesNothing(t *testing.T) {
 			}
 		}
 	}
-	var kept []string
-	for i, name := range beside(t, dir) {
-		kept = append(kept, filepath.Join(t.TempDir(), fmt.Sprint(i)))
-		if err := os.Link(filepath.Join(dir, name), kept[i]); err != nil {
-			t.Fatal(err)
-		}
-	}
+	made, zeros := beside(t, dir), zeroed(t)
 	w.Discard()
 	if got := beside(t, dir); len(got) != 0 {
 		t.Errorf("it leaves %v", got)
 	}
-	for _, f := range kept {
-		if raw, err := os.ReadFile(f); err != nil || len(bytes.Trim(raw, "\x00")) != 0 {
-			t.Errorf("a temporary file was removed as it was (%v)", err)
+	for _, name := range made {
+		if fi := filepath.Join(dir, name); !zeros[fi] && !strings.Contains(name, "-blob-") { // which is empty here
+			t.Errorf("%s was removed as it was", name)
 		}
 	}
 }

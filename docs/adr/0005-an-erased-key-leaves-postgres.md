@@ -204,11 +204,16 @@ overwritten with zeros, and those are on the disk.**
 - The build gives the old file a second name, `<file>.old-<number>`, before the new one takes the first.
   At every moment there is a whole file under the name in use.
 - It is overwritten when no process has it open. A daemon says so with a lock, which ends with it.
-  On Linux the kernel is asked too, so an older daemon that knows no locks is seen as well. A
+  On Linux the kernel is asked too, so an older daemon that knows no locks is seen as well. It does not
+  say so to everybody: not to an account that neither owns the file nor has `CAP_LEASE`, and not on every
+  file system. Then the file counts as not in use, and is overwritten under such a daemon. That finds nobody in
+  it from then on and asks the database. A
   daemon that still serves from it goes on with it. It is overwritten when that has ended, by the next
   daemon that starts, the next build or the next run.
 - Nobody's evidence waits for that. In an old file that is still in use the records of the erased are zeroed.
 - After a crash the names are still there, and whoever comes next goes on.
+- No link is followed, and no file with a second name is overwritten: the directory belongs to the account
+  that serves the file, and a build may run as root.
 - To be rid of an index file: `artio-keyringd -index <file> -delete-index`, and not `rm`.
 
 **What an overwrite does not do.** An SSD puts the zeros into other blocks and keeps the old ones until it needs

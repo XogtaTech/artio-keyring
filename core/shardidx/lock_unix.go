@@ -9,6 +9,17 @@ import (
 	"syscall"
 )
 
+// plain is not to follow a link at the end of a path, and not to wait for the other end of a pipe.
+const plain = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+
+// links is how many names a file has.
+func links(fi os.FileInfo) uint64 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Nlink)
+	}
+	return 1
+}
+
 // share says of an open file that it is in use, for as long as it is open. It is false when somebody
 // is overwriting it. Where the file system has no such locks, nothing can be said.
 func share(f *os.File) bool {
