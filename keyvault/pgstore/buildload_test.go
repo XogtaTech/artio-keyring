@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -102,18 +101,22 @@ func TestABuildWhileTheTableChanges(t *testing.T) {
 				busy.Add(1)
 				go func() {
 					defer busy.Done()
-					r := rand.New(rand.NewPCG(uint64(w), 7))
+					at := uint64(w) // a mixed order, the same each time
+					pick := func(n int) int {
+						at = at*6364136223846793005 + 1
+						return int(at>>33) % n
+					}
 					for {
 						select {
 						case <-stop:
 							return
 						default:
 						}
-						switch r.IntN(3) {
+						switch pick(3) {
 						case 0:
-							step(give([]string{n(2001 + 2*(r.IntN(300)*3+w))}))
+							step(give([]string{n(2001 + 2*(pick(300)*3+w))}))
 						case 1:
-							id := n(1000 + 2*(r.IntN(100)*3+w))
+							id := n(1000 + 2*(pick(100)*3+w))
 							if _, err := s.Shred(ctx, id, "DSR"); err != nil {
 								var was *ErrShredded
 								if !errors.As(err, &was) {
@@ -124,7 +127,7 @@ func TestABuildWhileTheTableChanges(t *testing.T) {
 							gone[id] = true
 							mu.Unlock()
 						case 2:
-							a, b := n(2400+4*(r.IntN(60)*3+w)), n(2402+4*(r.IntN(60)*3+w))
+							a, b := n(2400+4*(pick(60)*3+w)), n(2402+4*(pick(60)*3+w))
 							if _, err := s.Link(ctx, a, b, "mdm", "ticket"); err != nil {
 								continue // linked already, one way or the other
 							}
