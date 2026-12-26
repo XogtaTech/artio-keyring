@@ -47,6 +47,7 @@ import (
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
 	"github.com/xogtatech/artio-keyring/keyvault/api"
 	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
+	"github.com/xogtatech/artio-keyring/keyvault/remains"
 	"github.com/xogtatech/artio-keyring/keyvault/reveal"
 	"github.com/xogtatech/artio-keyring/keyvault/revealstate"
 	"github.com/xogtatech/artio-keyring/kms/wrapped"
@@ -175,6 +176,19 @@ func main() {
 		requireSecretFiles = strict
 		if err := keySetCommand(context.Background(), os.Args[2:]); err != nil {
 			fatalf("key-set: %v", err)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "clean" {
+		logger = slog.New(slog.NewJSONHandler(os.Stderr, nil)).With("service", "keyvault-clean")
+		slog.SetDefault(logger)
+		err := cleanCommand(os.Args[2:])
+		var wait *remains.Pending
+		if errors.As(err, &wait) {
+			os.Exit(exitPending) // the run's own log has said why
+		}
+		if err != nil {
+			fatalf("clean: %v", err)
 		}
 		return
 	}
@@ -528,6 +542,8 @@ func main() {
 		"%d in the delta, %d sightings in the delta, loaded in %s",
 		live, erased, store.IndexMappedKeys(), keysHeld, sightingsHeld,
 		time.Since(start).Round(time.Millisecond))
+
+	go store.KeepIndexClean(ctx, logger)
 
 	if err := followOnHangup(ctx, hangup, db, store); err != nil {
 		fatalf("%v", err)

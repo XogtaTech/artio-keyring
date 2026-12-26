@@ -322,6 +322,45 @@ Operational flags worth knowing:
   approval is a merged pull request. Retire a prior KEK only when `rotation` shows no row
   under that version **of that KEK**: an erased person's retained copy is opened by nothing
   else.
+- **Erased keys in Postgres's files:** an erased key is gone for every query, and its bytes stay in
+  the table's files and the log until they are written over. `artio-keyringd clean` does that on both
+  hosts, and records for each erasure when it was proved to be gone (ADR 0005). Run it once a day,
+  after the day's erasures, on **both** hosts at about the same
+  time; each finds out what its part is.
+
+      artio-keyringd clean -data-dir /var/lib/postgresql/17/main \
+        -local "host=/var/run/postgresql dbname=keyring" -owner-dsn-file /etc/keyring/owner-dsn \
+        -primary-dsn-file /etc/keyring/clean-dsn
+
+  It runs as the account that Postgres runs as. It exits 0 when nothing waits, and 3 when something does;
+  `clean_run.why` and its log say what. It needs:
+  - in `postgresql.conf` on each host, behind every other line that sets `wal_keep_size` or
+    `wal_recycle`: `include_if_exists = '/run/artio-keyring-clean/postgresql.conf'`, and that
+    directory, writable for that account. Neither setting may be made with `ALTER SYSTEM`.
+    A run that is killed leaves that file, and the server keeps no log beyond its slots' until the
+    next run or a restart of the host: look for it when no run is at work;
+  - a DSN of each host's own database for the login that owns the vault's tables, which is the daemon's.
+    Every table is read and written with its rights, so it must be no superuser. Over the socket it needs no
+    password: a line `local keyring <login> peer map=<map>` in `pg_hba.conf`, and `<map> postgres <login>` in
+    `pg_ident.conf`;
+  - one synchronous standby with a replication slot, and no other slot;
+  - a server that is the vault's alone: another database, or a table of anybody else's in it or in
+    `postgres`, keeps every erasure waiting until it is dropped. After a restore that is the database set aside;
+  - on the standby's host, a DSN of the primary for a login that may do one thing, over the
+    address that the replication comes from:
+    `GRANT EXECUTE ON FUNCTION clean_answered(bigint, int, text, text, pg_lsn, jsonb) TO <login>`,
+    and `REVOKE TEMPORARY ON DATABASE <vault> FROM PUBLIC`.
+
+  Each daemon with `-index` has to be running: it cleans its file and says so. Every server and index file
+  that was ever seen is asked for in each later run: **after a failover the old primary, and a standby
+  that was made anew.** When the server is lost for good, or its old directory or the file deleted, say so on
+  the primary's host: `clean -owner-dsn-file ... -forget server:<name> -by <who>`, or `-forget index:<name>`; `why` has
+  the names. The evidence says that it relied on that, and on whom.
+  **At the upgrade** build each index file anew with `-build-index`, or delete it: nobody knows of one that
+  an earlier release left and no daemon opens. A vault restored from a dump asks for the servers that
+  the dump is from.
+  For somebody with a retained copy the date says that no other form of the key is left; the copy stays
+  until it is purged.
 - **A KEK that is not there:** at every start the daemon looks for rows under a KEK it was not
   given, and logs `kek check: MISSING` with the kind, the version and how many. It serves the
   rest. `-check-keks` ends with an error for it, `-match-hex-keks` with status 3 when everything

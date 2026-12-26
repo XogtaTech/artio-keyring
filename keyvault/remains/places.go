@@ -1,0 +1,197 @@
+package remains
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// Where copies are, beside the primary's own files: on the standby's host, and in the index
+// file of every daemon that has one. A place that a run has once seen has to answer in each run
+// after it. One that is away has on its disk what it had.
+
+// answering is what the program on the standby's host calls itself at the primary.
+const answering = "artio-keyringd clean, the standby's"
+
+// gather finds the standby, waits for the program on its host, and asks both servers for their
+// own names.
+func (r *run) gather(ctx context.Context) error {
+	own, err := OwnName(filepath.Join(r.DataDir, serverName))
+	if err != nil {
+		return err
+	}
+	if err := r.seen(ctx, "server", own, "the primary on timeline "+r.timeline); err != nil {
+		return err
+	}
+	if r.standby, err = r.present(ctx); err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(r.Others); ; {
+		if err = r.atWork(ctx); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		if err := pause(ctx, time.Second); err != nil {
+			return err
+		}
+	}
+	there, err := r.both(ctx, "hello", nil, func() error { return nil })
+	if err != nil {
+		return err
+	}
+	if len(there.Feeds) > 0 {
+		return pending("the standby has standbys of its own, which cannot be asked from here: %s", some(there.Feeds))
+	}
+	if there.Server == own {
+		return pending("the standby has the primary's name, %s, as after an image of its whole disk: delete %s in its data directory, and it makes one of its own", own, serverName)
+	}
+	if err := r.seen(ctx, "server", there.Server, "the standby of slot "+r.standby+" on timeline "+r.timeline); err != nil {
+		return err
+	}
+	r.servers = []string{own, there.Server}
+	slices.Sort(r.servers)
+	missing, err := r.silent(ctx, "server", r.servers)
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		return pending("a server that was here before is away, and its disk may still have what was erased: %s. If that is lost for good, or was made anew: artio-keyringd clean -forget server:<name> -by <who>", some(missing))
+	}
+	return nil
+}
+
+// silent is the places of a kind that have been seen and are not among those that answered.
+func (r *run) silent(ctx context.Context, kind string, answered []string) (missing []string, err error) {
+	err = r.db.QueryRow(ctx, `
+		SELECT coalesce(array_agg(format('%s (%s, last seen %s%s)', name, about, last_seen::timestamptz(0),
+		                  CASE WHEN system_id <> $3 AND kind = 'server' THEN ', of the database that this one was restored from' END) ORDER BY last_seen), '{}')
+		  FROM clean_place WHERE kind = $1 AND name <> ALL ($2)`, kind, answered, r.system).Scan(&missing)
+	return missing, err
+}
+
+// present is the slot of the standby. It is pending when there is none in sync, or more than one,
+// and while anything else takes the log: that is a copy too, and nobody could ask it.
+func (r *run) present(ctx context.Context) (string, error) {
+	var there, away, others, slotless, second []string
+	var synchronous bool
+	if err := r.super.QueryRow(ctx, `
+		WITH s AS (SELECT slot_name::text AS name, CASE WHEN slot_type <> 'physical' OR p.pid IS NOT NULL AND p.replay_lsn IS NULL THEN 'other'
+		                                                WHEN p.state = 'streaming' THEN 'there' ELSE 'away' END AS what, p.sync_state IN ('sync', 'quorum') AS sync
+		             FROM pg_replication_slots s LEFT JOIN pg_stat_replication p ON p.pid = s.active_pid WHERE NOT s.temporary)
+		SELECT coalesce((SELECT array_agg(name ORDER BY name) FROM s WHERE what = 'there'), '{}'), coalesce((SELECT array_agg(name ORDER BY name) FROM s WHERE what = 'away'), '{}'),
+		       coalesce((SELECT array_agg(name ORDER BY name) FROM s WHERE what = 'other'), '{}'),
+		       coalesce((SELECT array_agg(format('%s from %s', application_name, coalesce(host(client_addr), 'this host'))) FROM pg_stat_replication p
+		                  WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots s WHERE s.active_pid = p.pid AND NOT s.temporary)), '{}'),
+		       coalesce((SELECT array_agg(name ORDER BY name) FROM s WHERE what = 'there' AND NOT sync), '{}'),
+		       coalesce((SELECT bool_or(sync) FROM s WHERE what = 'there'), false)`).Scan(&there, &away, &others, &slotless, &second, &synchronous); err != nil {
+		return "", fmt.Errorf("remains: looking for the standby: %w", err)
+	}
+	switch {
+	case len(others) > 0:
+		return "", pending("a replication slot belongs to no standby, and what the log brings there still has what was erased: %s. Drop it", some(others))
+	case len(there)+len(away) > 1:
+		// It has a copy for all that, and is asked for until somebody says what became of it.
+		for _, slot := range second {
+			if err := r.seen(ctx, "server", "slot-"+slot, "a second standby"); err != nil {
+				return "", err
+			}
+		}
+		return "", pending("this release looks after one standby, and here are %d replication slots: %s", len(there)+len(away), some(append(there, away...)))
+	case len(away) > 0:
+		return "", pending("the standby is away, and its disk still has what was erased: slot %s is not in use", away[0])
+	case len(slotless) > 0:
+		return "", pending("something takes a copy of the log or of the files without a replication slot of its own, and cannot be asked: %s", some(slotless))
+	case !synchronous:
+		return "", pending("no standby is in sync with its slot in use, and the evidence has to wait for one")
+	}
+	return there[0], nil
+}
+
+// stillThere is that the standby is the one that the run began with.
+func (r *run) stillThere(ctx context.Context) error {
+	now, err := r.present(ctx)
+	if err == nil && now != r.standby {
+		return pending("the standby changed during the run: slot %s, and now %s", r.standby, now)
+	}
+	return err
+}
+
+// atWork is that the program on the standby's host is connected, to answer. It stays so from
+// its beginning to its end, so there is no waiting for one that has gone.
+func (r *run) atWork(ctx context.Context) error {
+	var there bool
+	if err := r.super.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_replication_slots s ON s.slot_name = $2
+		  JOIN pg_stat_replication p ON p.pid = s.active_pid
+		 WHERE a.application_name = $1 AND a.client_addr IS NOT DISTINCT FROM p.client_addr)`, answering, r.standby).Scan(&there); err != nil {
+		return err
+	}
+	if !there {
+		return pending("artio-keyringd clean is not at work on the host of the standby, which has to look for itself")
+	}
+	return nil
+}
+
+func (r *run) seen(ctx context.Context, kind, name, about string) error {
+	return Seen(ctx, r.db, kind, name, about)
+}
+
+// Seen writes down that a place has a copy, or may have.
+func Seen(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, kind, name, about string) error {
+	_, err := db.Exec(ctx, `
+		INSERT INTO clean_place AS p (kind, name, about, system_id) SELECT $1, $2, $3, system_identifier::text FROM pg_control_system()
+		ON CONFLICT (kind, name) DO UPDATE SET last_seen = now(), system_id = EXCLUDED.system_id, about = coalesce(nullif(EXCLUDED.about, ''), p.about)`, kind, name, about)
+	if err != nil {
+		return fmt.Errorf("remains: writing down which places have a copy: %w", err)
+	}
+	return nil
+}
+
+// Indexes is what the daemons that keep an index file say of it.
+type Indexes struct {
+	Clean []string `json:"clean,omitempty"`
+	Not   []string `json:"not,omitempty"`
+}
+
+// The daemon's side of this is in pgstore, as a daemon that serves a standby can write nothing
+// there: it has a session with a name of its own, and takes a lock with the run's number when
+// its file is clean.
+const (
+	// IndexKeeper begins the name of that session, before the name of the file.
+	IndexKeeper = "artio-keyringd index "
+	// IndexCleanLock is the first of the lock's two numbers, and the run the second.
+	IndexCleanLock = 0x41524b49
+	// IndexBuildLock is held by whoever builds an index file.
+	IndexBuildLock = 0x41524b42
+)
+
+// indexFiles waits for the daemons that are connected to this side's database, for two minutes.
+// A session's name and such a lock are for anybody to take: so only a login that may read the
+// keys can speak for a file, and with two of one name both have to say it.
+func (s *side) indexFiles(ctx context.Context, run int64) (x Indexes, err error) {
+	for i := 0; ; i++ {
+		if err := s.super.QueryRow(ctx, `
+			WITH k AS (SELECT substr(a.application_name, length($1) + 1) AS name,
+			                  EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.granted AND l.classid::bigint = $2 AND l.objid::bigint = $3 AND l.objsubid = 2) AS clean
+			             FROM pg_stat_activity a WHERE a.datname = current_database() AND starts_with(a.application_name, $1)
+			              AND has_table_privilege(a.usesysid, $4, 'SELECT')),
+			     n AS (SELECT name, bool_and(clean) AS clean FROM k GROUP BY name)
+			SELECT coalesce(array_agg(name) FILTER (WHERE clean), '{}'), coalesce(array_agg(name) FILTER (WHERE NOT clean), '{}') FROM n`,
+			IndexKeeper, int64(IndexCleanLock), run, s.table("subject")).Scan(&x.Clean, &x.Not); err != nil {
+			return x, fmt.Errorf("remains: asking the daemons about their index files: %w", err)
+		}
+		if len(x.Not) == 0 || i == 120 {
+			return x, nil
+		}
+		if err := pause(ctx, time.Second); err != nil {
+			return x, err
+		}
+	}
+}

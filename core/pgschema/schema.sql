@@ -406,3 +406,128 @@ CREATE TABLE IF NOT EXISTS reveal_run_count (
     expires timestamptz NOT NULL
 );
 CREATE INDEX IF NOT EXISTS reveal_run_count_expires_idx ON reveal_run_count (expires);
+
+-- What is left of an erased key in Postgres's own files, and the runs that remove it
+-- (ADR 0005; artio-keyringd clean).
+--
+-- A note says what to look for without saying anything of the key: one-way fingerprints of
+-- five separate stretches of the wrapped key, 12 bytes each. It is written in the
+-- transaction that drops the wrapped key, and deleted with the evidence that it is gone.
+-- Separate, and not one for each place a stretch can begin: those would give the whole key
+-- back, byte by byte, to whoever has a scrap of it.
+CREATE TABLE IF NOT EXISTS erased_note (
+    id          bigserial   PRIMARY KEY,
+    marks       bigint[]    NOT NULL,
+    noted_at    timestamptz NOT NULL DEFAULT now(),
+    -- The first run that saw it, which each run writes at its start for all that are there. A
+    -- run is about those and no others: numbers are given out before a commit, so one with a
+    -- lower number can still come.
+    run         bigint
+);
+
+CREATE TABLE IF NOT EXISTS clean_run (
+    id          bigserial   PRIMARY KEY,
+    started_at  timestamptz NOT NULL DEFAULT now(),
+    ended_at    timestamptz,
+    system_id   text        NOT NULL,
+    timeline    text        NOT NULL,
+    outcome     text        CHECK (outcome IN ('clean', 'pending')),
+    why         text        NOT NULL DEFAULT '',
+    relied_on   jsonb       -- what an operator said (clean_word) that the evidence of this run needs
+);
+
+-- What the primary's host asks of the standby's during a run, and what that answers.
+CREATE TABLE IF NOT EXISTS clean_ask (
+    run   bigint NOT NULL,
+    step  int    NOT NULL,
+    what  text   NOT NULL,
+    arg   jsonb  NOT NULL DEFAULT '{}',
+    after pg_lsn NOT NULL,
+    PRIMARY KEY (run, step)
+);
+CREATE TABLE IF NOT EXISTS clean_answer (
+    run         bigint      NOT NULL,
+    step        int         NOT NULL,
+    at          pg_lsn      NOT NULL,
+    answer      jsonb       NOT NULL,
+    answered_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (run, step)
+);
+
+-- How far the free space of each table is known to be clean. A pass goes over every page that
+-- changed since the last one, on every side, and may take several runs. What it began with is
+-- in from_*, and becomes done_* when the last page is through. Of pg_statistic there is only
+-- the origin, with which it was written anew.
+CREATE TABLE IF NOT EXISTS clean_pass (
+    of_table   text   PRIMARY KEY,
+    -- The database, timeline, file and servers that all this is of. A dump brings the rest of
+    -- it into another database, whose log begins lower: every page would look unchanged.
+    origin     text   NOT NULL DEFAULT '',
+    done_run   bigint NOT NULL DEFAULT 0,     -- erasures that this run saw, or an earlier one, are covered
+    done_lsn   pg_lsn NOT NULL DEFAULT '0/0', -- a page not changed since is clean
+    from_run   bigint,
+    from_lsn   pg_lsn,
+    from_xid   xid8,
+    next_block bigint NOT NULL DEFAULT 0
+);
+
+-- Every place that has had a copy: a server's disk, whether it was a primary or a standby, or
+-- a daemon's index file. One that has been seen has to answer in each run after it, until an
+-- operator says that it is no more. The names are made once and kept in the place itself, so a
+-- failover does not change them; a dump brings those of the servers that it was taken on.
+CREATE TABLE IF NOT EXISTS clean_place (
+    kind      text        NOT NULL CHECK (kind IN ('server', 'index')),
+    name      text        NOT NULL,
+    system_id text        NOT NULL,
+    about     text        NOT NULL DEFAULT '', -- for whoever has to find it
+    last_seen timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (kind, name)
+);
+
+-- That a place is no more. No program can find that out, so it is an operator's word, and is in
+-- the evidence that relies on it.
+CREATE TABLE IF NOT EXISTS clean_word (
+    id        bigserial   PRIMARY KEY,
+    name      text        NOT NULL,
+    about     text        NOT NULL,
+    system_id text        NOT NULL,
+    said_by   text        NOT NULL,
+    os_user   text        NOT NULL,
+    said_at   timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_gone_at timestamptz;
+ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_run bigint; -- the first run that saw it
+ALTER TABLE erasure_event ADD COLUMN IF NOT EXISTS live_store_relied_on jsonb; -- as clean_run.relied_on, for this person's key
+CREATE INDEX IF NOT EXISTS erasure_event_waiting_idx ON erasure_event (erased_at) WHERE live_store_gone_at IS NULL;
+
+-- The only thing that a standby's host may do here. An answer counts for the run at work, of
+-- this database and timeline, at the place asked for or later, and from the address of the
+-- standby.
+--
+-- It runs with the owner's rights. So it names each table with its schema, and looks for
+-- everything else in pg_catalog alone: with the caller's temporary tables in its path, one of
+-- the caller's own would be taken for the vault's. Made with the schema's name in it, which
+-- only the statement itself can put there.
+DO $do$ BEGIN EXECUTE format($make$
+CREATE OR REPLACE FUNCTION %1$I.clean_answered(p_run bigint, p_step int, p_system text, p_timeline text, p_at pg_lsn, p_answer jsonb)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $body$
+DECLARE
+    r %1$I.clean_run;
+    a %1$I.clean_ask;
+BEGIN
+    SELECT * INTO r FROM %1$I.clean_run WHERE id = p_run AND ended_at IS NULL AND id = (SELECT max(id) FROM %1$I.clean_run);
+    IF NOT FOUND THEN RAISE EXCEPTION 'run %% is not the one at work', p_run USING ERRCODE = 'KR001'; END IF;
+    IF r.system_id <> p_system OR r.timeline <> p_timeline THEN
+        RAISE EXCEPTION 'run %% is of database %% on timeline %%, and the answer of %% on %%', p_run, r.system_id, r.timeline, p_system, p_timeline USING ERRCODE = 'KR001';
+    END IF;
+    SELECT * INTO a FROM %1$I.clean_ask WHERE run = p_run AND step = p_step;
+    IF NOT FOUND THEN RAISE EXCEPTION 'run %% asked nothing in step %%', p_run, p_step; END IF;
+    IF p_at < a.after THEN RAISE EXCEPTION 'the answer is of %%, and %% was asked for', p_at, a.after; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_replication_slots s JOIN pg_catalog.pg_stat_replication p ON p.pid = s.active_pid
+                    WHERE p.state = 'streaming' AND p.client_addr IS NOT DISTINCT FROM pg_catalog.inet_client_addr()) THEN
+        RAISE EXCEPTION 'the answer does not come from the standby';
+    END IF;
+    INSERT INTO %1$I.clean_answer (run, step, at, answer) VALUES (p_run, p_step, p_at, p_answer);
+END $body$ $make$, current_schema()); END $do$;
+REVOKE ALL ON FUNCTION clean_answered(bigint, int, text, text, pg_lsn, jsonb) FROM PUBLIC;

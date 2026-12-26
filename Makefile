@@ -4,7 +4,7 @@ PG      ?= artio-keyring-test-pg
 PGPORT  ?= 5455
 TEST_DSN = postgres://postgres:dev@localhost:$(PGPORT)/artio_keyring?sslmode=disable
 
-.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-kms test-ranger test-kms-switch test-clouds test-cloud-switch live-kms clean
+.PHONY: all fmt vet test test-db test-db-down dr-up dr-down test-dr test-linked test-clean test-kms test-ranger test-kms-switch test-clouds test-cloud-switch live-kms clean
 
 all: fmt vet test
 
@@ -75,6 +75,11 @@ test-older-image:
 # (primary and read-only standby) and the CLI, against that pair.
 test-linked:
 	@deploy/testenv/linked.sh
+
+# What is left of erased keys goes from the files and the log of that pair, and the
+# evidence is true. It promotes the standby at the end. CASES="late second" runs some alone.
+test-clean:
+	@deploy/testenv/clean.sh
 
 # KEKs kept in a KMS: a real Vault Transit and an AWS KMS emulator in
 # containers, then the daemon with Vault against that pair, whose standby it

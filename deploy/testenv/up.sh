@@ -28,7 +28,7 @@ docker network create "$NET" >/dev/null
 
 say "primary on :$PORT"
 docker run -d --name "$PRIMARY" --network "$NET" \
-  -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=artio_keyring -p "127.0.0.1:$PORT":5432 \
+  -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=artio_keyring -e PGDATA=/var/lib/postgresql/data -p "127.0.0.1:$PORT":5432 \
   "$IMAGE" \
   -c wal_level=replica -c max_wal_senders=8 -c hot_standby=on \
   -c synchronous_commit=on >/dev/null
@@ -56,7 +56,7 @@ docker run --rm -v "$VOLUME":/d "$IMAGE" \
   sh -c 'chown -R postgres:postgres /d && chmod 0700 /d'
 
 say "standby on :$PORT_STANDBY"
-docker run -d --name "$STANDBY" --network "$NET" --user postgres \
+docker run -d --name "$STANDBY" --network "$NET" --user postgres -e PGDATA=/var/lib/postgresql/data \
   -v "$VOLUME":/var/lib/postgresql/data -p "127.0.0.1:$PORT_STANDBY":5432 "$IMAGE" >/dev/null
 printf "waiting for standby"
 for _ in $(seq 1 60); do

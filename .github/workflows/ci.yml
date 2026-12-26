@@ -224,6 +224,31 @@ jobs:
           docker logs --tail 80 artio-keyring-pg-primary || true
           docker logs --tail 80 artio-keyring-pg-standby || true
 
+  # What is left of erased keys goes from the files and the log of a pair, and the evidence is
+  # true: looked at from outside, byte by byte. It promotes the standby at the end.
+  clean:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Erased keys leave Postgres ${{ matrix.postgres }} (make test-clean)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["17", "18"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+      # The daemon locks its keys in memory and refuses to start where it cannot.
+      - run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          make dr-up test-clean
+        env:
+          IMAGE: postgres:${{ matrix.postgres }}-alpine
+
   # The same daemon test with each cloud's KMS, simulated on the runner
   # (kms/kmstest/cloudfake). No cloud is asked, and none is proved by it.
   clouds:
@@ -287,7 +312,7 @@ jobs:
   # change was Markdown alone (code=false). Cancelled or failed always fails.
   ci-required:
     name: ci-required
-    needs: [changes, check, govulncheck, dr, clouds, cloud-switch]
+    needs: [changes, check, govulncheck, dr, clouds, cloud-switch, clean]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

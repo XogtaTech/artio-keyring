@@ -2,6 +2,27 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.8.0 (unreleased)
+
+### Added
+- **`artio-keyringd clean`: an erased key leaves Postgres's own files and log**, on both hosts of a
+  vault, and the erasure's record says when that was proved (`erasure_event.live_store_gone_at`).
+  Until now the wrapped key stayed there until something was written over it. ADR 0005 has how,
+  README what it needs. `artio_keyring_erasures_waiting` and `..._oldest_seconds` say what waits for
+  a run. A daemon with `-index` clears erased people from the file on disk at each run, also
+  when `-build-index` put a new one there. The schema has new tables: run `-migrate`.
+  It reads and writes the vault's tables as the login that owns them (`-owner-dsn-file`), and never as
+  Postgres's superuser. It looks after one standby. **The server has to be the vault's alone:** another
+  database, or somebody else's table, keeps erasures waiting, by name, until it is dropped.
+  **At the upgrade build each index file anew, or delete it**: one that no daemon opens is known to
+  nobody.
+
+### Changed
+- `-build-index` is refused at a standby's database: that the file exists has to be written down. Build
+  it with the primary's DSN; a daemon that serves the standby can use it.
+- A load with a retention class leaves a retained copy as it is when it has the person's present key,
+  and only moves its expiry. It used to make it anew each time.
+
 ## v1.7.1
 
 ### Fixed

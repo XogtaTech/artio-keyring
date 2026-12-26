@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/xogtatech/artio-keyring/core/shardidx"
+	"github.com/xogtatech/artio-keyring/keyvault/remains"
 )
 
 // BuildIndex writes the mapped resolve index from the database.
@@ -40,6 +41,35 @@ import (
 // mapped a half-written file would answer confidently about a subject whose
 // record was never flushed.
 func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err error) {
+	// The file has everybody's wrapped key, and a standby has no way to write down that it
+	// exists.
+	if s.Role() == RoleReadOnly {
+		return 0, fmt.Errorf("%w: build the index with the primary's DSN; a daemon that serves a standby can use the file", ErrReadOnly)
+	}
+	// Held to the end, on a session of its own: a file that is built from what the database had
+	// before an erasure, and gets its name after it, has the erased key. A run of artio-keyringd
+	// clean waits until none is being built.
+	lock, err := s.namedConn(ctx, "artio-keyringd -build-index")
+	if err != nil {
+		return 0, fmt.Errorf("pgstore: connecting: %w", err)
+	}
+	defer func() { _ = lock.Close(context.WithoutCancel(ctx)) }()
+	if _, err := lock.Exec(ctx, `SELECT pg_advisory_lock($1, 0)`, int32(remains.IndexBuildLock)); err != nil {
+		return 0, fmt.Errorf("pgstore: asking whether another index is being built: %w", err)
+	}
+	if err := removeUnfinished(path); err != nil {
+		return 0, err
+	}
+	// Before there is anything of it: no run says of an erased key that it is gone until a
+	// daemon has looked into this file, or an operator says that it is deleted.
+	name, err := remains.OwnName(path + ".name")
+	if err != nil {
+		return 0, err
+	}
+	if err := s.enterIndex(ctx, name, path); err != nil {
+		return 0, err
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
 		IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly,
 	})

@@ -92,8 +92,31 @@ and not to a key set. Open, for a later release:
 `ANALYZE` copied about a hundred whole wrapped keys of `subject` and of `retained_copy` into
 `pg_statistic`, where anyone who may read those tables sees them in `pg_stats`, and an erasure
 did not touch them. `-migrate` takes them out and sets the columns' target to 0, so that none
-come back. What the files under a live database keep of an erased key is another matter, and
-open: this is about what a query can read.
+come back. This is about what a query can read; the next part is about the files.
+
+## Since: what Postgres's files keep of an erased key
+
+`dek_ct = NULL` writes a new version of the row. The old one, with the wrapped key, stays in the
+table's file and in the write-ahead log, on both sides. A copy of the files has it:
+`pg_basebackup`, a snapshot or an image. `pg_dump` has not, as it reads rows.
+
+**A plain `VACUUM` does not take it out.** It frees the space in the page and does not overwrite
+it. Measured on PostgreSQL 17.12 with 100 erased keys, 75 to 95 were still complete in the
+table's file after it. `VACUUM FULL` writes the table anew and locks it for as long as that takes;
+while an older snapshot is open it copies erased keys as well. The log had all 100 after either.
+
+There are two ways to be rid of them:
+
+- **The usual one is a clean-up of the live store, each day** (`artio-keyringd clean`, ADR 0005). It
+  overwrites what is left in the pages, lets the old log go on both hosts, and says that the keys
+  are gone only after a search of the files has found none.
+- **A rotation of the operational KEK, with the old one destroyed everywhere,** makes every
+  remainder useless, in the files, the log and each copy made of them. Nobody has to rotate for
+  an erasure; it is what reaches copies that the clean-up cannot, such as old base backups. For a
+  retained copy that was purged the same holds of the restricted KEK.
+
+Where neither has been done yet, an erasure has destroyed the key for every query and every
+`pg_dump`, and not in the files under the database.
 
 ## Consequences
 
