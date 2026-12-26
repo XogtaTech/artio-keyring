@@ -41,8 +41,15 @@ Earlier releases are described on the GitHub releases page.
 - **`-build-index -when-it-pays`** can be called each night: it builds when a tenth of the people are not in the file or a tenth of its records are empty,
   and not while a clean-up is at work. A build reads the table in pieces, and holds no transaction
   open that a `VACUUM` or the clean-up would wait for.
+- A secret or the login of a KMS can be root's file of mode 0440 with the service's group, in a directory of root's: the
+  service reads it and cannot change it. Mode 0400 and the service's own goes on as before.
 
 ### Changed
+- **`key-set` given by root needs a key directory that is root's,** with the service's group (directories 0750,
+  files 0440), and says so where it is not. Artio's installer sees to it: `estate.sh install`. New sets get the same
+  owner and rights. An account that has the directory itself gives the commands as before.
+- `-index` and the settings of `clean` name the file itself, and no link to it.
+- `artio-keyring export-keygen` writes new files only: an earlier key stays, or nobody could open its exports.
 - `-build-index` is refused at a standby's database: that the file exists has to be written down. Build
   it with the primary's DSN; a daemon that serves the standby can use it.
 - A load with a retention class leaves a retained copy as it is when it has the person's present key,

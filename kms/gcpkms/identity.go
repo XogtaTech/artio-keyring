@@ -104,7 +104,7 @@ func newIdentity(client *http.Client, supplied, path string) (identity, error) {
 	id.file = f
 	switch f.Type {
 	case "service_account":
-		if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		if perm := fi.Mode().Perm(); !kms.Private(path, fi) {
 			return id, fmt.Errorf("%s: %s is mode %04o and holds a private key: make it a file of mode 0400, owned by the service user", name, path, perm)
 		}
 		block, _ := pem.Decode([]byte(f.PrivateKey))

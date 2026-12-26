@@ -243,9 +243,9 @@ func ReadFile(path string) ([]byte, error) {
 	}
 	// Windows has no meaningful mode bits; the check is for the hosts this
 	// runs on in production.
-	if perm := fi.Mode().Perm(); perm&0o077 != 0 && runtime.GOOS != "windows" {
+	if perm := fi.Mode().Perm(); !private(path, fi) && runtime.GOOS != "windows" {
 		return nil, fmt.Errorf("%w: %s is mode %04o; make it 0400 or 0600 and owned by "+
-			"the service user (Kubernetes: defaultMode 0400; Docker Compose secrets: "+
+			"the service user, or 0440 and owned by root with the service's group (Kubernetes: defaultMode 0400; Docker Compose secrets: "+
 			"mode 0400; systemd LoadCredential= already does this)", ErrPermissions, path, perm)
 	}
 	if fi.Size() > MaxFileBytes {

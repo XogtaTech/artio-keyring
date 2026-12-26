@@ -1,0 +1,213 @@
+package set
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+// A command that root gives works in directories that nobody but root can change. In one that the
+// vault's own account can write, that account could exchange any part of a path at any moment,
+// and no check of ours would hold for long. So it is refused there, and says what to do.
+
+// owner is who has a file.
+type owner struct{ uid, gid int }
+
+// ownerOf is a variable for the tests, in which nobody is root.
+var ownerOf = func(fi fs.FileInfo) owner {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return owner{int(st.Uid), int(st.Gid)}
+	}
+	return owner{-1, -1}
+}
+
+var asRoot = func() bool { return os.Geteuid() == 0 }
+
+// fixed is that nobody but root, or one of others, can change what a path leads to: neither the
+// directory itself nor one above it, on the way as it is written and as it is resolved.
+func fixed(path string, others ...int) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return err
+	}
+	for _, way := range []string{abs, real} {
+		for dir := way; ; dir = filepath.Dir(dir) {
+			fi, err := os.Lstat(dir)
+			if err != nil {
+				return err
+			}
+			if err := ofRoots(dir, fi, others...); err != nil {
+				return err
+			}
+			if dir == filepath.Dir(dir) {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func ofRoots(path string, fi fs.FileInfo, others ...int) error {
+	if uid := ownerOf(fi).uid; uid != 0 && !slices.Contains(others, uid) {
+		return fmt.Errorf("%s belongs to the account %d", path, uid)
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 { // which has no rights of its own
+		return nil
+	}
+	if perm := fi.Mode().Perm(); perm&0o022 != 0 && !(fi.IsDir() && fi.Mode()&fs.ModeSticky != 0) {
+		return fmt.Errorf("%s can be written by others (mode %04o)", path, perm)
+	}
+	return nil
+}
+
+var setName = regexp.MustCompile(`^set-[0-9a-f]{16}$`)
+
+// forRoot is whether root may work in a vault's key directory. The files of an identity other than its
+// settings are credentials, and may be the service's own: what they are called, and where they
+// lie, is still root's to say.
+func forRoot(base string) error {
+	if !asRoot() {
+		return nil
+	}
+	fi, err := os.Lstat(base)
+	if err == nil && !fi.IsDir() {
+		err = fmt.Errorf("%s is not a directory", base)
+	}
+	if err == nil {
+		err = fixed(base)
+	}
+	if err != nil {
+		return notForRoot(base, err)
+	}
+	err = filepath.WalkDir(base, func(path string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := e.Info()
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(base, path)
+		switch {
+		case fi.Mode()&fs.ModeSymlink != 0:
+			to, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			if (rel != link && rel != "."+link) || !setName.MatchString(to) {
+				return fmt.Errorf("%s is a link", path)
+			}
+			return nil
+		case !fi.IsDir() && !fi.Mode().IsRegular():
+			return fmt.Errorf("%s is not a file", path)
+		case !fi.IsDir() && isLogin(rel):
+			return nil
+		}
+		return ofRoots(path, fi)
+	})
+	if err != nil {
+		return notForRoot(base, err)
+	}
+	return nil
+}
+
+func notForRoot(base string, why error) error {
+	return fmt.Errorf("root does not work in a key directory that another account can change: %w. Give %s and all in it to root and to the service's group "+
+		"(directories 0750, files 0440), and see that no directory above it is the service's. Where Artio's installer set it up, estate.sh install does that", why, base)
+}
+
+// identityForRoot is whether root may use an identity: one that nobody else can change, and whose settings
+// name no file that the service could not read itself. group is the service's.
+func identityForRoot(dir string, group int) error {
+	if !asRoot() || dir == "" {
+		return nil
+	}
+	var others []int
+	if uid, err := strconv.Atoi(os.Getenv("SUDO_UID")); err == nil {
+		others = append(others, uid)
+	}
+	if err := fixed(dir, others...); err != nil {
+		return fmt.Errorf("root does not use an identity that another account can change: %w", err)
+	}
+	return filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
+		if err != nil || e.Name() != settingsFile {
+			return err
+		}
+		fi, err := e.Info()
+		if err != nil {
+			return err
+		}
+		if err := ofRoots(path, fi, others...); err != nil {
+			return fmt.Errorf("root does not use an identity that another account can change: %w", err)
+		}
+		s, err := readSettings(filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		for _, name := range slices.Sorted(maps.Keys(s)) {
+			if v := s[name]; filepath.IsAbs(v) && !strings.HasPrefix(filepath.Clean(v), filepath.Dir(path)+string(filepath.Separator)) {
+				if err := readableBy(v, group); err != nil {
+					return fmt.Errorf("%s in %s: %w. Put the file beside it, and name it with @", name, path, err)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// readableBy is whether a file outside an identity is one that the service may read.
+func readableBy(file string, group int) error {
+	fi, err := os.Stat(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // whoever reads it says so
+	} else if err != nil {
+		return err
+	}
+	perm := fi.Mode().Perm()
+	if fi.Mode().IsRegular() && (perm&0o004 != 0 || perm&0o040 != 0 && ownerOf(fi).gid == group) {
+		return nil
+	}
+	return fmt.Errorf("%s is not a file that the service may read", file)
+}
+
+// vet is all of that for one command.
+func vet(base string, identities ...string) error {
+	if !asRoot() {
+		return nil
+	}
+	if err := forRoot(base); err != nil {
+		return err
+	}
+	fi, err := os.Stat(base)
+	if err != nil {
+		return err
+	}
+	for _, side := range []string{"current", "previous"} {
+		if dir := filepath.Join(base, link, side, identityDir); exists(dir) {
+			identities = append(identities, dir)
+		}
+	}
+	for _, dir := range identities {
+		if err := identityForRoot(dir, ownerOf(fi).gid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}

@@ -108,6 +108,9 @@ const (
 // lock takes the base for one command. What a command read is then still so when it
 // writes; between two commands it is Activate that asks again.
 func lock(base string) (unlock func(), err error) {
+	if err := forRoot(base); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(filepath.Join(base, lockFile), os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- the vault's own key directory
 	if err != nil {
 		return nil, err
@@ -497,11 +500,23 @@ func copyTree(from, to string) error {
 		if err != nil {
 			return err
 		}
-		return writeFile(filepath.Join(to, rel), b)
+		if err := writeFile(filepath.Join(to, rel), b); err != nil || os.Geteuid() != 0 {
+			return err
+		}
+		// A login that was the service's own stays so: an older daemon takes no other.
+		was, err := root.Lstat(rel)
+		if err != nil {
+			return err
+		}
+		if who := ownerOf(was); who.uid > 0 && filepath.Base(rel) != settingsFile {
+			return os.Lchown(filepath.Join(to, rel), who.uid, who.gid)
+		}
+		return nil
 	})
 }
 
-// own gives a new directory to whoever has base: the service's user, when root works.
+// own gives a new directory to whoever has base, when root works: that is root itself (forRoot), and
+// the group that the service reads by, if base has its rights so.
 func own(base, dir string) error {
 	if os.Geteuid() != 0 {
 		return nil
@@ -514,9 +529,27 @@ func own(base, dir string) error {
 	if !ok {
 		return nil
 	}
-	return walk(dir, func(root *os.Root, rel string, _ fs.DirEntry) error {
-		return root.Lchown(rel, int(st.Uid), int(st.Gid))
+	return walk(dir, func(root *os.Root, rel string, e fs.DirEntry) error {
+		at, err := root.Lstat(rel)
+		if err != nil {
+			return err
+		}
+		if who := ownerOf(at); isLogin(rel) && who.uid > 0 && who.gid == int(st.Gid) {
+			return nil // the service's own, and as it was (copyTree)
+		}
+		if err := root.Lchown(rel, int(st.Uid), int(st.Gid)); err != nil || fi.Mode().Perm()&0o050 != 0o050 {
+			return err
+		}
+		if e.IsDir() {
+			return root.Chmod(rel, 0o750)
+		}
+		return root.Chmod(rel, 0o440)
 	})
+}
+
+// isLogin is whether a file of a set is a credential of an identity, by its path there.
+func isLogin(rel string) bool {
+	return slices.Contains(strings.Split(filepath.Dir(rel), string(filepath.Separator)), identityDir) && filepath.Base(rel) != settingsFile
 }
 
 // flip makes dir what the vault uses. This is the change; all before it is
