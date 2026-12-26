@@ -96,6 +96,9 @@ each such place is closed:
   need. If a column with keys has statistics again, that is pending as well.
 - **Any table that is not the vault's,** in its database or in Postgres's own, with materialized views and
   large objects: pending, by name. A key can be in a column of any type, so none is looked at.
+- **A lock on one of the vault's tables** that is not free within ten seconds: pending, with who has it. The
+  daemon's login can lock its own tables for as long as it likes. It can also hold a run up with
+  code of its own on them that sleeps; that is not bounded.
 - **Any other database of the server:** pending, by name. After a restore that is the one set aside.
 
 The way out is to drop it, and no word of an operator replaces that. Dropping a database removes its

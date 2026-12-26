@@ -11,7 +11,7 @@ cd "$(dirname "$0")/../.."
 PRIMARY=${PRIMARY:-artio-keyring-pg-primary} STANDBY=${STANDBY:-artio-keyring-pg-standby} PORT=${PORT:-5456} API=${API:-18093}
 NET=${NET:-artio-keyring-dr} IMAGE=${IMAGE:-postgres:17-alpine} OTHER=${OTHER:-${PRIMARY%-primary}-other} PORT_STANDBY=${PORT_STANDBY:-5457}
 DATA=/var/lib/postgresql/data CONF=/run/artio-keyring-clean/postgresql.conf
-ALL="hold simple purge load late second slots pinned index early rolledback forged alone pending cuts unnoted beside kek answers hostile failover restored"
+ALL="hold simple purge load late second slots pinned index early rolledback forged alone locked pending cuts unnoted beside kek answers hostile failover restored"
 PRIMARY_FIRST=$PRIMARY STANDBY_FIRST=$STANDBY KEK_VERSION=1
 W=$(mktemp -d); PID="" FIRST=""
 local_commit() { docker exec -e PGOPTIONS="-c synchronous_commit=local" "$PRIMARY" "$@" >/dev/null 2>&1 || true; }
@@ -316,6 +316,26 @@ case_alone() {
   docker exec -e PGOPTIONS="-c synchronous_commit=local" "$PRIMARY" psql -U postgres -qAtc "ALTER SYSTEM SET synchronous_standby_names = 'standby1'" -c "SELECT pg_reload_conf()" >/dev/null
   [ $((SECONDS - t)) -lt 45 ] || die "the standby's side waits for itself"; wait "$THERE" 2>/dev/null || true
   [ "$(q "SELECT count(*) FROM clean_answer WHERE run = (SELECT max(id) FROM clean_run)")" = 1 ] || die "it gave no answer: this shows nothing"; echo "   it answered and ended after $((SECONDS - t)) s, though no commit gets through on the primary"; }
+
+case_locked() { # the run says so, and soon; and no side keeps the settings for the log
+  say "the daemon's login locks a table and does not let go"
+  local t rc c; remember subject "$(some 235)"; erase 235; sees
+  free() { docker exec "$PRIMARY" psql -U postgres -qAtc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '$VAULT' AND application_name = 'psql'" >/dev/null; wait "$LOCKS" 2>/dev/null || true; }
+  { echo "BEGIN; LOCK TABLE clean_run; SELECT pg_sleep(120);" | v >"$W/lock.log" 2>&1 || true; } & LOCKS=$!
+  until [ "$(q "SELECT count(*) FROM pg_locks WHERE relation = 'clean_run'::regclass AND mode = 'AccessExclusiveLock' AND granted")" = 1 ]; do sleep 0.1; done
+  t=$SECONDS; rc=0; clean || rc=$?; [ $rc = 3 ] && why | grep -q "is locked, and was not free within 10s: AccessExclusiveLock of clean_run by pid .*$VAULT" || die "locked from the beginning: exit $rc, $(why)"
+  [ $((SECONDS - t)) -lt 45 ] || die "it took $((SECONDS - t)) s"; echo "   pending after $((SECONDS - t)) s: $(why | cut -c1-150)"; free; waits 235
+  # In the middle, just when the settings are there. The standby can read the table, and is not told that the run is over.
+  printf '%s\n' 'BEGIN;' "\\! until [ -e $CONF ]; do :; done" 'LOCK TABLE clean_run IN SHARE ROW EXCLUSIVE MODE;' 'SELECT pg_sleep(120);' >"$W/lock.sql"; docker cp -q "$W/lock.sql" "$PRIMARY:/tmp/lock.sql"
+  docker exec -u root -e PGPASSWORD=vault "$PRIMARY" psql "host=$PRIMARY user=$VAULT dbname=$DB" -qAtX -f /tmp/lock.sql >"$W/lock.log" 2>&1 & LOCKS=$!
+  sleep 1; begin; t=$SECONDS; rc=0; wait "$HERE" || rc=$?
+  [ $rc = 3 ] && why | grep -q "is locked, and was not free within 10s: ShareRowExclusiveLock of clean_run" || die "locked in the middle: exit $rc, $(why)"
+  grep -q '"msg":"every index file' "$W/primary.log" || die "it was not at the log: this shows nothing"
+  for c in "$PRIMARY" "$STANDBY"; do until docker exec "$c" test ! -e $CONF; do [ $((SECONDS - t)) -lt 60 ] || die "$c keeps the settings for the log"; sleep 0.5; done; done
+  grep -q "nobody is at work on the primary's host any more" "$W/standby.log" || die "the standby never had the settings: this shows nothing"
+  echo "   pending, and both sides without the settings, after $((SECONDS - t)) s: $(why | cut -c1-150)"; free; waits 235
+  # The standby's side is still there, for the next run.
+  side "$PRIMARY" >"$W/primary.log" 2>&1 & HERE=$!; ended || die "the lock is gone: $(why)"; clear_of "the lock is gone"; gone "after a lock"; }
 
 case_pending() {
   say "what keeps it pending"

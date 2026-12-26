@@ -136,6 +136,20 @@ Nothing else is changed, and nothing deleted. A trigger holds everybody to that,
 too, which the installer logs in as. Whoever may drop the trigger can still get around it: it keeps a
 mistake out, and not the owner.
 
+**The times are the database's own,** whatever is given for them. A date is refused that is before the
+dump began, or before an erasure or purge that the row names. That happens when a clock was ahead at
+the erasure and is right again, and it lasts until the clock has passed that time: an hour for one that was
+an hour ahead. The error names the erasure and its time. A later row can be dated meanwhile, and says the same
+for everybody else. The answer for that one person says that there is no date yet, until there is one
+that is not before the erasure. If the time of an erasure is years ahead, it says so for years. The key is gone from
+the dumps all the same: that is decided by the numbers.
+
+**Two runs at once** come one after the other, and the second is refused what the first one named. So the
+row is written in a transaction of its own, with Postgres's usual isolation, READ COMMITTED.
+
+**Whoever writes the rows** commits each one to the standby too before its dump begins, so that a failover
+does not have the number used again, and makes the dump on the primary.
+
 ### After a restore from a dump
 
 The table comes back as it was when that dump, say number 50, began: with the rows up to 50 and the dates

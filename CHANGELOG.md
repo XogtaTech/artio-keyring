@@ -20,6 +20,9 @@ Earlier releases are described on the GitHub releases page.
   them. The answer to `POST /v1/erase` says under `live_store` and `dumps` since when the key is gone, when a
   person is erased once more, and that there is no date where there is none. ADR 0002 has what holds
   after a restore.
+- `erasure_event.key_destroyed` says whether an erasure destroyed a key, one that had no `key_id` too.
+- `clean` waits ten seconds for a lock, and then ends as pending and says who has it. On the standby's host
+  it takes the settings for the log back when nobody is at work on the primary's any more.
 
 ### Changed
 - `-build-index` is refused at a standby's database: that the file exists has to be written down. Build

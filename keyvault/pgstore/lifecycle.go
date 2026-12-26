@@ -237,6 +237,11 @@ type Attestation struct {
 // Each of them has to have a date, and the latest counts. A dump is without a key from the first
 // one on that names its erasure: so the key is gone when none is kept that is older than that
 // one, or than any after it.
+//
+// No date is before the erasure. That one is by the daemon's clock and the others by the
+// database's. A clean-up that is proved came after it, so the later of the two is said; a dump
+// counts when its date is not before it. An erasure that does not say whether it destroyed a key,
+// as a release up to v1.7.1 wrote it, is taken for one that did.
 func goneSince(ctx context.Context, tx pgx.Tx, att *Attestation, destroyed bool) error {
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM vault_dump)`).Scan(&att.DumpsRecorded); err != nil {
 		return fmt.Errorf("pgstore: looking for a record of dumps: %w", err)
@@ -246,9 +251,9 @@ func goneSince(ctx context.Context, tx pgx.Tx, att *Attestation, destroyed bool)
 	}
 	if err := tx.QueryRow(ctx, `
 		SELECT CASE WHEN bool_and(live IS NOT NULL) THEN max(live) END, CASE WHEN bool_and(dumps IS NOT NULL) THEN max(dumps) END FROM (
-		       SELECT live_store_gone_at AS live, (SELECT min(older_gone_at) FROM vault_dump
-		              WHERE number >= (SELECT number FROM vault_dump WHERE e.id = ANY (erasures))) AS dumps
-		         FROM erasure_event e WHERE canonical_id = ANY ($1) AND keys_destroyed <> '{}') x`, att.Identities).Scan(&att.LiveStoreGoneAt, &att.DumpsGoneAt); err != nil {
+		       SELECT CASE WHEN live_store_gone_at IS NOT NULL THEN greatest(live_store_gone_at, erased_at) END AS live, (SELECT min(older_gone_at) FROM vault_dump
+		              WHERE number >= (SELECT min(number) FROM vault_dump WHERE e.id = ANY (erasures)) AND older_gone_at >= e.erased_at) AS dumps
+		         FROM erasure_event e WHERE canonical_id = ANY ($1) AND key_destroyed IS NOT FALSE) x`, att.Identities).Scan(&att.LiveStoreGoneAt, &att.DumpsGoneAt); err != nil {
 		return fmt.Errorf("pgstore: reading since when a key is gone: %w", err)
 	}
 	return nil
@@ -475,10 +480,10 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO erasure_event
 			(subject_id, canonical_id, reason, identities, datasets, keys_destroyed,
-			 retained_until, erased_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			 retained_until, erased_at, key_destroyed)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 		subject, canonical, reason, att.Identities, att.Datasets, att.KeysDestroyed,
-		retainedUntil(retained), now,
+		retainedUntil(retained), now, len(dropped) > 0,
 	); err != nil {
 		return nil, fmt.Errorf("pgstore: recording attestation: %w", err)
 	}

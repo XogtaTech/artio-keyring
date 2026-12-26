@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The vault's tables belong to the daemon's login, and so does all that can be put on them: a
@@ -21,6 +24,33 @@ import (
 //
 // What db brings back is that login's word. It goes to super as a parameter, and to no file.
 
+// lockWait is how long a session waits for a lock. The daemon's login can lock its tables for as
+// long as it likes, and a run that waits would say nothing, perhaps with the log let go.
+const lockWait = 10 * time.Second
+
+func waitsForLocks(c *pgx.ConnConfig) {
+	c.RuntimeParams["lock_timeout"] = strconv.FormatInt(lockWait.Milliseconds(), 10)
+}
+
+// locked makes a lock that did not come a reason to be pending, and says who has it.
+func (s *side) locked(ctx context.Context, err error) error {
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "55P03" {
+		return err
+	}
+	ctx, done := context.WithTimeout(context.WithoutCancel(ctx), lockWait)
+	defer done()
+	var who string
+	if e := s.super.QueryRow(ctx, `
+		SELECT coalesce(string_agg(DISTINCT format('%s of %s by pid %s (%s) since %s', l.mode, c.relname, l.pid, coalesce(a.usename, 'nobody'), a.xact_start), '; '), 'nobody any more')
+		  FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+		 WHERE l.granted AND l.database = $1 AND n.nspname = $2 AND l.mode IN ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')`,
+		s.database, s.schema).Scan(&who); e != nil {
+		who = "it could not be seen by whom: " + e.Error()
+	}
+	return pending("a table of the vault is locked, and was not free within %s: %s", lockWait, who)
+}
+
 // connectSuper is a session of the superuser.
 func connectSuper(ctx context.Context, dsn, database string) (*pgx.Conn, error) {
 	c, err := pgx.ParseConfig(dsn)
@@ -31,6 +61,7 @@ func connectSuper(ctx context.Context, dsn, database string) (*pgx.Conn, error) 
 		c.Database = database
 	}
 	c.RuntimeParams["search_path"] = "pg_catalog, pg_temp"
+	waitsForLocks(c)
 	db, err := pgx.ConnectConfig(ctx, c)
 	if err != nil {
 		return nil, fmt.Errorf("remains: this host's database, as its superuser: %w", err)
@@ -45,6 +76,7 @@ func connectOwner(ctx context.Context, super *pgx.Conn, dsn string) (db *pgx.Con
 	if err != nil {
 		return nil, "", errors.New("remains: the DSN of the vault's login cannot be read") // which it would quote
 	}
+	waitsForLocks(c)
 	if db, err = pgx.ConnectConfig(ctx, c); err != nil {
 		return nil, "", fmt.Errorf("remains: this host's database, as the vault's login: %w", err)
 	}

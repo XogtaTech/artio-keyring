@@ -2,6 +2,7 @@ package pgstore
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func TestTheRecordOfADumpIsEvidence(t *testing.T) {
 		}
 	}
 	do(t, pool, `INSERT INTO purge_event (subject_id, class, expired_at, reason) VALUES ('x', 'aml', now(), 'expired')`)
-	do(t, pool, `INSERT INTO vault_dump (number, begun_at, erasures, purges) VALUES (7, now(), '{1,2}', '{1}')`)
+	do(t, pool, `INSERT INTO vault_dump (number, begun_at, erasures, purges) VALUES (7, '2100-01-01Z', '{1,2}', '{1}')`)
 	for _, c := range [][2]string{
 		{"does not come after", `INSERT INTO vault_dump VALUES (7, now(), '{}', '{}')`},
 		{"does not come after", `INSERT INTO vault_dump VALUES (6, now(), '{3}', '{}')`},
@@ -51,11 +52,60 @@ func TestTheRecordOfADumpIsEvidence(t *testing.T) {
 	} {
 		refused(t, pool, c[0], c[1])
 	}
-	do(t, pool, `UPDATE vault_dump SET older_gone_at = now() WHERE number <= 7 AND older_gone_at IS NULL`)
+	// The times are the database's own, whatever is given, and none is before what the row names.
+	recent := func(what, q string) {
+		t.Helper()
+		var ok bool
+		if err := pool.QueryRow(ctx, q).Scan(&ok); err != nil || !ok {
+			t.Errorf("%s is not the database's own time (%v)", what, err)
+		}
+	}
+	recent("the beginning", `SELECT begun_at BETWEEN now() - interval '1 minute' AND now() FROM vault_dump WHERE number = 7`)
+	for _, c := range [][3]string{
+		{"erasure 1 was made", `UPDATE erasure_event SET erased_at = now() + interval '1 hour' WHERE id = 1`, `UPDATE erasure_event SET erased_at = now() WHERE id = 1`},
+		{"purge 1 was made", `UPDATE purge_event SET purged_at = now() + interval '1 hour'`, `UPDATE purge_event SET purged_at = now()`},
+	} {
+		do(t, pool, c[1])
+		refused(t, pool, c[0], `UPDATE vault_dump SET older_gone_at = '2100-01-01Z' WHERE number = 7`)
+		do(t, pool, c[2])
+	}
+	do(t, pool, `UPDATE vault_dump SET older_gone_at = '2020-01-01Z' WHERE number <= 7 AND older_gone_at IS NULL`)
+	recent("the date", `SELECT older_gone_at BETWEEN begun_at AND now() FROM vault_dump WHERE number = 7`)
 	refused(t, pool, "and that once", `UPDATE vault_dump SET older_gone_at = now() + interval '1 day'`)
 	refused(t, pool, "and that once", `UPDATE vault_dump SET older_gone_at = NULL`)
-	do(t, pool, `INSERT INTO vault_dump (number, begun_at, erasures, purges) VALUES (9, now() - interval '1 year', '{3}', '{}')`) // a clock can jump
-	if err := Migrate(ctx, pool, quietly); err != nil {                                                                           // and over an upgrade
+	do(t, pool, `ALTER TABLE vault_dump DISABLE TRIGGER USER`)
+	do(t, pool, `INSERT INTO vault_dump VALUES (8, now() + interval '1 hour', '{}', '{}')`) // the clock was ahead
+	do(t, pool, `ALTER TABLE vault_dump ENABLE TRIGGER USER`)
+	refused(t, pool, "before the dump began", `UPDATE vault_dump SET older_gone_at = now() WHERE number = 8`)
+
+	// Two at once: the second waits, and sees what the first one named.
+	refused(t, pool, "READ COMMITTED", `BEGIN ISOLATION LEVEL REPEATABLE READ; INSERT INTO vault_dump VALUES (9, now(), '{3}', '{}')`)
+	first, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.Rollback(ctx) }()
+	if _, err := first.Exec(ctx, `INSERT INTO vault_dump VALUES (9, now(), '{3}', '{}')`); err != nil {
+		t.Fatal(err)
+	}
+	second := make(chan error, 1)
+	go func() {
+		_, err := pool.Exec(ctx, `INSERT INTO vault_dump VALUES (10, now(), '{3}', '{}')`)
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		t.Errorf("the second did not wait: %v", err)
+		_ = first.Rollback(ctx)
+	case <-time.After(300 * time.Millisecond):
+		if err := first.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-second; err == nil || !strings.Contains(err.Error(), "an earlier one was without") {
+			t.Errorf("two at once named the same erasure: %v", err)
+		}
+	}
+	if err := Migrate(ctx, pool, quietly); err != nil { // and over an upgrade
 		t.Fatal(err)
 	}
 	refused(t, pool, "is not deleted", `DELETE FROM vault_dump WHERE number = 9`)
@@ -86,28 +136,61 @@ func TestSinceWhenAKeyIsGone(t *testing.T) {
 				id, day(att.LiveStoreGoneAt), day(att.DumpsGoneAt), att.DumpsRecorded, live, dumps, recorded)
 		}
 	}
+	dated := func(number int, day string) { // as the trigger does it, on that day
+		t.Helper()
+		do(t, pool, `ALTER TABLE vault_dump DISABLE TRIGGER USER`)
+		do(t, pool, fmt.Sprintf(`UPDATE vault_dump SET older_gone_at = '%sZ' WHERE number = %d`, day, number))
+		do(t, pool, `ALTER TABLE vault_dump ENABLE TRIGGER USER`)
+	}
 	again("a:1", "", "", false) // the first time: it destroys the key
 	again("a:1", "", "", false)
+	do(t, pool, `UPDATE erasure_event SET erased_at = '2026-01-01Z'`)
 	do(t, pool, `UPDATE erasure_event SET live_store_gone_at = '2026-01-02Z' WHERE id = 1`)
 	again("a:1", "2026-01-02", "", false)
 	do(t, pool, `INSERT INTO vault_dump (number, begun_at, erasures, purges) VALUES (4, now(), '{}', '{}'), (5, now(), '{1,2,3}', '{}'), (6, now(), '{}', '{}')`)
 	again("a:1", "2026-01-02", "", true)
-	do(t, pool, `UPDATE vault_dump SET older_gone_at = '2026-01-20Z' WHERE number = 4`) // its dumps are older than the key's erasure
+	dated(4, "2026-01-20") // its dumps are older than the key's erasure
 	again("a:1", "2026-01-02", "", true)
-	do(t, pool, `UPDATE vault_dump SET older_gone_at = '2026-02-03Z' WHERE number = 6`) // the fifth failed
+	dated(6, "2026-02-03") // the fifth failed
 	again("a:1", "2026-01-02", "2026-02-03", true)
+	// The clock was ahead at the erasure: no date is before it, and the first one after it counts.
+	do(t, pool, `UPDATE erasure_event SET erased_at = '2026-02-10Z' WHERE id = 1`)
+	again("a:1", "2026-02-10", "", true)
+	do(t, pool, `INSERT INTO vault_dump VALUES (7, now(), '{}', '{}')`)
+	dated(7, "2026-02-11")
+	again("a:1", "2026-02-10", "2026-02-11", true)
+	do(t, pool, `UPDATE erasure_event SET erased_at = '2026-01-01Z' WHERE id = 1`)
+	// Two rows with the same erasure, however they came to be there: the first is the one.
+	do(t, pool, `ALTER TABLE vault_dump DISABLE TRIGGER USER`)
+	do(t, pool, `INSERT INTO vault_dump VALUES (8, now(), '{1}', '{}')`)
+	again("a:1", "2026-01-02", "2026-02-03", true)
+	do(t, pool, `DELETE FROM vault_dump WHERE number = 8`)
+	do(t, pool, `ALTER TABLE vault_dump ENABLE TRIGGER USER`)
 	// Another person, and one who was erased after the last dump.
 	again("b:2", "", "", true)
-	do(t, pool, `UPDATE erasure_event SET live_store_gone_at = '2026-01-02Z' WHERE live_store_gone_at IS NULL`)
+	do(t, pool, `UPDATE erasure_event SET erased_at = '2026-01-01Z', live_store_gone_at = '2026-01-02Z' WHERE live_store_gone_at IS NULL`)
 	again("b:2", "2026-01-02", "", true)
 
-	// A person whose keys went in two erasures: it is gone when both have a date.
-	do(t, pool, `INSERT INTO erasure_event (subject_id, canonical_id, reason, identities, datasets, keys_destroyed) VALUES ('a:1', 'a:1', 'DSR', '{a:1}', '{}', '{dek-2}')`)
+	// A person whose keys went in two erasures: it is gone when both have a date. Also when the
+	// second key had no key_id, or when a release wrote it that did not say whether there was one.
+	do(t, pool, `ALTER TABLE subject DISABLE TRIGGER subject_no_resurrection_trg`)
+	again("a:1", "2026-01-02", "2026-02-03", true)
+	do(t, pool, `UPDATE subject SET shredded_at = NULL WHERE subject_id = 'a:1'`)
+	if _, err := s.Keys(ctx, "d", []string{"a:1"}); err != nil {
+		t.Fatal(err)
+	}
+	do(t, pool, `UPDATE subject SET key_id = NULL WHERE subject_id = 'a:1'`)
+	again("a:1", "", "", true)
+	var named, destroyed bool
+	if err := pool.QueryRow(ctx, `SELECT keys_destroyed <> '{}', key_destroyed FROM erasure_event ORDER BY id DESC LIMIT 1`).Scan(&named, &destroyed); err != nil || named || !destroyed {
+		t.Errorf("a key without a key_id: named %v, recorded as destroyed %v, %v", named, destroyed, err)
+	}
+	again("a:1", "", "", true)
+	do(t, pool, `UPDATE erasure_event SET key_destroyed = NULL WHERE key_destroyed AND keys_destroyed = '{}'`)
 	again("a:1", "", "", true)
 
 	// The person comes back with a dump from before the erasure, which has the record up to then,
 	// and is erased again. That key is in the live store and in that dump, whatever was said before.
-	do(t, pool, `ALTER TABLE subject DISABLE TRIGGER subject_no_resurrection_trg`)
 	do(t, pool, `UPDATE subject SET shredded_at = NULL WHERE subject_id = 'a:1'`)
 	do(t, pool, `DELETE FROM erasure_event WHERE canonical_id = 'a:1'`)
 	if _, err := s.Keys(ctx, "d", []string{"a:1"}); err != nil {
