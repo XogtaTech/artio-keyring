@@ -104,9 +104,19 @@ func Run(ctx context.Context, log *slog.Logger, o Options) error {
 		}
 	}
 	if standby {
-		return s.answer(ctx)
+		err = s.answer(ctx)
+	} else {
+		err = s.lead(ctx, hold)
 	}
-	return s.lead(ctx, hold)
+	var said *Pending
+	if errors.As(err, &said) {
+		return err
+	}
+	// Before a run has begun, or after its end.
+	if err = s.locked(ctx, err); errors.As(err, &said) {
+		log.Warn("run ended", "outcome", "pending", "why", said.Why)
+	}
+	return err
 }
 
 type run struct {
@@ -162,6 +172,7 @@ func (s *side) lead(ctx context.Context, hold *pgx.Conn) (err error) {
 			err = errors.Join(err, s.conf.unset(end))
 		}
 		if err != nil {
+			err = s.locked(ctx, err)
 			why := err.Error()
 			var p *Pending
 			if errors.As(err, &p) {

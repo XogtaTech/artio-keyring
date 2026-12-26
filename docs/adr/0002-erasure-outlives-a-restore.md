@@ -118,6 +118,60 @@ There are two ways to be rid of them:
 Where neither has been done yet, an erasure has destroyed the key for every query and every
 `pg_dump`, and not in the files under the database.
 
+## Since: the dumps, and two dates
+
+A `pg_dump` from before an erasure has the wrapped key. Artio's installer makes one each night and keeps
+the newest 30. `vault_dump` has a row for each: its number, and by name the erasures and purges that it is
+the first dump without. When no place that keeps dumps has one with a lower number any more, the row gets
+its date, `older_gone_at`. So a person's key is gone from the dumps on the first such date from that
+row on; a later one will do, as it says more.
+
+An erasure then has two dates: gone from the live store (ADR 0005), and gone from the dumps that Artio
+keeps. The answer to `POST /v1/erase` has both, when the person is erased once more. Without a date it
+says that there is none. Copies that others made are in neither.
+
+**The rows are evidence.** A row is written before its dump begins, with no date. It comes after every
+number there is, names what there is, and nothing that an earlier one named. Its date is written once.
+Nothing else is changed, and nothing deleted. A trigger holds everybody to that, the owner of the table
+too, which the installer logs in as. Whoever may drop the trigger can still get around it: it keeps a
+mistake out, and not the owner.
+
+**The times are the database's own,** whatever is given for them. A date is refused that is before the
+dump began, or before an erasure or purge that the row names. That happens when a clock was ahead at
+the erasure and is right again, and it lasts until the clock has passed that time: an hour for one that was
+an hour ahead. The error names the erasure and its time. A later row can be dated meanwhile, and says the same
+for everybody else. The answer for that one person says that there is no date yet, until there is one
+that is not before the erasure. If the time of an erasure is years ahead, it says so for years. The key is gone from
+the dumps all the same: that is decided by the numbers.
+
+**Two runs at once** come one after the other, and the second is refused what the first one named. So the
+row is written in a transaction of its own, with Postgres's usual isolation, READ COMMITTED.
+
+**Whoever writes the rows** commits each one to the standby too before its dump begins, so that a failover
+does not have the number used again, and makes the dump on the primary.
+
+### After a restore from a dump
+
+The table comes back as it was when that dump, say number 50, began: with the rows up to 50 and the dates
+until then.
+
+- **The dates that came along stay true.** They speak of dumps with lower numbers than theirs, and those
+  are gone.
+- **A date that was written after dump 50 is missing.** It is written again, and later than it was. That
+  is the safe side.
+- **People who were erased after dump 50 are there again, with their key,** in the live store and in dump 50.
+  Their erasure did not come along, and so no date of it either. What they were told before, that the
+  key is gone from the live store, is not true any more from the restore on. They have to be erased
+  again; whoever restores needs the list of them from elsewhere.
+- **Erased again, they have a new erasure without a date.** Its first date can only come after a clean-up of
+  the new servers, and after every dump older than the first one without it is gone, dump 50 among them.
+  No date from before the restore is taken for it.
+- **The numbers go on above every dump that is kept anywhere,** and not above 50: dumps 51 to 60 are of the
+  time before, and a second 51 could not be told from the first. The table cannot see those, so
+  whoever writes it has to.
+- **The dump that was restored may be kept longer elsewhere,** by whoever brought it. Such a copy is no dump
+  that Artio keeps, and no date speaks of it.
+
 ## Consequences
 
 Erasure durability is a property of key lifetime, not of database retention,

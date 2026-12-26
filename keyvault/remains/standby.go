@@ -103,14 +103,29 @@ func (s *side) answer(ctx context.Context) error {
 			return errors.New("remains: no run is at work on the primary's host")
 		}
 		if i%100 == 99 {
-			if err := primary.Ping(ctx); err != nil {
-				return fmt.Errorf("remains: the primary's database: %w", err)
+			if err := s.abandoned(ctx, primary); err != nil {
+				return err
 			}
 		}
 		if err := pause(ctx, pollEvery); err != nil {
 			return err
 		}
 	}
+}
+
+// abandoned takes the settings for the log back when the other host's program is gone: it was
+// killed, or could not write that its run is over. The next run sets them again.
+func (s *side) abandoned(ctx context.Context, primary *pgx.Conn) error {
+	var there bool
+	if err := primary.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks l, (SELECT hashtextextended('artio-keyringd -migrate ' || $1, 0)) k(k)
+		WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.classid::bigint = (k >> 32) & 4294967295 AND l.objid::bigint = k & 4294967295)`, s.schema).Scan(&there); err != nil {
+		return fmt.Errorf("remains: the primary's database: %w", err)
+	}
+	if there || !s.conf.left() {
+		return nil
+	}
+	s.log.Warn("nobody is at work on the primary's host any more; the settings for the log are taken back")
+	return s.conf.unset(ctx)
 }
 
 // late is that the run was over before this side came, and that nothing waits for another: where
@@ -141,6 +156,7 @@ func (s *side) primary(ctx context.Context) (*pgx.Conn, error) {
 	// An answer waits for no standby: that is this side, and in a failover it is the primary by
 	// now. It comes back with the log, or the run is over.
 	c.RuntimeParams["synchronous_commit"] = "local"
+	waitsForLocks(c)
 	conn, err := pgx.ConnectConfig(ctx, c)
 	if err != nil {
 		return nil, fmt.Errorf("remains: the primary's database, to answer: %w", err)
@@ -151,6 +167,7 @@ func (s *side) primary(ctx context.Context) (*pgx.Conn, error) {
 // tell does what a step asks and answers it.
 func (s *side) tell(ctx context.Context, primary *pgx.Conn, run int64, step int, what string, arg []byte, place string) error {
 	say, err := s.step(ctx, run, what, arg)
+	err = s.locked(ctx, err)
 	var p *Pending
 	if errors.As(err, &p) {
 		say = Findings{Why: p.Why}
