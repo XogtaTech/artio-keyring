@@ -89,12 +89,25 @@ func TestPeopleForWhomThereIsNoRoom(t *testing.T) {
 				return memory{8 << 30, 0, 1 << 30}
 			}
 		},
+		"it runs out for a moment": func(r *Store) {
+			looks := 0
+			r.index.room.memory = func() memory {
+				if looks++; looks == 2 {
+					r.index.room.looked.Store(0) // as if a second went by
+					return memory{8 << 30, 0, 1 << 30}
+				}
+				return memory{8 << 30, 6 << 30, 1 << 30}
+			}
+		},
 		"a number": func(r *Store) { r.LimitIndexMemory(100) },
 	} {
 		r := secondStore(t, s)
 		limit(r)
 		if err := r.LoadIndex(ctx); err != nil {
 			t.Fatal(err)
+		}
+		if keys, _ := r.IndexHeld(); keys != r.IndexPeople().Memory {
+			t.Errorf("%s: %d keys are held, and %d people are said to be", name, keys, r.IndexPeople().Memory)
 		}
 		p := r.IndexPeople()
 		if p.Memory+p.Database != 8999 || p.Database < 4000 || p.Warning() == "" || p.OutsidePercent() != 100 {

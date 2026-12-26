@@ -362,9 +362,10 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	held, at, short := 0, 0, false
 	room := func() bool {
 		at++
-		has := ix.room.has(held, at%4096 == 1)
-		short = short || !has
-		return has
+		// Once short, it stays so: a collection makes room for a moment, and names without their keys
+		// save no query.
+		short = short || !ix.room.has(held, at%4096 == 1)
+		return !short
 	}
 	var id, dataset, canon string
 	var keyID *string
