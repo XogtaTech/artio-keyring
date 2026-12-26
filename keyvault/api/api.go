@@ -525,14 +525,8 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request) {
 			"The replication gate was skipped, so the erasure is durable on the "+
 				"primary only. After a failover to a standby that missed it, the key exists "+
 				"again: erase the subject again there."),
-		"live_store": map[string]any{
-			"state": "pending",
-			"note": "No query and no pg_dump finds the wrapped key any more. What is left of it in " +
-				"the database's own files and log, on both hosts, is overwritten by the next run of " +
-				"artio-keyringd clean, which records when it was proved to be gone. A retained copy stays until it is purged. " +
-				"Which servers or files an operator said are no more, as the proof will rely on it, is under operators_word.",
-			"operators_word": att.OperatorsWord,
-		},
+		"live_store": liveStoreJSON(att),
+		"dumps":      dumpsJSON(att),
 		"retained":   retainedJSON(att.Retained),
 		"compliance": complianceJSON(att.Compliance),
 	})
@@ -545,6 +539,39 @@ func replicationJSON(confirmed bool, skipped string) map[string]any {
 	out := map[string]any{"confirmed_on_standby": confirmed}
 	if !confirmed {
 		out["note"] = skipped
+	}
+	return out
+}
+
+// liveStoreJSON is since when the key is gone from the database's own files and log.
+func liveStoreJSON(att *pgstore.Attestation) map[string]any {
+	out := map[string]any{"state": "pending", "gone_at": nil, "operators_word": att.OperatorsWord,
+		"note": "No query and no pg_dump finds the wrapped key any more. What is left of it in " +
+			"the database's own files and log, on both hosts, is overwritten by the next run of " +
+			"artio-keyringd clean, which records when it was proved to be gone. There is no such date yet. " +
+			"A retained copy stays until it is purged. " +
+			"Which servers or files an operator said are no more, as the proof will rely on it, is under operators_word."}
+	if att.LiveStoreGoneAt != nil {
+		out["state"], out["gone_at"] = "gone", att.LiveStoreGoneAt.UTC().Format(time.RFC3339)
+		out["note"] = "The wrapped key was proved to be gone from the database's own files and log, on both hosts. " +
+			"A retained copy stays until it is purged."
+	}
+	return out
+}
+
+// dumpsJSON is since when the key is in no dump that Artio keeps. Without a date it says that
+// there is none, and never that it is complete.
+func dumpsJSON(att *pgstore.Attestation) map[string]any {
+	out := map[string]any{"state": "pending", "gone_at": nil,
+		"note": "Dumps from before the erasure have the wrapped key. There is no date yet on which none of them was kept any more."}
+	switch {
+	case att.DumpsGoneAt != nil:
+		out["state"], out["gone_at"] = "gone", att.DumpsGoneAt.UTC().Format(time.RFC3339)
+		out["note"] = "No dump that Artio keeps has the wrapped key any more. A retained copy is in them until it is purged, " +
+			"and for as long as dumps from before that are kept. Copies that others made are not covered."
+	case !att.DumpsRecorded:
+		out["state"] = "unknown"
+		out["note"] = "This vault has no record of dumps. Any that was made before the erasure, by whomever, has the wrapped key."
 	}
 	return out
 }

@@ -1,0 +1,33 @@
+package api
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
+)
+
+// The answer to an erasure has both dates once there are any. Without one it says that there is
+// none, and never that it is done.
+func TestAnErasureSaysSinceWhenTheKeyIsGone(t *testing.T) {
+	at := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	for name, c := range map[string]struct {
+		att   pgstore.Attestation
+		f     func(*pgstore.Attestation) map[string]any
+		state string
+		at    any
+		says  string
+	}{
+		"live store, no date":       {pgstore.Attestation{}, liveStoreJSON, "pending", nil, "There is no such date yet"},
+		"live store":                {pgstore.Attestation{LiveStoreGoneAt: &at}, liveStoreJSON, "gone", "2026-02-03T04:05:06Z", "was proved to be gone"},
+		"dumps, no date":            {pgstore.Attestation{DumpsRecorded: true}, dumpsJSON, "pending", nil, "There is no date yet"},
+		"dumps":                     {pgstore.Attestation{DumpsRecorded: true, DumpsGoneAt: &at}, dumpsJSON, "gone", "2026-02-03T04:05:06Z", "Copies that others made are not covered"},
+		"dumps that nobody records": {pgstore.Attestation{LiveStoreGoneAt: &at}, dumpsJSON, "unknown", nil, "no record of dumps"},
+	} {
+		got := c.f(&c.att)
+		if got["state"] != c.state || got["gone_at"] != c.at || !strings.Contains(got["note"].(string), c.says) {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}

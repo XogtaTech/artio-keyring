@@ -224,6 +224,34 @@ type Attestation struct {
 	// OperatorsWord is which places an operator said are no more, as JSON: the proof that this
 	// key is gone will rely on it.
 	OperatorsWord json.RawMessage
+
+	// LiveStoreGoneAt and DumpsGoneAt are when this person's key was proved to be gone from the
+	// live store, and from the dumps that Artio keeps. Nil while there is no such proof, as for
+	// every key that this erasure destroyed itself: the dates come after it, and whoever erases
+	// the person once more is told. DumpsRecorded is that this vault has a record of dumps at all.
+	LiveStoreGoneAt, DumpsGoneAt *time.Time
+	DumpsRecorded                bool
+}
+
+// goneSince fills in the dates of an erasure that destroyed nothing any more, from those that did.
+// Each of them has to have a date, and the latest counts. A dump is without a key from the first
+// one on that names its erasure: so the key is gone when none is kept that is older than that
+// one, or than any after it.
+func goneSince(ctx context.Context, tx pgx.Tx, att *Attestation, destroyed bool) error {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM vault_dump)`).Scan(&att.DumpsRecorded); err != nil {
+		return fmt.Errorf("pgstore: looking for a record of dumps: %w", err)
+	}
+	if destroyed {
+		return nil
+	}
+	if err := tx.QueryRow(ctx, `
+		SELECT CASE WHEN bool_and(live IS NOT NULL) THEN max(live) END, CASE WHEN bool_and(dumps IS NOT NULL) THEN max(dumps) END FROM (
+		       SELECT live_store_gone_at AS live, (SELECT min(older_gone_at) FROM vault_dump
+		              WHERE number >= (SELECT number FROM vault_dump WHERE e.id = ANY (erasures))) AS dumps
+		         FROM erasure_event e WHERE canonical_id = ANY ($1) AND keys_destroyed <> '{}') x`, att.Identities).Scan(&att.LiveStoreGoneAt, &att.DumpsGoneAt); err != nil {
+		return fmt.Errorf("pgstore: reading since when a key is gone: %w", err)
+	}
+	return nil
 }
 
 // RetainedCopy is what survives an erasure under a legal obligation.
@@ -459,6 +487,9 @@ func (s *Store) ShredRequest(ctx context.Context, subject string, req Request) (
 	}
 	if err := tx.QueryRow(ctx, `SELECT coalesce(`+remains.Words("$1::text[]")+`, '[]')`, att.Identities).Scan(&att.OperatorsWord); err != nil {
 		return nil, fmt.Errorf("pgstore: reading what an operator said: %w", err)
+	}
+	if err := goneSince(ctx, tx, att, len(dropped) > 0); err != nil {
+		return nil, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {

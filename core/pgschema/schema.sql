@@ -531,3 +531,60 @@ BEGIN
     INSERT INTO %1$I.clean_answer (run, step, at, answer) VALUES (p_run, p_step, p_at, p_answer);
 END $body$ $make$, current_schema()); END $do$;
 REVOKE ALL ON FUNCTION clean_answered(bigint, int, text, text, pg_lsn, jsonb) FROM PUBLIC;
+
+-- The dumps of this database that Artio makes, encrypts and keeps (the installer's nightly run).
+-- It writes here as the owner of these tables. A dump has the wrapped key of everybody who was
+-- erased after it. So a person's key is gone from the dumps when none is kept any more that is
+-- older than the first one without it.
+--
+-- The rows are evidence: written once, dated once, and never changed or deleted after.
+CREATE TABLE IF NOT EXISTS vault_dump (
+    -- Counted up for as long as this vault lives, also over a failover and a restore. It decides
+    -- what is older, and not begun_at, as a clock can jump. After a restore it goes on above the
+    -- number of every dump that is kept anywhere, and not above the last one in here alone.
+    number        bigint      PRIMARY KEY,
+    begun_at      timestamptz NOT NULL,
+    -- The erasure_event and purge_event rows that this dump is the first one without, written
+    -- before it begins. By name, as a number is given out before a commit: "all up to the highest"
+    -- would have one that comes later. A dump that failed keeps its row, and what that names is
+    -- gone when that number or a later one is the oldest that is kept.
+    erasures      bigint[]    NOT NULL,
+    purges        bigint[]    NOT NULL,
+    -- When every place that keeps dumps had none with a lower number any more.
+    older_gone_at timestamptz
+);
+
+CREATE OR REPLACE FUNCTION vault_dump_is_evidence() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP IN ('DELETE', 'TRUNCATE') THEN
+        RAISE EXCEPTION 'the record of a dump is evidence, and is not deleted' USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.older_gone_at IS NOT NULL OR NEW.older_gone_at IS NULL
+           OR (NEW.number, NEW.begun_at, NEW.erasures, NEW.purges) IS DISTINCT FROM (OLD.number, OLD.begun_at, OLD.erasures, OLD.purges) THEN
+            RAISE EXCEPTION 'the record of dump % is evidence: only its date is written, and that once', OLD.number USING ERRCODE = 'restrict_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF NEW.older_gone_at IS NOT NULL THEN
+        RAISE EXCEPTION 'dump % is only beginning, so the older ones cannot be gone', NEW.number USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF EXISTS (SELECT 1 FROM vault_dump WHERE number >= NEW.number) THEN
+        RAISE EXCEPTION 'dump % does not come after the ones there are', NEW.number USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF (SELECT count(DISTINCT id) FROM erasure_event WHERE id = ANY (NEW.erasures)) <> cardinality(NEW.erasures)
+       OR (SELECT count(DISTINCT id) FROM purge_event WHERE id = ANY (NEW.purges)) <> cardinality(NEW.purges) THEN
+        RAISE EXCEPTION 'dump % names an erasure or a purge twice, or one that there is not', NEW.number USING ERRCODE = 'restrict_violation';
+    END IF;
+    IF EXISTS (SELECT 1 FROM vault_dump WHERE erasures && NEW.erasures OR purges && NEW.purges) THEN
+        RAISE EXCEPTION 'dump % names an erasure or a purge that an earlier one was without already', NEW.number USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER vault_dump_is_evidence_trg
+    BEFORE INSERT OR UPDATE OR DELETE ON vault_dump
+    FOR EACH ROW EXECUTE FUNCTION vault_dump_is_evidence();
+CREATE OR REPLACE TRIGGER vault_dump_is_not_emptied_trg
+    BEFORE TRUNCATE ON vault_dump
+    FOR EACH STATEMENT EXECUTE FUNCTION vault_dump_is_evidence();

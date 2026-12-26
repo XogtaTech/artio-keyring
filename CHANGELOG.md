@@ -16,6 +16,10 @@ Earlier releases are described on the GitHub releases page.
   database, or somebody else's table, keeps erasures waiting, by name, until it is dropped.
   **At the upgrade build each index file anew, or delete it**: one that no daemon opens is known to
   nobody.
+- **`vault_dump`**, the record of the dumps that Artio's installer makes, and since when a key is in none of
+  them. The answer to `POST /v1/erase` says under `live_store` and `dumps` since when the key is gone, when a
+  person is erased once more, and that there is no date where there is none. ADR 0002 has what holds
+  after a restore.
 
 ### Changed
 - `-build-index` is refused at a standby's database: that the file exists has to be written down. Build
