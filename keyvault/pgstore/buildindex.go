@@ -13,12 +13,19 @@ import (
 
 // BuildIndex writes the mapped resolve index from the database.
 //
-// A batch job, not something a request does. It reads the database in one
-// REPEATABLE READ transaction, so the file describes a single instant however
-// long the scan takes and no subject can appear in it half-way through a link
-// or a shred, writes the file, and records that instant as the watermark so a
-// reader knows exactly what it does not cover: everything created after it
-// belongs to the delta, which Load reads separately.
+// A batch job, not something a request does. It reads the table in pieces, each a query of its own,
+// so that no long transaction holds up a VACUUM or a run of the clean-up. The table changes
+// meanwhile, so the file is not of one instant. It is right all the same, as each change either
+// is seen again by a reader or sends that person to the database:
+//
+//   - The watermark is from before the first piece, and before every transaction that was open then.
+//     Whoever was created after it is read again by Load, whether the file has them or not.
+//   - Whoever was erased since: Load reads every tombstone, and those records are zeroed here before
+//     the file gets its name.
+//   - Whoever was linked since: Load distrusts them (linkedSinceSQL), and those records are zeroed too.
+//   - Whoever was rotated since has the same key in an older wrap. It opens for as long as this
+//     vault has that KEK, and after that the row is read.
+//   - A sighting that is missing is looked for in the table.
 //
 // Two kinds of subject go in. A live subject that is its own canonical and
 // holds a key becomes a fixed-width keyed record: its wrapped DEK, version, key
@@ -75,37 +82,17 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 		return 0, err
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return 0, fmt.Errorf("pgstore: begin build snapshot: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// The first statement fixes the snapshot.
 	var vaultID string
-	if err := tx.QueryRow(ctx, `SELECT vault_id FROM vault_state`).Scan(&vaultID); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT vault_id FROM vault_state`).Scan(&vaultID); err != nil {
 		return 0, fmt.Errorf("pgstore: reading vault identity: %w", err)
 	}
 
-	// Taken from the database, not from this process, and after the snapshot.
-	//
-	// created_at is written by Postgres, so the watermark has to come from the
-	// same clock or the comparison is between two of them. The two differed by
-	// 18ms here, which was enough to put every freshly-minted row after a
-	// watermark taken microseconds later and build an index covering nothing.
-	//
-	// clock_timestamp() rather than now(): inside a transaction now() is the
-	// time the transaction began, which is before its snapshot. A row created
-	// in between is in neither the file nor the delta's window.
-	//
-	// A row whose transaction began before this instant and committed after the
-	// snapshot is in neither the file nor the delta either. That is the safe
-	// direction: absence means ask the database, and a mint is an upsert, so
-	// the cost is a query for that subject and not a second key.
+	// Taken from the database, not from this process: created_at and linked_at are written by
+	// Postgres, so the watermark has to come from the same clock or the comparison is between two
+	// of them. They are the time at which a transaction began, and it may commit after its piece
+	// was read. So this is before the beginning of every one that is open now.
 	var watermark time.Time
-	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&watermark); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT least(clock_timestamp(), min(xact_start)) - interval '1 microsecond' FROM pg_stat_activity WHERE datname = current_database()`).Scan(&watermark); err != nil {
 		return 0, fmt.Errorf("pgstore: reading the database clock: %w", err)
 	}
 	watermark = watermark.UTC()
@@ -118,91 +105,67 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 	defer func() { _ = shardidx.Remove(tmp) }()
 	defer w.Discard()
 
-	// Key-bearing subjects with their sightings in one pass: the join is
-	// ordered by the primary keys on both sides, so the server streams it.
-	rows, err := tx.Query(ctx, `
-		SELECT s.subject_id, s.key_id, s.dek_ct, s.dek_version,
-		       COALESCE(array_agg(d.dataset) FILTER (WHERE d.dataset IS NOT NULL), '{}')
-		  FROM subject s
-		  LEFT JOIN dataset_sighting d ON d.subject_id = s.subject_id
-		 WHERE s.shredded_at IS NULL AND s.dek_ct IS NOT NULL
-		   AND s.canonical_id = s.subject_id
-		 GROUP BY s.subject_id`)
-	if err != nil {
-		return 0, fmt.Errorf("pgstore: reading keyed subjects: %w", err)
-	}
 	var datasets []string
 	bitOf := map[string]int{}
-	for rows.Next() {
-		var id string
+	after := ""
+	for more := true; more; {
+		n := 0
+		var id, canonical string
 		var keyID *string
 		var ct []byte
 		var version *int
 		var seen []string
-		if err := rows.Scan(&id, &keyID, &ct, &version, &seen); err != nil {
-			rows.Close()
-			return 0, fmt.Errorf("pgstore: scanning keyed subject: %w", err)
+		rows, err := s.pool.Query(ctx, `
+			SELECT s.subject_id, s.canonical_id, s.key_id, s.dek_ct, s.dek_version,
+			       ARRAY(SELECT d.dataset FROM dataset_sighting d WHERE d.subject_id = s.subject_id AND s.dek_ct IS NOT NULL)
+			  FROM subject s WHERE s.subject_id > $1 AND s.shredded_at IS NULL ORDER BY s.subject_id LIMIT $2`, after, buildPiece)
+		if err != nil {
+			return 0, fmt.Errorf("pgstore: reading subjects: %w", err)
 		}
-		if keyID == nil || version == nil || !shardidx.Keyable(*keyID, *version, ct) {
-			// Cannot be a fixed record. Kept as an identifier, so the subject
-			// is still known and its key is asked of the table.
-			if err := w.Add(shardidx.Entry{Subject: id, Canonical: id}); err != nil {
-				rows.Close()
-				return 0, err
-			}
+		_, err = pgx.ForEachRow(rows, []any{&id, &canonical, &keyID, &ct, &version, &seen}, func() error {
+			n, after = n+1, id
 			built++
-			continue
-		}
-		var bitmap uint64
-		for _, d := range seen {
-			b, ok := bitOf[d]
-			if !ok {
-				if len(datasets) == shardidx.MaxDatasets || len(d) > shardidx.MaxDatasetName {
-					continue
-				}
-				b = len(datasets)
-				bitOf[d] = b
-				datasets = append(datasets, d)
+			if ct == nil || canonical != id || keyID == nil || version == nil || !shardidx.Keyable(*keyID, *version, ct) {
+				// Resolves elsewhere, or cannot be a fixed record. Kept as an identifier, so the subject
+				// is still known and its key is asked of the table.
+				return w.Add(shardidx.Entry{Subject: id, Canonical: canonical})
 			}
-			bitmap |= 1 << uint(b)
+			var bitmap uint64
+			for _, d := range seen {
+				b, ok := bitOf[d]
+				if !ok {
+					if len(datasets) == shardidx.MaxDatasets || len(d) > shardidx.MaxDatasetName {
+						continue
+					}
+					b = len(datasets)
+					bitOf[d] = b
+					datasets = append(datasets, d)
+				}
+				bitmap |= 1 << uint(b)
+			}
+			return w.AddKeyed(shardidx.KeyedRecord{Subject: id, KeyID: *keyID, Version: *version, CT: ct, Sighted: bitmap})
+		})
+		if err != nil {
+			return 0, fmt.Errorf("pgstore: reading subjects: %w", err)
 		}
-		if err := w.AddKeyed(shardidx.KeyedRecord{
-			Subject: id, KeyID: *keyID, Version: *version, CT: ct, Sighted: bitmap,
-		}); err != nil {
-			rows.Close()
-			return 0, err
+		more = n == buildPiece
+		if afterPiece != nil {
+			afterPiece(after)
 		}
-		built++
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
 	}
 	if err := w.SetDatasets(datasets); err != nil {
 		return 0, err
 	}
-
-	rows, err = tx.Query(ctx, `
-		SELECT subject_id, canonical_id FROM subject
-		 WHERE shredded_at IS NULL AND NOT (dek_ct IS NOT NULL AND canonical_id = subject_id)`)
-	if err != nil {
-		return 0, fmt.Errorf("pgstore: reading subjects: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, canonical string
-		if err := rows.Scan(&id, &canonical); err != nil {
-			return 0, fmt.Errorf("pgstore: scanning subject: %w", err)
-		}
-		if err := w.Add(shardidx.Entry{Subject: id, Canonical: canonical}); err != nil {
-			return 0, err
-		}
-		built++
-	}
-	if err := rows.Err(); err != nil {
+	if err := w.Close(); err != nil {
 		return 0, err
 	}
-	if err := w.Close(); err != nil {
+	// What was erased or linked while this was reading.
+	var gone []string
+	if err := s.pool.QueryRow(ctx, `SELECT ARRAY(SELECT DISTINCT i FROM erasure_event, unnest(identities) i WHERE live_store_gone_at IS NULL)
+		|| ARRAY(`+linkedSinceSQL+`)`, watermark).Scan(&gone); err != nil {
+		return 0, fmt.Errorf("pgstore: reading what changed meanwhile: %w", err)
+	}
+	if err := zeroRecords(tmp, gone); err != nil {
 		return 0, err
 	}
 	if err := installIndex(tmp, path); err != nil {
@@ -210,4 +173,40 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 	}
 	// The one before it. While a daemon serves from that, it stays, and goes when one starts.
 	return built, sweepIndex(ctx, path, nil, nil)
+}
+
+// buildPiece is how many people are read at once. A test makes it small.
+var buildPiece = 20_000
+
+// afterPiece, when a test sets it, runs after each piece, with the last one that was in it.
+var afterPiece func(last string)
+
+// IndexPays is whether a new index file is worth a build, and says why or why not: when there is none
+// or none that can be used, or when a tenth of the people are not in it. It never is while a run
+// of the clean-up is at work, which would wait for it.
+func (s *Store) IndexPays(ctx context.Context, path string) (pays bool, why string, err error) {
+	var cleaning bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks l, (SELECT hashtextextended('artio-keyringd -migrate ' || current_schema(), 0)) k(k)
+		WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.classid::bigint = (k >> 32) & 4294967295 AND l.objid::bigint = k & 4294967295)`).Scan(&cleaning); err != nil {
+		return false, "", fmt.Errorf("pgstore: asking whether a clean-up is at work: %w", err)
+	}
+	if cleaning {
+		return false, "a run of the clean-up or a -migrate is at work", nil
+	}
+	r, err := shardidx.Open(path)
+	if err != nil {
+		return true, "there is none that can be used", nil // the build says it, if that is no way out
+	}
+	defer func() { _ = r.Close() }()
+	var vaultID string
+	var outside int
+	if err := s.pool.QueryRow(ctx, `SELECT (SELECT vault_id FROM vault_state), (SELECT count(*) FROM subject WHERE shredded_at IS NULL AND created_at > $1)`,
+		time.Unix(0, r.Watermark()).UTC()).Scan(&vaultID, &outside); err != nil {
+		return false, "", fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
+	}
+	if r.VaultID() != vaultMarker(vaultID) || !r.HasKeys() {
+		return true, "the one there is of another vault, or of an older form", nil
+	}
+	p := People{File: r.Total(), Memory: outside}
+	return p.OutsidePercent() >= 10, fmt.Sprintf("%d people are in it and %d are not", p.File, p.Memory), nil
 }

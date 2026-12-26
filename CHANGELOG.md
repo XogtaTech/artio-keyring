@@ -33,6 +33,13 @@ Earlier releases are described on the GitHub releases page.
   old one, that waits until it has ended. `clean` looks into all of them. `-delete-index` does it
   for the file itself. The evidence speaks of files, and not of the free blocks of a disk: ADR 0005 has
   what an overwrite does not do on an SSD. **Encrypt the disks of the vault's hosts.**
+- **A daemon is no longer killed at its start for want of memory.** People who are not in the index file cost
+  some 640 bytes of locked memory each, and 10 million of them were too much for a host with 8 GB. It
+  holds as many as fit now and asks the database for the others, which is slower. `/readyz`
+  (`index_outside_percent`, `index_built_at`, a warning) and `artio_keyring_index_people` say how it stands.
+- **`-build-index -when-it-pays`** can be called each night: it builds when a tenth of the people are not in the file,
+  and not while a clean-up is at work. A build reads the table in pieces, and holds no transaction
+  open that a `VACUUM` or the clean-up would wait for.
 
 ### Changed
 - `-build-index` is refused at a standby's database: that the file exists has to be written down. Build

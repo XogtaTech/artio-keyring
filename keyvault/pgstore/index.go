@@ -117,6 +117,11 @@ type Index struct {
 	// path is where the built file lives, empty when none is configured.
 	path string
 
+	// room is how many of the people outside the file may be held. held is how many of their keys
+	// there are, and left how many people found no room and are asked of the database.
+	room       room
+	held, left atomic.Int64
+
 	// Atomic rather than under mu: a resolve answered from memory should take
 	// a read lock once, not a write lock for its own accounting.
 	hits, misses atomic.Uint64
@@ -303,7 +308,8 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	}
 	set := new(shardSet)
 	if keyWatermark.Unix() == 0 {
-		keyHint := s.rowEstimate(ctx, "subject")
+		// Not for more than there may be room for: what is not filled is locked too.
+		keyHint := min(s.rowEstimate(ctx, "subject"), 1<<20)
 		for n := range set {
 			set[n].keys = make(map[string]wrappedKey, keyHint/indexShards)
 		}
@@ -345,89 +351,89 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 		}
 	}
 
-	rows, err = s.pool.Query(ctx, `
-		SELECT subject_id, canonical_id FROM subject
-		 WHERE shredded_at IS NULL AND created_at > $1`, watermark)
-	if err != nil {
-		return fmt.Errorf("pgstore: loading delta: %w", err)
-	}
-	for rows.Next() {
-		var id, canon string
-		if err := rows.Scan(&id, &canon); err != nil {
-			rows.Close()
-			return fmt.Errorf("pgstore: scanning delta: %w", err)
-		}
-		sh := &set[shardOf(id)]
-		if sh.delta == nil {
-			sh.delta = map[string]string{}
-		}
-		sh.delta[id] = canon
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
 	// Streamed row by row, never collected into a slice: production holds tens
 	// of millions of rows. Only a subject that is its own canonical is kept,
 	// since a linked identifier resolves through another row and its own key
 	// must not be served as the group's. The ciphertext is copied because pgx
 	// may reuse the buffer under the next row.
-	rows, err = s.pool.Query(ctx, `
+	//
+	// The keys come first, as they are what saves a query. Once there is no room the rest of them
+	// is not read, and each of those people is asked of the database.
+	held, at, short := 0, 0, false
+	room := func() bool {
+		at++
+		has := ix.room.has(held, at%4096 == 1)
+		short = short || !has
+		return has
+	}
+	var id, dataset, canon string
+	var keyID *string
+	var ct []byte
+	var version *int
+	err = s.stream(ctx, `
 		SELECT subject_id, key_id, dek_ct, dek_version FROM subject
 		 WHERE shredded_at IS NULL AND dek_ct IS NOT NULL AND canonical_id = subject_id
-		   AND created_at > $1`, keyWatermark)
-	if err != nil {
-		return fmt.Errorf("pgstore: loading wrapped keys: %w", err)
-	}
-	for rows.Next() {
-		var id string
-		var keyID *string
-		var ct []byte
-		var version *int
-		if err := rows.Scan(&id, &keyID, &ct, &version); err != nil {
-			rows.Close()
-			return fmt.Errorf("pgstore: scanning wrapped key: %w", err)
+		   AND created_at > $1`, keyWatermark, []any{&id, &keyID, &ct, &version}, func() bool {
+		if !room() {
+			return false
 		}
 		if keyID == nil || version == nil {
-			continue // incomplete rows are asked about, never guessed at
+			return true // incomplete rows are asked about, never guessed at
 		}
 		sh := &set[shardOf(id)]
 		if sh.keys == nil {
 			sh.keys = map[string]wrappedKey{}
 		}
 		sh.keys[id] = wrappedKey{keyID: *keyID, version: *version, ct: append([]byte(nil), ct...)}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	rows, err = s.pool.Query(ctx,
-		`SELECT subject_id, dataset FROM dataset_sighting WHERE first_seen > $1`, keyWatermark)
+		held++
+		return true
+	})
 	if err != nil {
-		return fmt.Errorf("pgstore: loading sightings: %w", err)
+		return fmt.Errorf("pgstore: loading wrapped keys: %w", err)
 	}
-	for rows.Next() {
-		var id, dataset string
-		if err := rows.Scan(&id, &dataset); err != nil {
-			rows.Close()
-			return fmt.Errorf("pgstore: scanning sighting: %w", err)
+	known, left := 0, 0
+	err = s.stream(ctx, `
+		SELECT subject_id, canonical_id FROM subject
+		 WHERE shredded_at IS NULL AND created_at > $1`, watermark, []any{&id, &canon}, func() bool {
+		if !room() {
+			return false
 		}
 		sh := &set[shardOf(id)]
-		if sh.sightings == nil {
-			sh.sightings = map[string]map[string]struct{}{}
+		if sh.delta == nil {
+			sh.delta = map[string]string{}
 		}
-		m := sh.sightings[dataset]
-		if m == nil {
-			m = map[string]struct{}{}
-			sh.sightings[dataset] = m
-		}
-		m[id] = struct{}{}
+		sh.delta[id] = canon
+		known++
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("pgstore: loading delta: %w", err)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
+	if short {
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM subject WHERE shredded_at IS NULL AND created_at > $1`, watermark).Scan(&left); err != nil {
+			return fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
+		}
+		left = max(0, left-max(known, held))
+	}
+	err = s.stream(ctx,
+		`SELECT subject_id, dataset FROM dataset_sighting WHERE first_seen > $1`, keyWatermark, []any{&id, &dataset}, func() bool {
+			if !room() {
+				return false
+			}
+			sh := &set[shardOf(id)]
+			if sh.sightings == nil {
+				sh.sightings = map[string]map[string]struct{}{}
+			}
+			m := sh.sightings[dataset]
+			if m == nil {
+				m = map[string]struct{}{}
+				sh.sightings[dataset] = m
+			}
+			m[id] = struct{}{}
+			return true
+		})
+	if err != nil {
+		return fmt.Errorf("pgstore: loading sightings: %w", err)
 	}
 
 	// Groups linked since the file was built. The file holds each subject as its
@@ -473,12 +479,35 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	ix.mu.Lock()
 	ix.retire(ix.mapped.Swap(mapped))
 	ix.set.Store(set)
+	ix.left.Store(int64(left))
+	ix.held.Store(int64(held))
 	ix.loaded.Store(true)
 	ix.syncedTo = loadedAt
 	ix.vaultID = vaultID
 	ix.checkedAt.Store(time.Now().UnixNano())
 	ix.mu.Unlock()
 	return nil
+}
+
+// stream reads a query's rows one by one into the same places, until each says that it is enough.
+func (s *Store) stream(ctx context.Context, q string, arg any, into []any, each func() bool) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	rows, err := s.pool.Query(ctx, q, arg)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := rows.Scan(into...); err != nil {
+			return err
+		}
+		if !each() {
+			stop() // or closing them would read all that is left
+			return nil
+		}
+	}
+	return rows.Err()
 }
 
 // linkedSinceSQL is every member of every group linked since a point in time.
@@ -607,9 +636,10 @@ func (ix *Index) Lookup(subject string) (canonical string, erasedAt time.Time, f
 // note here usually means the subject now resolves elsewhere (an alias), and
 // the file still says it is its own canonical with a key of its own.
 func (ix *Index) Note(subject, canonical string) {
+	room := ix.room.has(int(ix.held.Load()), false)
 	sh := &ix.set.Load()[shardOf(subject)]
 	sh.mu.Lock()
-	sh.note(subject, canonical)
+	sh.note(subject, canonical, room)
 	sh.distrust(subject)
 	sh.mu.Unlock()
 }
@@ -622,9 +652,13 @@ func (sh *shard) distrust(subject string) {
 	sh.stale[subject] = struct{}{}
 }
 
-func (sh *shard) note(subject, canonical string) {
+func (sh *shard) note(subject, canonical string, room bool) {
 	delete(sh.erased, subject)
 	delete(sh.keys, subject)
+	if !room {
+		delete(sh.delta, subject) // what it says is not so any more
+		return
+	}
 	if sh.delta == nil {
 		sh.delta = map[string]string{}
 	}
@@ -635,6 +669,10 @@ func (sh *shard) note(subject, canonical string) {
 // exactly that of calling Note for each pair in order.
 func (ix *Index) NoteBatch(subjects, canonicals []string) {
 	set := ix.set.Load()
+	room := ix.room.has(int(ix.held.Load()), false)
+	if !room {
+		ix.left.Add(int64(len(subjects)))
+	}
 	g := byShard(len(subjects), func(i int) string { return subjects[i] })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -643,7 +681,7 @@ func (ix *Index) NoteBatch(subjects, canonicals []string) {
 		sh := &set[n]
 		sh.mu.Lock()
 		for _, i := range g[n] {
-			sh.note(subjects[i], canonicals[i])
+			sh.note(subjects[i], canonicals[i], room)
 		}
 		sh.mu.Unlock()
 	}
@@ -772,6 +810,8 @@ func (ix *Index) NoteKeys(entries []KeyEntry) {
 		return
 	}
 	set := ix.set.Load()
+	room, more := ix.room.has(int(ix.held.Load()), false), 0
+	defer func() { ix.held.Add(int64(more)) }()
 	g := byShard(len(entries), func(i int) string { return entries[i].Subject })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -786,6 +826,12 @@ func (ix *Index) NoteKeys(entries []KeyEntry) {
 			e := &entries[i]
 			if _, gone := sh.erased[e.Subject]; gone {
 				continue
+			}
+			if _, have := sh.keys[e.Subject]; !have {
+				if !room {
+					continue
+				}
+				more++
 			}
 			sh.keys[e.Subject] = wrappedKey{keyID: e.KeyID, version: e.Version, ct: append([]byte(nil), e.CT...)}
 		}
@@ -880,7 +926,7 @@ func (ix *Index) Unsighted(dataset string, subjects []string) []string {
 
 // NoteSightings records subjects whose sighting row has committed.
 func (ix *Index) NoteSightings(dataset string, subjects []string) {
-	if !ix.loaded.Load() {
+	if !ix.loaded.Load() || !ix.room.has(int(ix.held.Load()), false) {
 		return
 	}
 	set := ix.set.Load()
@@ -906,6 +952,52 @@ func (ix *Index) NoteSightings(dataset string, subjects []string) {
 		}
 		sh.mu.Unlock()
 	}
+}
+
+// People says where the people of this vault are, as far as this process knows: in the file, held in
+// memory beside it, and neither, so that each is asked of the database. built is when the file
+// was, and zero where there is none.
+type People struct {
+	File, Memory, Database int
+	Built                  time.Time
+}
+
+// OutsidePercent is how many of a hundred are not in the file, and at least one when anybody is not.
+func (p People) OutsidePercent() int {
+	out, all := p.Memory+p.Database, p.File+p.Memory+p.Database
+	if out == 0 {
+		return 0
+	}
+	return max(1, out*100/all)
+}
+
+// worthABuild is how many people outside the file are worth one, when they are a tenth of all too.
+const worthABuild = 100_000
+
+// Warning is what an operator should know of it, without a number of people. It is empty when
+// there is nothing to do.
+func (p People) Warning() string {
+	switch {
+	case p.Database > 0:
+		return "there is no memory for all people who are not in the index file, so some are asked of the database, which is slower: build the file anew and start again (-build-index)"
+	case p.Memory >= worthABuild && p.OutsidePercent() >= 10:
+		return "many people are not in the index file, and each start needs memory for them: build it anew (-build-index)"
+	}
+	return ""
+}
+
+func (ix *Index) People() (p People) {
+	if m := ix.mapped.Load(); m != nil {
+		p.File, p.Built = m.Total(), time.Unix(0, m.Watermark()).UTC()
+	}
+	set := ix.set.Load()
+	for n := range set {
+		set[n].mu.RLock()
+		p.Memory += max(len(set[n].delta), len(set[n].keys))
+		set[n].mu.RUnlock()
+	}
+	p.Database = int(ix.left.Load())
+	return p
 }
 
 // Held reports how many wrapped keys and sightings the index holds in the heap:
