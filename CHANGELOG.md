@@ -28,6 +28,11 @@ Earlier releases are described on the GitHub releases page.
 - `erasure_event.key_destroyed` says whether an erasure destroyed a key, one that had no `key_id` too.
 - `clean` waits ten seconds for a lock, and then ends as pending and says who has it. On the standby's host
   it takes the settings for the log back when nobody is at work on the primary's any more.
+- **A new index file no longer leaves the old one's keys on the disk.** `-build-index` overwrites the file that it
+  replaces, and its own temporary files, before it removes them; while a daemon serves from the
+  old one, that waits until it has ended. `clean` looks into all of them. `-delete-index` does it
+  for the file itself. The evidence speaks of files, and not of the free blocks of a disk: ADR 0005 has
+  what an overwrite does not do on an SSD. **Encrypt the disks of the vault's hosts.**
 
 ### Changed
 - `-build-index` is refused at a standby's database: that the file exists has to be written down. Build

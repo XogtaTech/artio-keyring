@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,6 +35,14 @@ func (s *Store) KeepIndexClean(ctx context.Context, log *slog.Logger) {
 	path := s.index.path
 	if path == "" {
 		return
+	}
+	// What this daemon took the place of may have been open until now.
+	if release, free, err := tryIndexDir(path); err == nil && free {
+		err := sweepIndex(ctx, path, nil, nil)
+		release()
+		if err != nil {
+			log.Error("a file with wrapped keys is left beside the index file, and could not be overwritten", "error", err)
+		}
 	}
 	for ctx.Err() == nil {
 		if err := s.keepIndexClean(ctx, log, path); err != nil && ctx.Err() == nil {
@@ -71,7 +81,9 @@ func (s *Store) keepIndexClean(ctx context.Context, log *slog.Logger, path strin
 			done, int64(remains.IndexBuildLock)).Scan(&run)
 		switch {
 		case err == nil:
-			if err := s.cleanIndexFile(ctx, c, path); err != nil {
+			if err := s.cleanIndexFile(ctx, c, path); errors.Is(err, errIndexBusy) {
+				// Asked again in a moment.
+			} else if err != nil {
 				log.Error("the index file is not clean of erased keys, so a run gives no evidence", "file", path, "run", run, "error", err)
 			} else {
 				if _, err := c.Exec(ctx, `SELECT pg_advisory_unlock_all()`); err != nil {
@@ -95,20 +107,37 @@ func (s *Store) keepIndexClean(ctx context.Context, log *slog.Logger, path strin
 }
 
 // cleanIndexFile zeroes in the file on disk the records of everybody whose erasure waits for
-// evidence, and looks whether anything of their keys is left there, or in what a build that
-// was killed has left.
+// evidence, and looks whether anything of their keys is left there, or in any file beside it.
 func (s *Store) cleanIndexFile(ctx context.Context, c *pgx.Conn, path string) error {
-	if err := removeUnfinished(path); err != nil {
+	release, free, err := tryIndexDir(path)
+	if err != nil {
 		return err
+	} else if !free {
+		return errIndexBusy
 	}
+	defer release()
 	var erased []string
 	var marks []int64
 	if err := c.QueryRow(ctx, `SELECT coalesce((SELECT array_agg(DISTINCT i) FROM erasure_event, unnest(identities) i WHERE live_store_gone_at IS NULL AND live_store_run IS NOT NULL), '{}'),
 		coalesce((SELECT array_agg(m) FROM erased_note, unnest(marks) m WHERE run IS NOT NULL), '{}')`).Scan(&erased, &marks); err != nil {
 		return fmt.Errorf("pgstore: reading what was erased: %w", err)
 	}
+	if err := sweepIndex(ctx, path, erased, marks); err != nil {
+		return err
+	}
+	return cleanRecords(ctx, path, erased, marks)
+}
+
+// errIndexBusy is that a file is being built on this host. It may be from before an erasure.
+var errIndexBusy = errors.New("pgstore: an index file is being built")
+
+// cleanRecords is that a file has nothing of those who were erased, which it sees to.
+func cleanRecords(ctx context.Context, path string, erased []string, marks []int64) error {
 	if err := zeroRecords(path, erased); err != nil {
 		return err
+	}
+	if len(marks) == 0 {
+		return nil
 	}
 	left, err := remains.FileHas(ctx, path, marks)
 	if err != nil {
@@ -143,19 +172,159 @@ func zeroRecords(path string, subjects []string) error {
 	return f.Sync()
 }
 
-// removeUnfinished removes what a build that was killed has left beside the index file. The
-// caller has seen that none is at work.
-func removeUnfinished(path string) error {
-	left, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".shardidx-*"))
+// Beside an index file can be others with everybody's wrapped key: the ones that it took the place
+// of, and what a build that was killed has left. None is removed before it is overwritten, and
+// none that a daemon still has open is overwritten.
+const oldIndex = ".old-"
+
+// installIndex gives a file that was built the name, and the one that had it another.
+func installIndex(built, path string) error {
+	old := fmt.Sprintf("%s%s%d", path, oldIndex, time.Now().UnixNano())
+	was, err := os.Stat(path)
+	if err == nil {
+		if os.Geteuid() == 0 { // as the account that serves it, which has to be able to clean it
+			if st, ok := was.Sys().(*syscall.Stat_t); ok {
+				if err := os.Chown(built, int(st.Uid), int(st.Gid)); err != nil {
+					return fmt.Errorf("pgstore: installing index: %w", err)
+				}
+			}
+		}
+		// Both names, so that there is a whole file under the one in use at every moment.
+		if err = os.Link(path, old); err != nil {
+			err = os.Rename(path, old) // a file system without links
+		}
+	} else if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	if err == nil {
+		err = os.Rename(built, path)
+	}
+	if err == nil {
+		err = shardidx.SyncDir(path)
+	}
+	if err != nil {
+		return fmt.Errorf("pgstore: installing index: %w", err)
+	}
+	return nil
+}
+
+// takeIndexDir waits until nobody else on this host builds this index file or clears up beside it.
+// The lock in the database does not say so of a file on a standby's host.
+func takeIndexDir(ctx context.Context, path string) (release func(), err error) {
+	for {
+		release, free, err := tryIndexDir(path)
+		if err != nil || free {
+			return release, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func tryIndexDir(path string) (release func(), free bool, err error) {
+	f, err := os.Open(path + ".name") // #nosec G304 -- beside the operator's own path
+	if errors.Is(err, fs.ErrNotExist) {
+		return func() {}, true, nil // no build of this release has been here
+	} else if err != nil {
+		return nil, false, fmt.Errorf("pgstore: the index file's name: %w", err)
+	}
+	if free, err = shardidx.TryLock(f); err != nil || !free {
+		_ = f.Close()
+		return nil, false, err
+	}
+	return func() { _ = f.Close() }, true, nil
+}
+
+// besideIndex is those files: olds are whole ones from before, and others are parts.
+func besideIndex(path string) (olds, others []string, err error) {
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	all, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("pgstore: what is beside the index file: %w", err)
+	}
+	for _, e := range all {
+		switch name := e.Name(); {
+		case strings.HasPrefix(name, base+oldIndex):
+			olds = append(olds, filepath.Join(dir, name))
+		case strings.HasPrefix(name, ".shardidx-"), name == base+".building":
+			others = append(others, filepath.Join(dir, name))
+		}
+	}
+	return olds, others, nil
+}
+
+// sweepIndex overwrites and removes them. In one that a daemon has open it zeroes the records of
+// those who were erased, and an error says that something of their keys can be left in any. The
+// caller has the directory (takeIndexDir).
+func sweepIndex(ctx context.Context, path string, erased []string, marks []int64) error {
+	olds, others, err := besideIndex(path)
 	if err != nil {
 		return err
 	}
-	for _, f := range append(left, path+".building") {
-		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("pgstore: what a build that was killed has left: %w", err)
+	for _, f := range others {
+		if err := shardidx.Remove(f); err != nil {
+			return fmt.Errorf("pgstore: what a build that was killed has left: %w: %s", err, f)
+		}
+	}
+	for _, f := range olds {
+		if same, err := sameFile(f, path); err != nil {
+			return err
+		} else if same { // a build was killed between the two names
+			if err := os.Remove(f); err != nil {
+				return fmt.Errorf("pgstore: a second name of the index file: %w", err)
+			}
+			continue
+		}
+		err := shardidx.Remove(f)
+		if errors.Is(err, shardidx.ErrInUse) {
+			err = cleanRecords(ctx, f, erased, marks)
+		}
+		if err != nil {
+			return fmt.Errorf("pgstore: an index file from before, %s: %w", f, err)
 		}
 	}
 	return nil
+}
+
+func sameFile(a, b string) (bool, error) {
+	x, err := os.Stat(a)
+	if err != nil {
+		return false, fmt.Errorf("pgstore: beside the index file: %w", err)
+	}
+	y, err := os.Stat(b)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("pgstore: the index file: %w", err)
+	}
+	return os.SameFile(x, y), nil
+}
+
+// OldIndexFiles is how many index files from before are still there, as a daemon has them open.
+func OldIndexFiles(path string) int {
+	olds, _, _ := besideIndex(path)
+	return len(olds)
+}
+
+// DeleteIndex overwrites and removes an index file and everything beside it, and returns the name
+// under which an operator then says that it is no more.
+func DeleteIndex(ctx context.Context, path string) (name string, err error) {
+	name = indexName(path)
+	release, err := takeIndexDir(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	if err := sweepIndex(ctx, path, nil, nil); err != nil {
+		return "", err
+	}
+	if OldIndexFiles(path) > 0 {
+		return "", shardidx.ErrInUse
+	}
+	return name, shardidx.Remove(path)
 }
 
 // indexName is an index file's own name, which is kept beside it: hosts and containers change

@@ -3,7 +3,6 @@ package pgstore
 import (
 	"context"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -39,7 +38,8 @@ import (
 // Written to a temporary name and renamed, so a process that dies partway
 // leaves the previous index in place rather than a truncated one. A reader that
 // mapped a half-written file would answer confidently about a subject whose
-// record was never flushed.
+// record was never flushed. The previous one keeps a name of its own until it is overwritten: it
+// has the wrapped key of everybody who was there then, whoever is erased later included.
 func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err error) {
 	// The file has everybody's wrapped key, and a standby has no way to write down that it
 	// exists.
@@ -57,13 +57,18 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 	if _, err := lock.Exec(ctx, `SELECT pg_advisory_lock($1, 0)`, int32(remains.IndexBuildLock)); err != nil {
 		return 0, fmt.Errorf("pgstore: asking whether another index is being built: %w", err)
 	}
-	if err := removeUnfinished(path); err != nil {
-		return 0, err
-	}
 	// Before there is anything of it: no run says of an erased key that it is gone until a
 	// daemon has looked into this file, or an operator says that it is deleted.
 	name, err := remains.OwnName(path + ".name")
 	if err != nil {
+		return 0, err
+	}
+	release, err := takeIndexDir(ctx, path)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	if err := sweepIndex(ctx, path, nil, nil); err != nil {
 		return 0, err
 	}
 	if err := s.enterIndex(ctx, name, path); err != nil {
@@ -110,7 +115,8 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 	if err != nil {
 		return 0, err
 	}
-	defer os.Remove(tmp)
+	defer func() { _ = shardidx.Remove(tmp) }()
+	defer w.Discard()
 
 	// Key-bearing subjects with their sightings in one pass: the join is
 	// ordered by the primary keys on both sides, so the server streams it.
@@ -199,8 +205,9 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 	if err := w.Close(); err != nil {
 		return 0, err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return 0, fmt.Errorf("pgstore: installing index: %w", err)
+	if err := installIndex(tmp, path); err != nil {
+		return 0, err
 	}
-	return built, nil
+	// The one before it. While a daemon serves from that, it stays, and goes when one starts.
+	return built, sweepIndex(ctx, path, nil, nil)
 }

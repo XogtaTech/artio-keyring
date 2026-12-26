@@ -72,6 +72,7 @@ func Create(path string, vaultID [16]byte, watermark int64) (*Writer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("shardidx: temp: %w", err)
 	}
+	share(tmp)
 	return &Writer{
 		path: path, tmp: tmp, buf: bufio.NewWriterSize(tmp, 1<<20),
 		vaultID: vaultID, watermark: watermark, seen: map[[HashLen]byte]bool{},
@@ -115,17 +116,26 @@ func (w *Writer) Add(e Entry) error {
 	return nil
 }
 
+// Discard overwrites and removes the files that the writer made on the way, which have everybody's
+// wrapped key. Close does so too; this is for whoever does not get that far. One that it cannot
+// overwrite stays, for the next one who looks.
+func (w *Writer) Discard() {
+	files := []*os.File{w.tmp}
+	for i := range w.spool {
+		files, w.spool[i].f = append(files, w.spool[i].f), nil
+	}
+	w.tmp = nil
+	for _, f := range files {
+		if f != nil {
+			f.Close()
+			_ = Remove(f.Name())
+		}
+	}
+}
+
 // Close sorts the entries and writes the file.
 func (w *Writer) Close() error {
-	defer os.Remove(w.tmp.Name())
-	defer func() {
-		for i := range w.spool {
-			if f := w.spool[i].f; f != nil {
-				f.Close()
-				os.Remove(f.Name())
-			}
-		}
-	}()
+	defer w.Discard()
 	if err := w.buf.Flush(); err != nil {
 		return fmt.Errorf("shardidx: flushing blob: %w", err)
 	}

@@ -313,7 +313,8 @@ Operational flags worth knowing:
   with `-deterministic-burst` limit it per caller. See the threat model.
 - **The mapped index** (`-build-index -index resolve.idx`, then `-index`) holds
   every live subject's wrapped DEK in 100-byte records. It is written 0600 and
-  is to be handled like a backup.
+  is to be handled like a backup. Never `rm` one: `-delete-index` overwrites it first, and a new build
+  does so with the one before it.
 - **KEK rotation:** `artio-keyring rotation` shows what is under each version of each KEK, and
   `artio-keyring rotate -from N -authorization approved.json` moves the subjects' keys off the
   operational one. The copies retained past an erasure are under the **restricted** KEK, which
@@ -353,12 +354,14 @@ Operational flags worth knowing:
 
   Each daemon with `-index` has to be running: it cleans its file and says so. Every server and index file
   that was ever seen is asked for in each later run: **after a failover the old primary, and a standby
-  that was made anew.** When the server is lost for good, or its old directory or the file deleted, say so on
-  the primary's host: `clean -owner-dsn-file ... -forget server:<name> -by <who>`, or `-forget index:<name>`; `why` has
+  that was made anew.** Delete an index file with `-delete-index`. When the server is lost for good, or its old directory or
+  the file deleted, say so on the primary's host: `clean -owner-dsn-file ... -forget server:<name> -by <who>`, or `-forget index:<name>`; `why` has
   the names. The evidence says that it relied on that, and on whom.
-  **At the upgrade** build each index file anew with `-build-index`, or delete it: nobody knows of one that
+  **At the upgrade** build each index file anew with `-build-index`, or delete it with `-delete-index`: nobody knows of one that
   an earlier release left and no daemon opens. A vault restored from a dump asks for the servers that
   the dump is from.
+  **Encrypt the disks of both hosts.** The date speaks of files, and not of a disk's free blocks, where deleted
+  and overwritten contents can stay.
   For somebody with a retained copy the date says that no other form of the key is left; the copy stays
   until it is purged.
 - **A KEK that is not there:** at every start the daemon looks for rows under a KEK it was not
