@@ -159,6 +159,10 @@ func deterministicMode(disabled bool, rate float64) string {
 // be added to those, and not to a key set.
 const exitLacksKEK = 3
 
+// exitUnchecked is how -check-keks ends when a KEK could not be tried on the rows under it, or
+// it could not be found out whether one is missing, however long it waited.
+const exitUnchecked = 4
+
 func main() {
 	hangup := catchHangup()
 	if len(os.Args) > 1 && os.Args[1] == "key-set" {
@@ -190,7 +194,7 @@ func main() {
 		"with -kek-set, open the set, compare every KEK with the ones configured in hex and check them against rows, and exit: "+
 			"0 only if the hex files may be destroyed")
 	checkOnly := flag.Bool("check-keks", false,
-		"open every KEK this vault is configured with, check them against rows and exit: 0 only if a start now would have its keys")
+		"open every KEK this vault is configured with, check them against rows and exit: 0 only if a start now would have its keys, 4 if that could not be found out")
 	migrate := flag.Bool("migrate", false, "apply the schema and exit")
 	classSpec := flag.String("retention-classes", "aml:2555,audit-7y:2555,kyc:1825",
 		"retention classes as name:days, comma separated; the obligations are the "+
@@ -375,19 +379,25 @@ func main() {
 	checkKEKs := store.CheckKEKs
 	if *matchHexFlag {
 		checkKEKs = func(ctx context.Context) ([]pgstore.KEKCheck, error) {
-			return store.CheckKEKsWithin(ctx, 2*time.Minute)
+			return store.CheckKEKsWithin(ctx, askedTimeout)
+		}
+	}
+	if *checkOnly {
+		checkKEKs = func(ctx context.Context) ([]pgstore.KEKCheck, error) {
+			return store.CheckKEKsWithin(ctx, vouchTimeout)
 		}
 	}
 	var lacks error
+	var unknown []string
 	checks, err := checkKEKs(ctx)
 	reportKEKChecks(checks)
 	// Not a reason to end a start: whatever is lost is lost already, and the rest is served.
 	// Where somebody asks whether the KEKs are all here, it is the answer.
 	if err == nil {
 		var missing []pgstore.MissingKEK
-		var unknown []string
-		if missing, unknown, err = store.MissingKEKs(ctx, missingKEKTimeout(*checkOnly || *matchHexFlag)); err == nil {
-			if lacks = reportMissingKEKs(missing, unknown, *kekSetDir != ""); *checkOnly {
+		if missing, unknown, err = store.MissingKEKs(ctx, missingKEKTimeout(*checkOnly, *matchHexFlag)); err == nil {
+			lacks = reportMissingKEKs(missing, unknown, *kekSetDir != "")
+			if *checkOnly && len(missing) > 0 {
 				err = lacks
 			}
 		}
@@ -396,6 +406,10 @@ func main() {
 		warnf("subject_rotation_idx is missing, or was left half built: until it is there a rotation and the KEK coverage read the whole table. artio-keyringd -migrate builds it, beside the vault's work")
 	}
 	if *checkOnly && err == nil {
+		if open := unprovedKEKs(checks, unknown); open != nil {
+			logger.Error("kek check: " + open.Error())
+			os.Exit(exitUnchecked)
+		}
 		fmt.Printf("opened: the operational KEK versions %v", op.Versions())
 		if res != nil {
 			fmt.Printf(", the restricted %v", res.Versions())
@@ -547,6 +561,7 @@ func main() {
 
 	// The KEK-coverage readiness check reads this snapshot rather than scanning
 	// the subject table on every probe.
+	go finishKEKChecks(ctx, store, checks, unknown, *kekSetDir != "")
 	store.StartCoverageRefresh(ctx, 60*time.Second, 10*time.Minute)
 	api.WatchKEKs(ctx, store, rt.Metrics)
 	rt.Ready = api.Readiness(store)
@@ -618,7 +633,7 @@ func main() {
 	}
 	infof("artio-keyringd on %s over %s (KEK version %d, retention classes %s, "+
 		"in-flight limit %d, deterministic encryption %s)",
-		*addr, how, *kekVersion, *classSpec, inFlight, deterministicMode(*noDeterministic, *detRate))
+		*addr, how, op.Version(), *classSpec, inFlight, deterministicMode(*noDeterministic, *detRate))
 	if serveTLS {
 		err = srv.ListenAndServeTLS(*certFile, *keyFile)
 	} else {

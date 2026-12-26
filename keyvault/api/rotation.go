@@ -26,7 +26,7 @@ import (
 // twenty thousand is about seven seconds — comfortably inside a client timeout
 // with room for a slower disk. Fifty thousand was eighteen seconds against a
 // thirty second timeout, which is not margin, it is luck.
-const maxRowsPerCall = 20_000
+const maxRowsPerCall = pgstore.MaxRowsPerCall
 
 type coverageResponse struct {
 	Current   int            `json:"current_version"`

@@ -107,13 +107,65 @@ func refuseHexBesideSet(env secretenv.Env) error {
 	return nil
 }
 
-// missingKEKTimeout is how long to look for rows whose KEK is not here: a start does not wait
-// for a count, and whoever asks for this alone does.
-func missingKEKTimeout(asked bool) time.Duration {
-	if asked {
-		return 2 * time.Minute
+// How long a question about the KEKs may take where somebody asks it: for a comparison with the
+// hex files, and for -check-keks, which vouches for them and does nothing else.
+const (
+	askedTimeout = 2 * time.Minute
+	vouchTimeout = 15 * time.Minute
+)
+
+// missingKEKTimeout is how long to look for rows whose KEK is not here: a start does not wait,
+// and whoever asks for this alone does.
+func missingKEKTimeout(vouch, match bool) time.Duration {
+	switch {
+	case vouch:
+		return vouchTimeout
+	case match:
+		return askedTimeout
 	}
 	return 2 * time.Second
+}
+
+// unprovedKEKs is what a check did not find out, for whoever relies on it.
+func unprovedKEKs(checks []pgstore.KEKCheck, unknown []string) error {
+	var open []string
+	for _, c := range checks {
+		if c.LeftBehind {
+			return fmt.Errorf("it is NOT PROVED that the %s KEK version %d is the right one: none of the %d rows tried under it opens. A rotation left them there, "+
+				"because they did not open: they are damaged, or this is not the KEK that it was", c.Kind, c.Version, c.Rows)
+		}
+		if !c.Sampled {
+			open = append(open, fmt.Sprintf("whether the %s KEK version %d opens the rows under it", c.Kind, c.Version))
+		}
+	}
+	for _, kind := range unknown {
+		open = append(open, fmt.Sprintf("whether rows need a KEK of the %s kind that is not here", kind))
+	}
+	if len(open) == 0 {
+		return nil
+	}
+	return fmt.Errorf("it is NOT KNOWN, and could not be read in time: %s. After a rotation, end what keeps an old transaction open "+
+		"(a pg_dump, for one), run VACUUM on subject and retained_copy, and ask again", strings.Join(open, "; "))
+}
+
+// finishKEKChecks goes on with what the start could not find out in time.
+func finishKEKChecks(ctx context.Context, store *pgstore.Store, checks []pgstore.KEKCheck, unknown []string, onSet bool) {
+	store.FinishKEKChecks(ctx, checks, unknown, 10*time.Minute, time.Minute, func(c pgstore.KEKCheck) {
+		if !c.Wrong() {
+			reportKEKChecks([]pgstore.KEKCheck{c})
+			return
+		}
+		logger.Error("kek check: opens NONE of the rows sampled under this version, so it is not the KEK that wrapped them; "+
+			"those people cannot be served. Put the right KEK in its place and start the vault again",
+			"kind", c.Kind, "version", c.Version, "rows_tried", c.Rows, "rows_opened", c.Opened)
+		if c.Kind == operational && c.Version == store.CurrentKEKVersion() {
+			fatalf("the operational KEK version %d is the one in use, and nobody else may be put under it", c.Version)
+		}
+	}, func(missing []pgstore.MissingKEK) {
+		if reportMissingKEKs(missing, nil, onSet) == nil {
+			infof("every KEK that rows need is here, which was not known at the start")
+		}
+	})
 }
 
 // reportMissingKEKs says loudly which KEKs rows need and this vault was not given, and
@@ -162,6 +214,10 @@ func reportKEKChecks(checks []pgstore.KEKCheck) {
 		case !c.Sampled:
 			logger.Warn("kek check: NOT CHECKED, the rows recorded under this version could not be sampled in time; "+
 				"keep any other copy of this KEK until a start has checked it", args...)
+		case c.LeftBehind:
+			// NOT CHECKED is what key-custody looks for in the journal.
+			logger.Error("kek check: NOT CHECKED, as none of the rows that are left under this version opens. A rotation left them there, "+
+				"because they did not open: they are damaged, or this is not the KEK that it was. Those people cannot be served. Keep any other copy of this KEK", args...)
 		case c.Opened < c.Rows:
 			logger.Warn("kek check: opens SOME of the rows sampled under this version and not all of them; "+
 				"the others are damaged or under another KEK of the same number: keep any other copy of this KEK", args...)

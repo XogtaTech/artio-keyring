@@ -83,6 +83,10 @@ type RotationProgress struct {
 	Elapsed time.Duration
 }
 
+// MaxRowsPerCall is how many rows a caller of the vault may have one call of a rotation look at.
+// What a call records says by it whether it saw every row (leftBehind).
+const MaxRowsPerCall = 20_000
+
 // Rotate re-wraps keys from one KEK version to the current one.
 //
 // The work is a loop of small transactions rather than one large one. A single

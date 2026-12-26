@@ -2,6 +2,31 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.7.1
+
+### Fixed
+- **After a rotation that left a damaged key behind, the vault did not start any more.** v1.7.0 leaves a
+  key that does not open where it is and moves all others. At the next start only such keys were under
+  the old version, none opened, and the start was refused as with a wrong KEK. It goes through now
+  when a rotation is on record that tried every row, and no more are left than it left; the log
+  names the KEK version and `/readyz` has a warning. **What to do about it:** the vault's log of the
+  rotation names the people. Erase them, or purge the retained copy, or bring back that row from a
+  backup; then the old KEK can go. A wrong KEK is refused as before: the one in use always, and a
+  prior one unless a rotation explains it.
+- **A start could take minutes in a rotation or after it,** and `/readyz` said 503 for as long. It read
+  every index entry of the rows that had moved, until a `VACUUM` had removed them, which a long
+  transaction such as a `pg_dump` prevents. With 3 million people that took 24 s, and 6 s once they were in
+  memory; now some milliseconds, and never more than two seconds for each question. **On v1.7.0,** let no long transaction run during a rotation, and run
+  `VACUUM subject` after it, before you restart the vault.
+- What a start cannot find out about the KEKs in two seconds, it finds out beside its work, and then
+  says it. Until then it is in the log, under `warnings` of `/readyz`, and in
+  `artio_keyring_kek_questions_open`. A prior KEK that turns out to be wrong is an error in the log and counts
+  in `artio_keyring_wrong_kek_versions`.
+- `-check-keks` ended with 0 when a KEK had not been tried on the rows in time. It takes up to
+  15 minutes for each question now, and ends with 4 when it still does not know.
+- The line with which the vault says that it listens has the version of the KEK in use, also with a
+  key set.
+
 ## v1.7.0
 
 ### Fixed

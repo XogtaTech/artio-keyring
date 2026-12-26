@@ -46,6 +46,7 @@ type Store struct {
 	// coverage is the cached answer to "which KEK versions hold live keys", so a
 	// readiness probe does not scan the subject table. See coverage.go.
 	coverage            coverageCache
+	keks                kekState // see kekcheck.go
 	propagationSLA      time.Duration
 	complianceWindow    time.Duration
 	role                Role

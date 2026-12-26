@@ -155,8 +155,8 @@ func TestBackgroundRefreshKeepsTheSnapshotCurrent(t *testing.T) {
 func TestCoverageVersionsMatchTheTable(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
-	if v, err := s.coverageVersions(ctx); err != nil || len(v) != 0 {
-		t.Fatalf("empty table: %v %v", v, err)
+	if c, err := s.coverageWithin(ctx, time.Minute); err != nil || len(c.Versions) != 0 {
+		t.Fatalf("empty table: %v %v", c, err)
 	}
 	if _, err := s.Keys(ctx, "d", subjectsN(3)); err != nil {
 		t.Fatal(err)
@@ -165,7 +165,8 @@ func TestCoverageVersionsMatchTheTable(t *testing.T) {
 	if _, err := s.Rotate(ctx, 1, approved(1, 2), 2, 1, nil); err != nil {
 		t.Fatal(err)
 	}
-	v, err := s.coverageVersions(ctx)
+	c, err := s.coverageWithin(ctx, time.Minute)
+	v := c.Versions
 	if err != nil || !v[1] || !v[2] || len(v) != 2 {
 		t.Fatalf("mid-rotation versions = %v %v", v, err)
 	}
