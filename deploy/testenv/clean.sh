@@ -317,7 +317,7 @@ case_pending() {
   pends "an old transaction" "is still open, and can see what was erased or leave something behind: pid" -wait-readers 2s
   docker exec "$PRIMARY" psql -U postgres -qAtc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep%'" >/dev/null
   local was; was=$(q "SELECT encode(dek_ct, 'hex') FROM subject WHERE subject_id = '$(id 401)'"); q "UPDATE subject SET dek_ct = decode('$(cat "$W/keys")', 'hex') WHERE subject_id = '$(id 401)'"
-  pends "the bytes in somebody else's row" "vault's tables: subject, row ("; waits 400; q "UPDATE subject SET dek_ct = decode('$was', 'hex') WHERE subject_id = '$(id 401)'"
+  pends "the bytes in somebody else's row" "vault's tables: public.subject, row ("; waits 400; q "UPDATE subject SET dek_ct = decode('$was', 'hex') WHERE subject_id = '$(id 401)'"
   cleans "and then"; clear_of "then"; gone "what kept it pending"; }
 
 case_cuts() {
@@ -352,7 +352,7 @@ case_kek() {
   say "a rotation, and what has the forms from before it: free space, old statistics, copies"
   local k a who n
   # Statistics as before v1.7.0, with wrapped keys in them, deleted while somebody has an old snapshot.
-  erase 710; q "ALTER TABLE subject ALTER dek_ct SET STATISTICS 100"; q "ANALYZE subject"; pends "statistics of the keys" "into its statistics: subject.dek_ct"; waits 710
+  erase 710; q "ALTER TABLE subject ALTER dek_ct SET STATISTICS 100"; q "ANALYZE subject"; pends "statistics of the keys" "into its statistics: public.subject.dek_ct"; waits 710
   who=$(q "SELECT string_agg(ltrim(split_part(subject_id, ':', 2), '0'), ' ') FROM (SELECT subject_id FROM subject WHERE dek_ct IN (SELECT unnest(histogram_bounds::text::bytea[]) FROM pg_stats WHERE tablename = 'subject' AND attname = 'dek_ct') AND subject_id > 'customer:000900' LIMIT 5) x")
   docker exec -d "$PRIMARY" psql -U postgres -d "$DB" -qc "BEGIN ISOLATION LEVEL REPEATABLE READ" -c "SELECT 1 FROM vault_state" -c "SELECT pg_sleep(300)"; sleep 1
   q "DELETE FROM pg_statistic WHERE starelid = 'subject'::regclass AND staattnum = (SELECT attnum FROM pg_attribute WHERE attrelid = 'subject'::regclass AND attname = 'dek_ct')"; q "ALTER TABLE subject ALTER dek_ct SET STATISTICS 0"
