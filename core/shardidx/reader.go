@@ -59,9 +59,8 @@ func open(path string, rw bool) (*Reader, error) {
 	var f *os.File
 	for try := 0; ; try++ {
 		var err error
-		f, err = os.OpenFile(path, flag, 0) // #nosec G304 -- the path is artio-keyringd's -index flag (UseMappedIndex), the file it built with BuildIndex
-		if err != nil {
-			return nil, fmt.Errorf("shardidx: open: %w", err)
+		if f, _, err = OpenPlain(path, flag); err != nil {
+			return nil, err
 		}
 		if share(f) {
 			break

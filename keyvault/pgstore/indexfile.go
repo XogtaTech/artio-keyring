@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -164,7 +165,7 @@ func zeroRecords(path string, subjects []string) error {
 			return fmt.Errorf("pgstore: zeroing the record of an erased subject: %w", err)
 		}
 	}
-	f, err := os.Open(path) // #nosec G304 -- the operator's own path
+	f, _, err := shardidx.OpenPlain(path, os.O_RDONLY)
 	if err != nil {
 		return err
 	}
@@ -180,15 +181,11 @@ const oldIndex = ".old-"
 // installIndex gives a file that was built the name, and the one that had it another.
 func installIndex(built, path string) error {
 	old := fmt.Sprintf("%s%s%d", path, oldIndex, time.Now().UnixNano())
-	was, err := os.Stat(path)
+	if err := plainIndex(path); err != nil {
+		return err
+	}
+	_, err := os.Lstat(path)
 	if err == nil {
-		if os.Geteuid() == 0 { // as the account that serves it, which has to be able to clean it
-			if st, ok := was.Sys().(*syscall.Stat_t); ok {
-				if err := os.Chown(built, int(st.Uid), int(st.Gid)); err != nil {
-					return fmt.Errorf("pgstore: installing index: %w", err)
-				}
-			}
-		}
 		// Both names, so that there is a whole file under the one in use at every moment.
 		if err = os.Link(path, old); err != nil {
 			err = os.Rename(path, old) // a file system without links
@@ -208,6 +205,61 @@ func installIndex(built, path string) error {
 	return nil
 }
 
+// plainIndex is that the name of the index file is free, or that of a file. A link is not followed,
+// wherever it leads: who made it may be another account than the one that builds.
+func plainIndex(path string) error {
+	at, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("pgstore: the index file: %w", err)
+	}
+	if !at.Mode().IsRegular() {
+		return fmt.Errorf("pgstore: %s is no file, but %s: -index has to name the file itself", path, at.Mode().Type())
+	}
+	return nil
+}
+
+// indexOwner is the account that serves the index file, when root builds it: whoever has the file
+// that is there, or else the directory. It has to be able to clean it.
+func indexOwner(path string) (uid, gid int, ok bool) {
+	if os.Geteuid() != 0 {
+		return 0, 0, false
+	}
+	at, err := os.Lstat(path)
+	if err != nil {
+		if at, err = os.Stat(filepath.Dir(path)); err != nil {
+			return 0, 0, false
+		}
+	}
+	st, ok := at.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, false
+	}
+	return int(st.Uid), int(st.Gid), true
+}
+
+// whose says who can see to a file that this account may not open.
+func whose(file, index string, err error) error {
+	at, e := os.Lstat(file)
+	if !errors.Is(err, fs.ErrPermission) || e != nil {
+		return err
+	}
+	st, ok := at.Sys().(*syscall.Stat_t)
+	if !ok {
+		return err
+	}
+	name := func(id string) string {
+		if u, err := user.LookupId(id); err == nil {
+			return u.Username
+		}
+		return "the account " + id
+	}
+	owner := name(fmt.Sprint(st.Uid))
+	return fmt.Errorf("%w. It belongs to %s, and this runs as %s: as %s run artio-keyringd -index %s -build-index, or -delete-index",
+		err, owner, name(fmt.Sprint(os.Geteuid())), owner, index)
+}
+
 // takeIndexDir waits until nobody else on this host builds this index file or clears up beside it.
 // The lock in the database does not say so of a file on a standby's host.
 func takeIndexDir(ctx context.Context, path string) (release func(), err error) {
@@ -225,7 +277,7 @@ func takeIndexDir(ctx context.Context, path string) (release func(), err error) 
 }
 
 func tryIndexDir(path string) (release func(), free bool, err error) {
-	f, err := os.Open(path + ".name") // #nosec G304 -- beside the operator's own path
+	f, _, err := shardidx.OpenPlain(path+".name", os.O_RDONLY)
 	if errors.Is(err, fs.ErrNotExist) {
 		return func() {}, true, nil // no build of this release has been here
 	} else if err != nil {
@@ -266,7 +318,7 @@ func sweepIndex(ctx context.Context, path string, erased []string, marks []int64
 	}
 	for _, f := range others {
 		if err := shardidx.Remove(f); err != nil {
-			return fmt.Errorf("pgstore: what a build that was killed has left: %w: %s", err, f)
+			return fmt.Errorf("pgstore: what a build that was killed has left: %w: %s", whose(f, path, err), f)
 		}
 	}
 	for _, f := range olds {
@@ -283,18 +335,18 @@ func sweepIndex(ctx context.Context, path string, erased []string, marks []int64
 			err = cleanRecords(ctx, f, erased, marks)
 		}
 		if err != nil {
-			return fmt.Errorf("pgstore: an index file from before, %s: %w", f, err)
+			return fmt.Errorf("pgstore: an index file from before, %s: %w", f, whose(f, path, err))
 		}
 	}
 	return nil
 }
 
 func sameFile(a, b string) (bool, error) {
-	x, err := os.Stat(a)
+	x, err := os.Lstat(a)
 	if err != nil {
 		return false, fmt.Errorf("pgstore: beside the index file: %w", err)
 	}
-	y, err := os.Stat(b)
+	y, err := os.Lstat(b)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	} else if err != nil {
@@ -312,6 +364,9 @@ func OldIndexFiles(path string) int {
 // DeleteIndex overwrites and removes an index file and everything beside it, and returns the name
 // under which an operator then says that it is no more.
 func DeleteIndex(ctx context.Context, path string) (name string, err error) {
+	if err := plainIndex(path); err != nil {
+		return "", err
+	}
 	name = indexName(path)
 	release, err := takeIndexDir(ctx, path)
 	if err != nil {
@@ -324,7 +379,7 @@ func DeleteIndex(ctx context.Context, path string) (name string, err error) {
 	if OldIndexFiles(path) > 0 {
 		return "", shardidx.ErrInUse
 	}
-	return name, shardidx.Remove(path)
+	return name, whose(path, path, shardidx.Remove(path))
 }
 
 // indexName is an index file's own name, which is kept beside it: hosts and containers change

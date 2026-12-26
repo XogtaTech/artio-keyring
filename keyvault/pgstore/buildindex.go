@@ -53,6 +53,9 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 	if s.Role() == RoleReadOnly {
 		return 0, fmt.Errorf("%w: build the index with the primary's DSN; a daemon that serves a standby can use the file", ErrReadOnly)
 	}
+	if err := plainIndex(path); err != nil {
+		return 0, err
+	}
 	// Held to the end, on a session of its own: a file that is built from what the database had
 	// before an erasure, and gets its name after it, has the erased key. A run of artio-keyringd
 	// clean waits until none is being built.
@@ -104,6 +107,9 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 	}
 	defer func() { _ = shardidx.Remove(tmp) }()
 	defer w.Discard()
+	if uid, gid, ok := indexOwner(path); ok {
+		w.GiveTo(uid, gid)
+	}
 
 	var datasets []string
 	bitOf := map[string]int{}

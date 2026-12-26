@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,23 +17,23 @@ import (
 	"github.com/xogtatech/artio-keyring/keyvault/remains"
 )
 
-// blocksOf is a second name of a file, elsewhere: what a disk still has of it once it is removed.
-func blocksOf(t *testing.T, path string) string {
+// zeroed is what each file had just before it lost its name: true for nothing but zeros.
+func zeroed(t *testing.T) func(path string) bool {
 	t.Helper()
-	b := filepath.Join(t.TempDir(), "blocks")
-	if err := os.Link(path, b); err != nil {
-		t.Fatal(err)
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	shardidx.Overwritten = func(path string, f *os.File) {
+		raw, err := io.ReadAll(io.NewSectionReader(f, 0, 1<<40))
+		mu.Lock()
+		defer mu.Unlock()
+		seen[path] = err == nil && len(raw) > 0 && len(bytes.Trim(raw, "\x00")) == 0
 	}
-	return b
-}
-
-func allZero(t *testing.T, file string) bool {
-	t.Helper()
-	raw, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { shardidx.Overwritten = nil })
+	return func(path string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return seen[path]
 	}
-	return len(raw) > 0 && len(bytes.Trim(raw, "\x00")) == 0
 }
 
 func sweep(t *testing.T, path string, erased []string, marks []int64) error {
@@ -60,7 +62,7 @@ func TestTheIndexFileBeforeIsOverwritten(t *testing.T) {
 	ctx := context.Background()
 	subs := subjectsN(300)
 	daemon, path := builtStore(t, s, subs, "orders")
-	first := blocksOf(t, path)
+	zeros := zeroed(t)
 	gone, _ := rowCT(t, s, subs[5])
 	stays, _ := rowCT(t, s, subs[6])
 
@@ -70,6 +72,8 @@ func TestTheIndexFileBeforeIsOverwritten(t *testing.T) {
 	if n := OldIndexFiles(path); n != 1 {
 		t.Fatalf("%d files from before, want the one that the daemon has open", n)
 	}
+	olds, _, _ := besideIndex(path)
+	first := olds[0]
 	for _, id := range subs {
 		if _, _, ok, _ := daemon.index.ResolveKey(id); !ok {
 			t.Fatalf("the daemon lost %s", id)
@@ -99,7 +103,8 @@ func TestTheIndexFileBeforeIsOverwritten(t *testing.T) {
 	go next.KeepIndexClean(keep, slog.New(slog.DiscardHandler))
 	for until := time.Now().Add(10 * time.Second); OldIndexFiles(path) > 0 && time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
 	}
-	if OldIndexFiles(path) != 0 || !allZero(t, first) {
+	stop()
+	if OldIndexFiles(path) != 0 || !zeros(first) {
 		t.Error("the file from before was not overwritten")
 	}
 	for _, id := range subs[6:] {
@@ -126,19 +131,20 @@ func TestABuildThatWasKilled(t *testing.T) {
 	if err := os.Link(path, path+".old-1"); err != nil {
 		t.Fatal(err)
 	}
-	var blocks []string
+	zeros := zeroed(t)
+	var made []string
 	for _, name := range []string{path + ".building", path + ".old-2", filepath.Join(filepath.Dir(path), ".shardidx-keyed-7"), filepath.Join(filepath.Dir(path), ".shardidx-blob-7")} {
 		if err := os.WriteFile(name, whole, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		blocks = append(blocks, blocksOf(t, name))
+		made = append(made, name)
 	}
 	if _, err := s.BuildIndex(ctx, path); err != nil {
 		t.Fatal(err)
 	}
-	for i, b := range blocks {
-		if !allZero(t, b) {
-			t.Errorf("leftover %d was removed as it was", i)
+	for _, name := range made {
+		if !zeros(name) {
+			t.Errorf("%s was removed as it was", name)
 		}
 	}
 	left, _ := os.ReadDir(filepath.Dir(path))
@@ -155,7 +161,7 @@ func TestABuildThatWasKilled(t *testing.T) {
 	if err := os.Link(path, path+".old-3"); err != nil {
 		t.Fatal(err)
 	}
-	if err := sweep(t, path, nil, nil); err != nil || OldIndexFiles(path) != 0 || allZero(t, path) {
+	if err := sweep(t, path, nil, nil); err != nil || OldIndexFiles(path) != 0 || zeros(path) {
 		t.Errorf("a second name of the file in use: %v, %d left", err, OldIndexFiles(path))
 	}
 }
@@ -192,6 +198,8 @@ func TestAnIndexFileThatCannotBeCleaned(t *testing.T) {
 		}
 		if err := s.cleanIndexFile(ctx, c, path); err == nil {
 			t.Errorf("%s cannot be written, and counts as clean", f)
+		} else if f != path && !strings.Contains(err.Error(), "It belongs to ") {
+			t.Errorf("%s: it does not say who can see to it: %v", f, err)
 		}
 		if err := os.Chmod(f, 0o600); err != nil {
 			t.Fatal(err)
@@ -222,10 +230,47 @@ func TestAnIndexFileThatCannotBeCleaned(t *testing.T) {
 	if err := daemon.index.mapped.Load().Close(); err != nil {
 		t.Fatal(err)
 	}
-	blocks := blocksOf(t, path)
+	zeros := zeroed(t)
 	name, err := DeleteIndex(ctx, path)
 	left, _ := os.ReadDir(filepath.Dir(path))
-	if err != nil || name != indexName(path) || len(left) != 1 || !strings.HasSuffix(left[0].Name(), ".name") || !allZero(t, blocks) {
+	if err != nil || name != indexName(path) || len(left) != 1 || !strings.HasSuffix(left[0].Name(), ".name") || !zeros(path) {
 		t.Errorf("deleted: %q, %v; left are %v", name, err, left)
+	}
+}
+
+// The directory belongs to the account that serves the file, and root may build. Nothing that is put
+// there leads anywhere else.
+func TestABuildFollowsNoLink(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "orders", subjectsN(20)); err != nil {
+		t.Fatal(err)
+	}
+	theirs := filepath.Join(t.TempDir(), "theirs")
+	for _, name := range []string{"resolve.idx.building", ".shardidx-1", ".shardidx-keyed-1", "resolve.idx.old-1", "resolve.idx", "resolve.idx.name"} {
+		for i, link := range []func(a, b string) error{os.Symlink, os.Link} {
+			soft := i == 0
+			if err := os.WriteFile(theirs, []byte("their own"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "resolve.idx")
+			if err := link(theirs, filepath.Join(filepath.Dir(path), name)); err != nil {
+				t.Fatal(err)
+			}
+			_, err := s.BuildIndex(ctx, path)
+			raw, e := os.ReadFile(theirs)
+			at, e2 := os.Lstat(theirs)
+			if e != nil || e2 != nil || string(raw) != "their own" || at.Mode().Perm() != 0o600 {
+				t.Errorf("%s: the file elsewhere has %q (%v), and the build ended with %v", name, raw, e, err)
+			}
+			if err == nil {
+				if in, e := os.Lstat(path); e != nil || !in.Mode().IsRegular() {
+					t.Errorf("%s: what is in use is %v (%v)", name, in, e)
+				}
+			}
+			if name == "resolve.idx" && (err == nil || soft && !strings.Contains(err.Error(), "-index has to name the file itself")) {
+				t.Errorf("%s: the name in use leads elsewhere, and the build says %v", name, err)
+			}
+		}
 	}
 }
