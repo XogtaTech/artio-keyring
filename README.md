@@ -322,7 +322,8 @@ Operational flags worth knowing:
   slower, and nobody gets another key. The log of a start and `/readyz` warn when there was no memory for
   somebody. `artio_keyring_index_people{where="database"}` says how many are asked for there, for want of
   memory or because they were linked. The number goes down as they are asked for while there is room
-  again. The cure is a build, and a start with it.
+  again. The cure is a build, and a start with it. Where several daemons serve from one file, the numbers are
+  approximate: each counts what it hears of, and looks every ten minutes at what the others did to the file.
 - **Whoever was erased, or linked since the build,** needs no memory at a start: their record in the file is
   zeroed and the database answers. Erased people are remembered while there is room, at some 125 bytes each,
   as that saves a query. Two kinds always are: those of the last ten minutes, and, where the daemon cannot

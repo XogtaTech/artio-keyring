@@ -844,8 +844,11 @@ func (ix *Index) change(apply func(*shardSet, *shardidx.Reader)) {
 }
 
 func (ix *Index) noteErased(set *shardSet, mapped *shardidx.Reader, subjects []string, at time.Time) {
-	held, out := 0, 0
-	defer func() { ix.count(held, out, true) }()
+	held, out, zeroed := 0, 0, 0
+	defer func() {
+		ix.count(held, out, true)
+		take(&ix.away, int64(zeroed))
+	}()
 	g := byShard(len(subjects), func(i int) string { return subjects[i] })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -862,6 +865,10 @@ func (ix *Index) noteErased(set *shardSet, mapped *shardidx.Reader, subjects []s
 			switch was := sh.drop(s); {
 			case was > 0:
 				held--
+			case !again && mapped != nil && mapped.Erased(s):
+				// Linked before, or another daemon that serves from this file was faster. Nobody who
+				// waits for room is one less by that.
+				zeroed++
 			case !again && !inFile(mapped, s):
 				out-- // they were in the database alone
 			}

@@ -374,6 +374,29 @@ func TestTheWatermarkIsBeforeEverythingOpen(t *testing.T) {
 	}
 }
 
+// Each night it is asked whether a build pays, and that does not read the whole table.
+func TestAskingWhetherItPaysReadsLittle(t *testing.T) {
+	_, pool := testStore(t)
+	ctx := context.Background()
+	do(t, pool,
+		`INSERT INTO subject (subject_id, canonical_id, created_at) SELECT 'p:' || i, 'p:' || i, now() - interval '1 day' + i * interval '1 second' FROM generate_series(1, 80000) i`,
+		`INSERT INTO identity_link (subject_id, master_id, authority, reference, linked_at) SELECT 'p:' || i, 'p:' || i + 1, 'mdm', 'ref', now() - i * interval '1 hour' FROM generate_series(1, 200) i`,
+		`VACUUM ANALYZE subject`, `ANALYZE identity_link`)
+	for name, q := range map[string]string{"by when they came": youngSQL, "by when they were linked": oldAndLinkedSQL} {
+		rows, err := pool.Query(ctx, `EXPLAIN `+strings.ReplaceAll(q, "$1", `(now() - interval '3 hours')`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if all := strings.Join(plan, "\n"); strings.Contains(all, "Seq Scan on subject") {
+			t.Errorf("%s:\n%s", name, all)
+		}
+	}
+}
+
 // A build that waits for another holds up no VACUUM. When it is its turn it looks again: a clean-up
 // can have begun, and the other can have built what was wanted.
 func TestABuildThatWaitsForAnother(t *testing.T) {

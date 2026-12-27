@@ -260,6 +260,13 @@ var buildPiece = 20_000
 // afterPiece, when a test sets it, runs after each piece, with the last one that was in it.
 var afterPiece func(last string)
 
+// Whoever may be outside a file: by when they came, and by when they were linked. Each has an index of
+// its own. One query for both would read the whole table.
+const (
+	youngSQL        = `SELECT subject_id FROM subject WHERE shredded_at IS NULL AND created_at > $1`
+	oldAndLinkedSQL = `SELECT subject_id, created_at > $1` + linkedSince + ` AND shredded_at IS NULL`
+)
+
 // IndexPays is whether a new index file is worth a build, and says why or why not: when there is none
 // or none that can be used, or when a tenth of the people are not in it or of its records are zeroed. It never is while a run
 // of the clean-up is at work, which would wait for it.
@@ -289,20 +296,28 @@ func (s *Store) IndexPays(ctx context.Context, path string) (pays bool, why stri
 	// since is not, or not as they are now, and is asked of the database.
 	zeroed := r.Zeroed()
 	p := People{File: r.Total() - zeroed}
+	since := []any{time.Unix(0, r.Watermark()).UTC()}
 	var id string
-	var linked bool
-	if err := s.stream(ctx, `SELECT subject_id, linked FROM (
-			SELECT subject_id, created_at, canonical_id IN (`+linkedGroups+`) AS linked FROM subject WHERE shredded_at IS NULL) s
-		WHERE linked OR created_at > $1`, []any{time.Unix(0, r.Watermark()).UTC()}, []any{&id, &linked}, func() bool {
-		in := r.Has(id)
-		if in && linked {
-			p.File--
-		}
-		if !in || linked {
+	var young bool
+	err = s.stream(ctx, youngSQL, since, []any{&id}, func() bool {
+		if !r.Has(id) {
 			p.Memory++
 		}
 		return true
-	}); err != nil {
+	})
+	if err == nil {
+		err = s.stream(ctx, oldAndLinkedSQL, since, []any{&id, &young}, func() bool {
+			switch {
+			case r.Has(id):
+				p.File--
+				p.Memory++
+			case !young: // or counted above
+				p.Memory++
+			}
+			return true
+		})
+	}
+	if err != nil {
 		return false, "", fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
 	}
 	why = fmt.Sprintf("%d people are in it and %d are not, and %d of its records are empty", p.File, p.Memory, zeroed)

@@ -435,6 +435,14 @@ func (r *Reader) Has(subject string) bool {
 	return ok
 }
 
+// Erased is whether the file has a record of a subject that is zeroed: Has says no of that one, as of
+// somebody of whom there never was any.
+func (r *Reader) Erased(subject string) bool {
+	defer runtime.KeepAlive(r)
+	i, _ := r.findKeyed(subject)
+	return i >= 0 && r.recordAt(i)[recFlags] == flagErased
+}
+
 // Erase zeroes a subject's record in place, keeping only its hash so the file
 // stays searchable, and reports whether a record was there to zero.
 //
