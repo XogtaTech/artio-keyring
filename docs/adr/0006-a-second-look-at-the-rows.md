@@ -30,7 +30,18 @@ in the table's file, and that a new reader does not see, was left there or is on
 4. If each row of the page is among them, **the page is good.** A row that is not is a suspect.
 
 The reader's view is always from after the page was read. A row that was left is seen by no new reader, so a page with
-one is never good. The other way round a page can look worse than it is, never better.
+one is never good. The other way round a page can look worse than it is, never better. That rests on each question
+being a statement of its own with a new view: `READ COMMITTED`, no transaction around it, whatever the login's default
+is. And the erasures that a run is about were visible before it took them on.
+
+**What was not read whole and understood is not good.** A file that is missing or shorter than the server says, a page
+whose header is none, a line pointer that leads out of the page, a row that is too short to be one: each keeps its
+page from being good. A page of zeros is one that is not in use yet, and is good. Pages that are missing are good only
+when the server says, asked after the reading, that the same file is that short now.
+
+**It is the same file all the while.** A rewrite of the table makes a new one, and then all pages are to be looked at
+from the start. So the file's name is asked for before and after each round, and once more under the lock with which
+the pass begins.
 
 ### The rounds
 
@@ -40,29 +51,51 @@ pending and names what is left.
 
 **A page has to be good only once in a run.** What a run is about is older than the run. If the page has none of it
 left at one moment, it gets none later: no new version of a row has an old form of a key, and rows do not go from one
-page to another but by a rewrite of the table. A rewrite makes a new file, and then all pages are to be looked at
-anew.
+page to another but by a rewrite of the table. What a later change leaves is of a later erasure, and of the next run.
 
 **It comes before the pass over the free space, and not after it.** Postgres tidies a page when somebody changes it:
 the old row is gone then, and its bytes stay in the page. Seen: after that this look finds nothing, and the key is in
 the file, on both sides, after a `VACUUM` too. The pass overwrites it, if it comes later. A row that was tidied away
 before the look is no concern of this look and is one of the pass; one that is there makes the page a suspect.
 
+The pass of a run may begin only when the look of the same run is through on both sides. One that goes on from an
+earlier run covers that earlier run alone, as today.
+
+### Where it begins the next time
+
+At the pages that changed since it was last through. That place in the log is its own and not the pass's, and each
+side has one, for its server, timeline and file. It is taken before the first round and written only when every page
+of that side was good. With the pass's place a run that ended early could lose pages.
+
 ### What it does not fall for
 
 - **A place that was used again.** Between reading and asking the old row can go and a new one get its place. Its
   `xmin` is another one, so it does not count for the old one.
-- **A page that is marked wrongly as visible to everybody.** Postgres shows all its rows without a look at them. So a
-  row on such a page that says that it was replaced is a suspect, whatever is seen.
+- **A page that is marked wrongly as visible to everybody.** Postgres shows all its rows without a look at them, and
+  the mark in memory can be another one than in the file. So a row that says that it was replaced is a suspect on
+  every page, also when it is seen, unless the transaction that it names is known to have been taken back. That is
+  asked of Postgres (`pg_xact_status`, and `pg_get_multixact_members` for a group). No answer is an answer against the
+  page.
+- **The clean-up's own changes.** It fills free space with a change that it takes back, so that a row names a
+  transaction that never was. On the primary somebody notes that at the row, and the note is not in the log. A standby
+  may never get it. Without the question above such a page would be a suspect there in every run.
 - **A row on its way.** One that is not committed yet is seen by nobody. The page is a suspect until it is.
 
 ### The standby
 
-It answers readers too, so it does the same by itself: its own files, asked of its own server, once it has replayed
-the primary's checkpoint. That is better than to conclude from the primary, as its files can differ, after a failover
-or an older image. Only the primary's `VACUUM` takes rows away, so **the rounds are common to both.** Alone it does
-not settle: seen, with 1,800 pages that were never good. A look there can be cancelled when the replay needs a row's
-place (`max_standby_streaming_delay`); it asks for few pages at once, and again.
+It answers readers too, so it does the same by itself: its own files, asked of its own server. That is better than to
+conclude from the primary, as its files can differ, after a failover or an older image. Only the primary's `VACUUM`
+takes rows away, so **the rounds are common to both.** Alone it does not settle: seen, with 1,800 pages that were
+never good.
+
+- It is asked only once it has replayed the run's beginning and the round's checkpoint. One that is behind still shows
+  a row that was erased, and its page would be good. Its own checkpoint does something only after a new one of the
+  primary's.
+- A look can be cancelled when the replay needs a row's place (`max_standby_streaming_delay`). It is for few pages,
+  and is made again.
+- With somebody who reads there for long, the replay waits, for ever if that setting is -1. With
+  `hot_standby_feedback` on, the old rows stay on the primary as well. Then pages do not get good, or no answer comes.
+  The wait has an end, and what is said names who reads.
 
 ### Whose word it is
 
@@ -107,8 +140,15 @@ On a pair with 1 million people, both sides together: 3 rounds with one at work,
   itself.
 - The page that somebody tidies between the two: the key is overwritten before anything is said to be gone. With the
   order turned round this has to be red.
-- A place that is used again between reading and asking.
+- A file that is missing, one that is too short, a page with a broken header, a line pointer that leads out of the
+  page.
+- A rewrite of the table between two rounds.
+- A row that names a transaction that was taken back, on a standby that never got the note of it, on a page that
+  everybody sees.
 - A page with the mark that everybody sees it, set wrongly.
+- A standby that is held behind the erasure while it is asked, and one on which somebody reads.
+- A place that is used again between reading and asking.
+- A run that ends early: the next one looks at the pages that this one did not get to.
 - Links and erasures all the while, on both sides: it gets through.
 - Each with the first look taken out, so that this one is tested and not the other.
 
