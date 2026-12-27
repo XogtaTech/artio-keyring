@@ -1,6 +1,7 @@
 package set
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -263,6 +264,32 @@ func TestRootLooksAtASetThatLiesByItself(t *testing.T) {
 			t.Errorf("%s is the service's: %v", name, err)
 		}
 	}
+	// By a link of root's that leads to one in a directory of the service's, which can lead elsewhere any time.
+	theirs, by := filepath.Join(w.dir, "theirs"), filepath.Join(w.dir, "by a link")
+	if err := errors.Join(os.Mkdir(theirs, 0o700), os.Symlink(alone, filepath.Join(theirs, "on")), os.Symlink("theirs/on", by)); err != nil {
+		t.Fatal(err)
+	}
+	asIfRoot(t, map[string]int{"theirs": 1000})
+	if err := LookAsRoot(by); err == nil || !strings.Contains(err.Error(), "belongs to the account 1000") {
+		t.Errorf("by a link in the service's directory: %v", err)
+	}
+	asIfRoot(t, nil)
+	if err := LookAsRoot(by); err != nil {
+		t.Errorf("by links that are all root's: %v", err)
+	}
+	// And one that is kept beside the one in use.
+	kept := filepath.Join(filepath.Dir(Current(w.base)), "kept")
+	if err := copyTree(alone, kept); err != nil {
+		t.Fatal(err)
+	}
+	if err := LookAsRoot(kept); err != nil {
+		t.Errorf("one that is kept: %v", err)
+	}
+	setting(t, filepath.Join(kept, identityDir), "X_FILE="+secret)
+	if err := LookAsRoot(kept); err == nil || !strings.Contains(err.Error(), "not a file that the service may read") {
+		t.Errorf("one that is kept, and names a file of root's alone: %v", err)
+	}
+
 	setting(t, filepath.Join(alone, identityDir), "X_FILE="+secret)
 	if err := look(nil); err == nil || !strings.Contains(err.Error(), "not a file that the service may read") {
 		t.Errorf("a file of root's alone: %v", err)
