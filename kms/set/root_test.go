@@ -6,13 +6,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/xogtatech/artio-keyring/kms/open"
 )
 
 // asIfRoot has everything here belong to root, but for what belongs says. The files are the test's own.
 func asIfRoot(t *testing.T, belongs map[string]int) {
 	t.Helper()
 	was, isRoot := ownerOf, asRoot
-	t.Cleanup(func() { ownerOf, asRoot = was, isRoot })
+	t.Cleanup(func() { ownerOf, asRoot = was, isRoot; rootsCommand.Store(false) })
 	asRoot = func() bool { return true }
 	ownerOf = func(fi fs.FileInfo) owner { return owner{belongs[fi.Name()], 7} }
 }
@@ -64,7 +66,7 @@ func TestRootWorksOnlyWhereNobodyElseCanChangeAnything(t *testing.T) {
 		}, map[string]int{"ca.pem": 1000}, "belongs to the account 1000"},
 		"a credential of Google's that is the service's": {func(w *world) {
 			setting(t, filepath.Join(Current(w.base), identityDir), "GOOGLE_APPLICATION_CREDENTIALS=@login")
-		}, map[string]int{"login": 1000}, "belongs to the account 1000"},
+		}, map[string]int{"login": 1000}, ""},
 		"a CA that is called a secret too": {func(w *world) {
 			setting(t, filepath.Join(Current(w.base), identityDir), "X_FILE=@login\nVAULT_CACERT=@login")
 		}, map[string]int{"login": 1000}, "belongs to the account 1000"},
@@ -85,6 +87,10 @@ func TestRootWorksOnlyWhereNobodyElseCanChangeAnything(t *testing.T) {
 			}
 			if err := vet(w.base); (c.says == "") != (err == nil) {
 				t.Errorf("before a command: %v", err)
+			}
+			t.Chdir(w.dir)
+			if err := vet(filepath.Base(w.base)); (c.says == "") != (err == nil) {
+				t.Errorf("by a path from here: %v", err)
 			}
 			if after := snapshotOf(t, theirs); after != before {
 				t.Errorf("elsewhere is %s now", after)
@@ -188,6 +194,40 @@ func TestAnIdentityNamesNoFileThatTheServiceMayNotRead(t *testing.T) {
 	}
 	if err := forRoot(id); err != nil && strings.Contains(err.Error(), "501") == false {
 		t.Errorf("%v", err)
+	}
+}
+
+// A credential of Google's can name a file to be read. For root's command that is root's to say, and for a
+// daemon, whoever it runs as, it is as whoever mounted it wants it.
+func TestWhoMayNameAFileInACredential(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "google.json")
+	if err := os.WriteFile(file, []byte(`{"type":"external_account","audience":"a","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"https://sts.googleapis.com/v1/token","credential_source":{"file":"/root/x"}}`), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	s := settings{"GOOGLE_KMS_KEY_RING": "projects/my-project/locations/europe-west3/keyRings/artio", "GOOGLE_APPLICATION_CREDENTIALS": file}
+	asIfRoot(t, map[string]int{"google.json": 1000})
+	if _, err := open.New("gcp-kms", s); err != nil {
+		t.Errorf("a daemon: %v", err)
+	}
+	rootsCommand.Store(true)
+	if _, err := open.New("gcp-kms", s); err == nil || !strings.Contains(err.Error(), "it belongs to the account 1000") {
+		t.Errorf("root's command, and a credential of the service's: %v", err)
+	}
+	t.Setenv("SUDO_UID", "1000")
+	if _, err := open.New("gcp-kms", s); err != nil {
+		t.Errorf("one of whoever used sudo: %v", err)
+	}
+	t.Setenv("SUDO_UID", "")
+	asIfRoot(t, nil)
+	rootsCommand.Store(true)
+	if _, err := open.New("gcp-kms", s); err != nil {
+		t.Errorf("root's own: %v", err)
+	}
+	// And a command of root's is one from its first look at the directory.
+	rootsCommand.Store(false)
+	_ = forRoot(t.TempDir())
+	if !rootsCommand.Load() {
+		t.Error("root's command is taken for a daemon")
 	}
 }
 

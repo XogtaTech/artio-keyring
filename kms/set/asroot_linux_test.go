@@ -141,16 +141,27 @@ func withLogin(t *testing.T, id string) {
 	}
 }
 
+// give is chown -R uid:service, and chmod -R u=rX,g=rX,o= when the group is to read it.
+func give(dir string, uid int, group bool) error {
+	return filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if err = errors.Join(err, os.Lchown(p, uid, service)); err != nil || !group || e.Type()&fs.ModeSymlink != 0 {
+			return err
+		}
+		if e.IsDir() {
+			return os.Chmod(p, 0o550)
+		}
+		return os.Chmod(p, 0o440)
+	})
+}
+
 // A directory that was the service's, and that is given to root as the README says, login and all.
 func TestAsRootInOneThatWasTheServices(t *testing.T) {
 	w := rootWorld(t)
 	a := w.approver("a")
 	withLogin(t, a.target.Identity)
 	w.must(Init(ctx, log, w.base, vaultID, plain(), a.target))
-	for _, c := range []string{"chown -R 1000:1000", "chown -R root:1000", "chmod -R u=rX,g=rX,o="} {
-		if out, err := exec.Command("sh", "-c", c+` "$0"`, w.base).CombinedOutput(); err != nil {
-			t.Fatalf("%s: %v, %s", c, err, out)
-		}
+	if err := errors.Join(give(w.base, service, false), give(w.base, 0, true)); err != nil {
+		t.Fatal(err)
 	}
 	if err := vet(w.base); err != nil {
 		t.Fatal(err)

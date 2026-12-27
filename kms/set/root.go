@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -27,6 +28,19 @@ var ownerOf = func(fi fs.FileInfo) owner {
 		return owner{int(st.Uid), int(st.Gid)}
 	}
 	return owner{-1, -1}
+}
+
+// rootsCommand is that this process is a command that root gave for a vault's directory, and not a daemon,
+// which can be root in a container of its own and has whatever is mounted there.
+var rootsCommand atomic.Bool
+
+// MayNameAFile implements kms.Wary. Root reads a file that a credential names for it only when nobody but
+// root says which: a credential can be the service's own (isLogin).
+func (s settings) MayNameAFile(credential fs.FileInfo) error {
+	if uid := ownerOf(credential).uid; rootsCommand.Load() && uid != 0 && uid != sudoer() {
+		return fmt.Errorf("it belongs to the account %d, and root takes no such file from another account: give it to root, of mode 0440 and with the service's group", uid)
+	}
+	return nil
 }
 
 var asRoot = func() bool { return os.Geteuid() == 0 }
@@ -80,6 +94,7 @@ func forRoot(base string) error {
 	if !asRoot() {
 		return nil
 	}
+	rootsCommand.Store(true)
 	fi, err := os.Lstat(base)
 	if err == nil && !fi.IsDir() {
 		err = fmt.Errorf("%s is not a directory", base)
@@ -236,10 +251,15 @@ func vet(base string, identities ...string) error {
 }
 
 // isLogin is whether a file in a set may be the service's own, as its credentials have been: one beside
-// the settings of an identity, which are root's, that they do not name as anything else. A CA, or a
-// credential of Google's, says whom to trust or what else to read, and is root's. The settings
-// themselves are too. A file that they do not name is read by nobody.
+// the settings of an identity, which are root's, that they do not name as anything else. A CA says whom to
+// trust, and is root's. The settings themselves are too. A credential of Google's can name another
+// file, which root reads for nobody else (MayNameAFile). A file that they do not name is read by
+// nobody.
 func isLogin(path string) bool {
+	path, err := filepath.Abs(path) // as what is beside the settings is named in them
+	if err != nil {
+		return false
+	}
 	dir, file := filepath.Split(path)
 	if file == settingsFile {
 		return false
@@ -258,7 +278,13 @@ func isLogin(path string) bool {
 		return false
 	}
 	for name, v := range s {
-		if !filepath.IsAbs(v) || strings.HasSuffix(name, "_FILE") || name == "RANGER_KMS_KEYTAB" {
+		if strings.HasSuffix(name, "_FILE") || name == "RANGER_KMS_KEYTAB" || name == "GOOGLE_APPLICATION_CREDENTIALS" {
+			continue
+		}
+		if !filepath.IsAbs(v) {
+			if namesAFile(name) {
+				return false // which file is not known here
+			}
 			continue
 		}
 		if named, err := os.Stat(v); err == nil && os.SameFile(is, named) {

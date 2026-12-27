@@ -12,6 +12,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -79,17 +81,23 @@ type credentialFile struct {
 	} `json:"credential_source"`
 }
 
-func newIdentity(client *http.Client, supplied, path string) (identity, error) {
+func newIdentity(client *http.Client, supplied, path string, mayNameAFile func(fs.FileInfo) error) (identity, error) {
 	id := identity{client: client, metadata: metadataServer, supplied: supplied, secrets: [][]byte{[]byte(supplied)}}
 	if supplied != "" || path == "" {
 		return id, nil
 	}
 	const name = "GOOGLE_APPLICATION_CREDENTIALS"
-	fi, err := os.Stat(path) // #nosec G304 G703 -- the operator's GOOGLE_APPLICATION_CREDENTIALS
+	// Opened once and read once: what is said of the file is said of what is in raw.
+	file, err := os.Open(path) // #nosec G304 G703 -- the operator's GOOGLE_APPLICATION_CREDENTIALS
 	if err != nil {
 		return id, fmt.Errorf("%s: %w", name, err)
 	}
-	raw, err := os.ReadFile(path) // #nosec G304 G703 -- the operator's GOOGLE_APPLICATION_CREDENTIALS
+	defer func() { _ = file.Close() }()
+	fi, err := file.Stat()
+	if err != nil {
+		return id, fmt.Errorf("%s: %w", name, err)
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, 1<<20))
 	if err != nil {
 		return id, fmt.Errorf("%s: %w", name, err)
 	}
@@ -123,6 +131,9 @@ func newIdentity(client *http.Client, supplied, path string) (identity, error) {
 	case "external_account":
 		if f.CredentialSource.File == "" {
 			return id, fmt.Errorf("%s: %s gets its token from something other than a file, and only a file is taken here (credential_source.file)", name, path)
+		}
+		if err := mayNameAFile(fi); err != nil {
+			return id, fmt.Errorf("%s: %s names the file %s, which would be read: %w", name, path, f.CredentialSource.File, err)
 		}
 		if t := f.CredentialSource.Format.Type; t != "" && t != "text" && (t != "json" || f.CredentialSource.Format.Field == "") {
 			return id, fmt.Errorf("%s: %s: the format of credential_source is neither text nor json with a subject_token_field_name", name, path)
