@@ -50,6 +50,23 @@ for m in $modules; do
 	)
 done
 
+# Who may read and change a vault's key directory is a matter of accounts, so these tests need root to
+# give files away. They change nothing outside their own temporary directory.
+echo "== as root"
+if [ "$(uname)" = Linux ] && { [ "$(id -u)" = 0 ] || [ "${CI:-}" = true ]; }; then
+	as=; [ "$(id -u)" = 0 ] || as="sudo -n"
+	bins=$(mktemp -d)
+	chmod 755 "$bins" # the tests start themselves again as another account
+	(cd kms && CGO_ENABLED=0 go test -c -o "$bins/set" ./set)
+	(cd core && CGO_ENABLED=0 go test -c -o "$bins/secretenv" ./secretenv)
+	for t in "set TestAsRootForAService" "set TestAsRootInADirectoryOfTheServices" "secretenv TestASecretOfRoots"; do
+		out=$(cd "$bins" && $as "./${t% *}" -test.v -test.run "^${t#* }\$" 2>&1) || { echo "$out" >&2; exit 1; }
+		echo "$out" | grep -- "^--- PASS: ${t#* } " || { echo "$out" >&2; echo "${t#* } did not run" >&2; exit 1; }
+	done
+	rm -r "$bins"
+	roots=ran
+fi
+
 echo "== shared proxy rule vectors"
 # testdata/proxy-conformance.json is a copy of artio-ingest's
 # docs/proxy-conformance.json, the test vectors of the estate's one outbound
@@ -87,3 +104,4 @@ cat <<'GAPS'
     database is tested; that it is gone from every backup and replica is a
     property of the estate, not of this repository.
 GAPS
+[ -n "${roots:-}" ] || echo "  - Root's directories. Those tests need root on Linux, and were skipped here."
