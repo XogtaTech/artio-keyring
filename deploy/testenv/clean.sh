@@ -187,7 +187,7 @@ def go(n):
         if os.path.exists(w + "/enough"): return
         urllib.request.urlopen(urllib.request.Request(url + "/v1/link", json.dumps({"subject": f"customer:{i:06d}", "master": f"customer:{i + 4:06d}", "authority": "mdm", "reference": "test"}).encode(), h), timeout=30).read()
         with open(f"{w}/linked-{n}", "a") as f: f.write("x")
-        time.sleep(0.004)
+        time.sleep(0.01)
 ts = [threading.Thread(target=go, args=(n,)) for n in range(4)]
 [t.start() for t in ts]; [t.join() for t in ts]
 PY
@@ -197,13 +197,15 @@ linking() { kill -0 "$LINKS" 2>/dev/null || die "the links ended before the run:
 case_linked() {
   say "people are linked all the while"
   local rc=0 n who; links
-  for who in 300000 300001 300002 300003; do # more than once, as one can get through by luck
-    remember subject "$(some $who)"; erase $who; sees
+  # Each comes just before they are erased. Of somebody from before the links nothing may be left to look for:
+  # Postgres tidies the page when it is changed, and writes over a file of the log after 64 MB of others.
+  for who in 290000 290001 290002 290003; do # more than once, as one can get through by luck
+    people $who $((who + 1)); remember subject "$(some $who)"; erase $who; sees
     clean || rc=$?; linking; [ $rc = 0 ] || die "with links beside it: $(why)"
     clear_of "after"; gone "with links beside it"; done
   # And the row of somebody who was erased, which VACUUM cannot take: that one is seen among all the young ones.
-  rc=0; for who in 300004 300005 300006 300007; do
-    remember subject "$(some $who)"; pin $who; erase $who; forget_notes; sees; rc=0; clean -pages-for 8s || rc=$?; linking
+  rc=0; for who in 290004 290005 290006 290007; do
+    people $who $((who + 1)); remember subject "$(some $who)"; pin $who; erase $who; forget_notes; sees; rc=0; clean -pages-for 8s || rc=$?; linking
     if [ $rc = 0 ]; then unpin; clear_of "it got through"; gone "it got through"; continue; fi
     echo "   pending: $(why | cut -c1-170)"; why | grep -q "VACUUM left" || die "pending for another reason: $(why)"; waits $who
     level; n=$(look "$PRIMARY"); echo "   and it is there: $n"; case $n in "0 in the files"*) die "the key is not in the table's file: pending shows nothing" ;; esac
