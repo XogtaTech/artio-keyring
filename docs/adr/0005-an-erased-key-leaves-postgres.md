@@ -109,16 +109,7 @@ Both rest on the same look.
 Notes of the older forms were considered. A rotation would write one for each person, some 100 bytes, which is 5 GB
 at 50 million people, for the few who are erased later; and what was rolled back leaves no note either.
 
-**Later:** a second look that needs neither a note nor the number of a transaction. On a page that has not changed since,
-every row that has a key must be one that Postgres shows to a new reader. Any other was left there. For whoever
-builds it:
-
-- A page that has changed counts as not looked at, and never as good. Beside steady work those are the ones that matter.
-- The file can be older than what a reader is shown. So: a checkpoint, read the page, ask, another checkpoint, and the
-  page's place in the log is still the same. Otherwise somebody who was erased just then looks like a row that was left.
-- Ask by the row's place (`ctid`) or by going through the table, and not through an index.
-- The answer comes with the rights of the tables' owner, and is that login's word. A page that is marked wrongly as
-  visible to everybody would be believed too.
+**Later:** a second look that needs neither a note nor the number of a transaction (ADR 0006).
 
 ### Where else a form can be
 
