@@ -1,6 +1,6 @@
 # 6. A second look at the rows, that needs no transaction's age
 
-Proposed, 2026-12-27. For the version after v1.8.0. Nothing of it is in the product yet.
+Proposed, 2026-12-27. For the version after v1.8.0. Built, and in no release yet.
 
 ## Context
 
@@ -77,8 +77,8 @@ of that side was good. With the pass's place a run that ended early could lose p
   asked of Postgres (`pg_xact_status`, and `pg_get_multixact_members` for a group). No answer is an answer against the
   page.
 - **The clean-up's own changes.** It fills free space with a change that it takes back, so that a row names a
-  transaction that never was. On the primary somebody notes that at the row, and the note is not in the log. A standby
-  may never get it. Without the question above such a page would be a suspect there in every run.
+  transaction that never was. On the primary somebody notes that at the row, and without checksums the note is not in the log. A
+  standby may never get it. Without the question above such a page would be a suspect there in every run.
 - **A row on its way.** One that is not committed yet is seen by nobody. The page is a suspect until it is.
 
 ### The standby
@@ -134,23 +134,29 @@ On a pair with 1 million people, both sides together: 3 rounds with one at work,
 - A standby that readers use, and one that is far away.
 - `retained_copy`. It is smaller and changes less.
 
-## Tests that it needs
+## How it is tested
 
-- The old row with the lock from above: pending, and good once it is gone. On the primary, and on the standby by
-  itself.
-- The page that somebody tidies between the two: the key is overwritten before anything is said to be gone. With the
-  order turned round this has to be red.
-- A file that is missing, one that is too short, a page with a broken header, a line pointer that leads out of the
-  page.
-- A rewrite of the table between two rounds.
-- A row that names a transaction that was taken back, on a standby that never got the note of it, on a page that
-  everybody sees.
-- A page with the mark that everybody sees it, set wrongly.
-- A standby that is held behind the erasure while it is asked, and one on which somebody reads.
-- A place that is used again between reading and asking.
-- A run that ends early: the next one looks at the pages that this one did not get to.
-- Links and erasures all the while, on both sides: it gets through.
-- Each with the first look taken out, so that this one is tested and not the other.
+On a pair, by cases of `make test-clean` of their own. For most of them the test builds a program that leaves
+one check out, and says so loudly. That shows that the check is needed. It takes a build tag that only the test sets. In
+every other program there is nothing that a flag, a variable or the linker could set.
+
+| Case | With the check | Without it |
+|---|---|---|
+| The old row with the lock from above (`looks`) | good in the third round, once the lock is gone | said to be gone, and the key is in the table's file |
+| Somebody tidies the page (`tidied`) | the key is overwritten | with the order turned round: said to be gone, and the key is in the file |
+| A run that ended early (`again`) | the next one sees the page again | with a record for a side that was not good: said to be gone, and the key is in the file |
+| A change that was taken back, on a standby without the note of it (`standbynote`) | good in the first round | a suspect, until a `VACUUM` brings the note |
+| A page marked wrongly as visible to everybody (`marked`) | a suspect, and good in the fourth round: that `VACUUM` goes to every page | not tried |
+| A rewrite between two rounds (`rewritten`) | all pages again, and pending because of it | not tried |
+| A standby that is held behind (`behind`) | before the erasure and after it: pending, and clean when it goes on | not tried |
+| Somebody who reads on the standby (`readers`) | clean if the replay goes first; otherwise pending until they are done | not tried |
+| Links all the while (`linked`) | it gets through, four times of four | not needed |
+
+`standbynote` and `marked` need a Postgres without checksums. With them no such row came about in 45
+tries, as the log then brings the note too, and a page that was changed on the disk is refused.
+
+Without a database: a file that is missing or too short, a page with a broken header, a line pointer that leads out of
+the page, and a place that was used again between reading and asking.
 
 ## Considered
 

@@ -55,6 +55,7 @@ func (r *run) gather(ctx context.Context) error {
 	if err := r.seen(ctx, "server", there.Server, "the standby of slot "+r.standby+" on timeline "+r.timeline); err != nil {
 		return err
 	}
+	r.own, r.other = own, there.Server
 	r.servers = []string{own, there.Server}
 	slices.Sort(r.servers)
 	missing, err := r.silent(ctx, "server", r.servers)

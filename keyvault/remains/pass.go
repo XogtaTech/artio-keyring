@@ -162,7 +162,7 @@ func (s *side) dirtyPages(ctx context.Context, f *filler, arg passArg) (dirt, le
 			if lsnOf(page) <= arg.Since {
 				continue
 			}
-			if arg.Before != 0 && leftover(page, arg.Before, arg.Groups) {
+			if arg.Before != 0 && !leftOut("first") && leftover(page, arg.Before, arg.Groups) {
 				left = append(left, b)
 			}
 			if arg.Pages != nil {
