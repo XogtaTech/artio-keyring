@@ -552,6 +552,9 @@ func unread(what string) map[string]any {
 		"note": "The erasure is done and recorded. " + what + " could not be read just now; the vault's log has why. Erasing the person once more asks again."}
 }
 
+// freeBlocks is what no date of ours can say.
+const freeBlocks = "The date speaks of files, and not of the disk's free blocks: what was deleted or overwritten may still be in those. An encrypted disk covers them."
+
 // liveStoreJSON is since when the key is gone from the database's own files and log.
 func liveStoreJSON(att *pgstore.Attestation) map[string]any {
 	if att.LiveStoreUnread {
@@ -562,11 +565,11 @@ func liveStoreJSON(att *pgstore.Attestation) map[string]any {
 			"the database's own files and log, on both hosts, is overwritten by the next run of " +
 			"artio-keyringd clean, which records when it was proved to be gone. There is no such date yet. " +
 			"A retained copy stays until it is purged. " +
-			"Which servers or files an operator said are no more, as the proof will rely on it, is under operators_word."}
+			"Which servers or files an operator said are no more, as the proof will rely on it, is under operators_word. " + freeBlocks}
 	if att.LiveStoreGoneAt != nil {
 		out["state"], out["gone_at"] = "gone", att.LiveStoreGoneAt.UTC().Format(time.RFC3339)
-		out["note"] = "The wrapped key was proved to be gone from the database's own files and log, on both hosts. " +
-			"A retained copy stays until it is purged."
+		out["note"] = "The wrapped key was proved to be gone from the database's own files and log, and from the vault's index files, on both hosts. " +
+			"A retained copy stays until it is purged. " + freeBlocks
 	}
 	return out
 }
@@ -584,7 +587,7 @@ func dumpsJSON(att *pgstore.Attestation) map[string]any {
 	switch {
 	case att.DumpsGoneAt != nil:
 		out["state"], out["gone_at"] = "gone", att.DumpsGoneAt.UTC().Format(time.RFC3339)
-		out["note"] = "No dump that Artio keeps has the wrapped key any more. A retained copy is in them until it is purged, " +
+		out["note"] = "No dump that Artio keeps has the wrapped key any more. " + freeBlocks + " A retained copy is in them until it is purged, " +
 			"and for as long as dumps from before that are kept. Copies that others made are not covered."
 	case !att.DumpsRecorded:
 		out["state"] = "unknown"

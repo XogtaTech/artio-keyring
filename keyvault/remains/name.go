@@ -3,10 +3,15 @@ package remains
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"strings"
 	"syscall"
+
+	"github.com/xogtatech/artio-keyring/core/shardidx"
 )
 
 // A disk that had a copy has to answer, whatever its server is called or does meanwhile: a
@@ -23,8 +28,8 @@ const serverName = "pgsql_tmp.artio-keyring-name"
 
 // OwnName reads the name that is kept in a file, or makes one.
 func OwnName(file string) (string, error) {
-	raw, err := os.ReadFile(file) // #nosec G304 -- beside the database, or beside an index file
-	if err != nil && !os.IsNotExist(err) {
+	raw, err := readPlain(file)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", fmt.Errorf("remains: reading the name of what is there: %w", err)
 	}
 	if name, on, ok := strings.Cut(strings.TrimSpace(string(raw)), " "); ok && len(name) == 16 {
@@ -68,6 +73,16 @@ func OwnName(file string) (string, error) {
 		return "", fmt.Errorf("remains: keeping the name of what is there: %w", err)
 	}
 	return name, nil
+}
+
+// readPlain reads a small file, and nothing else that may be under that name.
+func readPlain(file string) ([]byte, error) {
+	f, _, err := shardidx.OpenPlain(file, os.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(io.LimitReader(f, 4096))
 }
 
 func dirOf(file string) string {

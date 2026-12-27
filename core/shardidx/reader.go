@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"time"
 )
 
 // Reader answers subject lookups from a mapped index.
@@ -55,9 +56,21 @@ func open(path string, rw bool) (*Reader, error) {
 	if rw {
 		flag = os.O_RDWR
 	}
-	f, err := os.OpenFile(path, flag, 0) // #nosec G304 -- the path is artio-keyringd's -index flag (UseMappedIndex), the file it built with BuildIndex
-	if err != nil {
-		return nil, fmt.Errorf("shardidx: open: %w", err)
+	var f *os.File
+	for try := 0; ; try++ {
+		var err error
+		if f, _, err = OpenPlain(path, flag); err != nil {
+			return nil, err
+		}
+		if share(f) {
+			break
+		}
+		// It lost its name to a new one just now, and is being overwritten.
+		f.Close()
+		if try == 100 {
+			return nil, fmt.Errorf("shardidx: %s is being overwritten", path)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	data, err := mapFile(f)
 	if err != nil {

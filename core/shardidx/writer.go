@@ -52,6 +52,7 @@ type Writer struct {
 	vaultID   [16]byte
 	watermark int64
 	seen      map[[HashLen]byte]bool
+	owner     *[2]int
 
 	// datasets is the sighting bitmap's table, and spool and keyed are the
 	// keyed records awaiting Close. See AddKeyed.
@@ -72,11 +73,15 @@ func Create(path string, vaultID [16]byte, watermark int64) (*Writer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("shardidx: temp: %w", err)
 	}
+	share(tmp)
 	return &Writer{
 		path: path, tmp: tmp, buf: bufio.NewWriterSize(tmp, 1<<20),
 		vaultID: vaultID, watermark: watermark, seen: map[[HashLen]byte]bool{},
 	}, nil
 }
+
+// GiveTo has the file belong to another account, from before there is anything in it.
+func (w *Writer) GiveTo(uid, gid int) { w.owner = &[2]int{uid, gid} }
 
 func dirOf(path string) string {
 	for i := len(path) - 1; i >= 0; i-- {
@@ -115,17 +120,26 @@ func (w *Writer) Add(e Entry) error {
 	return nil
 }
 
+// Discard overwrites and removes the files that the writer made on the way, which have everybody's
+// wrapped key. Close does so too; this is for whoever does not get that far. One that it cannot
+// overwrite stays, for the next one who looks.
+func (w *Writer) Discard() {
+	files := []*os.File{w.tmp}
+	for i := range w.spool {
+		files, w.spool[i].f = append(files, w.spool[i].f), nil
+	}
+	w.tmp = nil
+	for _, f := range files {
+		if f != nil {
+			f.Close()
+			_ = Remove(f.Name())
+		}
+	}
+}
+
 // Close sorts the entries and writes the file.
 func (w *Writer) Close() error {
-	defer os.Remove(w.tmp.Name())
-	defer func() {
-		for i := range w.spool {
-			if f := w.spool[i].f; f != nil {
-				f.Close()
-				os.Remove(f.Name())
-			}
-		}
-	}()
+	defer w.Discard()
 	if err := w.buf.Flush(); err != nil {
 		return fmt.Errorf("shardidx: flushing blob: %w", err)
 	}
@@ -133,11 +147,17 @@ func (w *Writer) Close() error {
 		return lessHash(w.placed[i].hash, w.placed[j].hash)
 	})
 
-	out, err := os.OpenFile(w.path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	// A new file, and never one that is there under that name (OpenPlain).
+	out, err := os.OpenFile(w.path, os.O_RDWR|os.O_CREATE|os.O_EXCL|plain, 0o600)
 	if err != nil {
 		return fmt.Errorf("shardidx: create: %w", err)
 	}
 	defer out.Close()
+	if w.owner != nil {
+		if err := out.Chown(w.owner[0], w.owner[1]); err != nil {
+			return fmt.Errorf("shardidx: giving the file to its account: %w", err)
+		}
+	}
 	bw := bufio.NewWriterSize(out, 1<<20)
 
 	blobStart := uint64(HeaderLen + len(w.placed)*EntryLen)

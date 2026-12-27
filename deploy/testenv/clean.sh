@@ -251,9 +251,11 @@ case_index() {
   mkdir -p "$W/idx"; bi; remember subject "$(some 209)"; erase 209; [ "$(sees_index)" != "$NONE" ] || die "the key is not in the file: this shows nothing"
   pends "a file that was built, and that no daemon has served" "index file of a daemon"; waits 209
   stop; start -index "$W/idx/resolve.idx"; cleans "with a daemon that serves it"; [ "$(sees_index)" = "$NONE" ] || die "the key is in the index file"; bi # beside a daemon that serves from the first one
+  olds() { find "$W/idx" -name "resolve.idx.old-*" | wc -l | tr -d " "; }; [ "$(olds)" = 1 ] || die "$(olds) files from before, and a daemon serves from one"
   remember subject "$(some 210)"; erase 210; [ "$(sees_index)" != "$NONE" ] || die "the key is not in the new file: this shows nothing"
   touch "$W/idx/resolve.idx.building" "$W/idx/.shardidx-blob-1"; cat "$W/keys" >"$W/hex"; xxd -r -p "$W/hex" >"$W/idx/.shardidx-keyed-2"
   cleans "with an index file"; echo "   in the index's directory: $(sees_index), $(find "$W/idx" -type f | wc -l | tr -d ' ') files"; [ "$(sees_index)" = "$NONE" ] || die "the key is in the index file"; clear_of "after"
+  [ "$(olds)" = 1 ] || die "the file that the daemon serves from is gone"; stop; start -index "$W/idx/resolve.idx"; for _ in $(seq 50); do [ "$(olds)" = 0 ] && break; sleep 0.1; done; [ "$(olds)" = 0 ] || die "the file from before is still there, and no daemon has it open"
   remember subject "$(some 211)"; erase 211; bi; remember subject "$(some 212)"; stop; start -index "$W/idx/resolve.idx"; chmod 400 "$W/idx/resolve.idx"; erase 212
   clean || true; if [ "$(sees_index)" != "$NONE" ]; then waits 212; fi; echo "   a file that cannot be written: $(why | cut -c1-150)"; chmod 600 "$W/idx/resolve.idx"
   remember subject "$(some 213)"; erase 213; stop; pends "with the daemon away" "index file of a daemon"; waits 213
@@ -264,7 +266,8 @@ case_index() {
   { echo "SELECT pg_advisory_lock_shared($((0x41524b49)), $run);"; sleep 60; } | docker exec -i -e PGPASSWORD=answers "$PRIMARY" psql "host=$PRIMARY user=$DB dbname=$DB application_name='artio-keyringd index $f'" >"$W/speaks.log" 2>&1 & sleep 1
   q "SELECT application_name FROM pg_stat_activity a JOIN pg_locks l USING (pid) WHERE usename = '$DB' AND locktype = 'advisory'" | grep -q "index $f" || die "the login does not speak for the file: $(cat "$W/speaks.log")"
   pends "another login speaks for the file" "index file of a daemon"; waits 215; docker exec "$PRIMARY" psql -U postgres -qAtc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '$DB'" >/dev/null
-  start; remember subject "$(some 214)"; erase 214; pends "without the index" "index file of a daemon"; rm -r "$W/idx"
+  start; remember subject "$(some 214)"; erase 214; pends "without the index" "index file of a daemon"
+  "$W/artio-keyringd" -index "$W/idx/resolve.idx" -delete-index >"$W/delete.log" 2>&1 || die "deleting the index: $(tail -n 1 "$W/delete.log")"; [ "$(ls "$W/idx")" = resolve.idx.name ] || die "left are $(ls "$W/idx")"; rm -r "$W/idx"
   forget "$(place index resolve.idx)"; cleans "forgotten"; relied 214 '"forgotten"' resolve.idx; }
 
 case_early() {

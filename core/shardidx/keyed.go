@@ -149,6 +149,7 @@ func (w *Writer) AddKeyed(r KeyedRecord) error {
 		if err != nil {
 			return fmt.Errorf("shardidx: spool: %w", err)
 		}
+		share(f)
 		b.f = f
 		b.w = newSpoolWriter(f)
 	}

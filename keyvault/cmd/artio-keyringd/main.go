@@ -197,6 +197,8 @@ func main() {
 		"path to the mapped resolve index; empty keeps every subject in the heap")
 	buildIndex := flag.Bool("build-index", false,
 		"write the mapped index from the database and exit")
+	deleteIndex := flag.Bool("delete-index", false,
+		"overwrite and remove the file that -index names, and what is beside it, and exit. No daemon may be serving from it")
 	devUnprotected := flag.Bool("dev-allow-unprotected-memory", false,
 		"start without the memory protections; for a development machine that "+
 			"cannot apply them, never for a deployment holding real keys")
@@ -279,6 +281,19 @@ func main() {
 		defer cancel()
 		rt.Shutdown(ctx)
 	}()
+
+	if *deleteIndex {
+		if *indexPath == "" {
+			fatalf("-delete-index needs -index to say which")
+		}
+		name, err := pgstore.DeleteIndex(context.Background(), *indexPath)
+		if err != nil {
+			fatalf("the index file is not deleted: %v", err)
+		}
+		infof("%s is overwritten and removed, with what was beside it. If no daemon here will have one again, say so on the primary's host: "+
+			"artio-keyringd clean -forget index:%s -by <who>", *indexPath, name)
+		return
+	}
 
 	strict, err := secretenv.Strict(secretenv.OS, *requireFiles, *allowEnv)
 	if err != nil {
@@ -529,6 +544,9 @@ func main() {
 		}
 		infof("index built: %d subjects, %.1f MB, in %s",
 			n, float64(size)/(1<<20), time.Since(started).Round(time.Millisecond))
+		if pgstore.OldIndexFiles(*indexPath) > 0 {
+			infof("a daemon still serves from the file before it, which has everybody's wrapped key: it is overwritten when that daemon starts again")
+		}
 		return
 	}
 

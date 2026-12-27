@@ -41,6 +41,9 @@ func TestAnErasureSaysSinceWhenTheKeyIsGone(t *testing.T) {
 		if waits, ok := got["waits_for"].([]string); ok && strings.Contains(got["note"].(string), "waits_for") != (len(waits) > 0) || ok && len(waits) != len(c.att.DumpsWaitFor) {
 			t.Errorf("%s: waits for %v, and says %v", name, waits, got["note"])
 		}
+		if note := got["note"].(string); got["state"] == "gone" && !strings.Contains(note, "free blocks") {
+			t.Errorf("%s: it does not say that a disk's free blocks are not covered: %s", name, note)
+		}
 		if c.att.DumpsWordUnknown && got["operators_word"] != nil {
 			t.Errorf("%s: %v reads as if nobody's word was needed", name, got["operators_word"])
 		}
