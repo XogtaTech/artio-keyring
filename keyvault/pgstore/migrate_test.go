@@ -230,20 +230,29 @@ func TestANewVaultKeepsNoStatisticsOfWrappedKeys(t *testing.T) {
 	}
 }
 
-// An upgrade beside a vault that serves waits for whoever mints, and ends nobody's request.
+// An upgrade beside a vault that serves waits for whoever is at work, and ends nobody's request. Each has
+// a lock already, and then asks for one that the schema would have by then.
 func TestAnUpgradeEndsNobodysRequest(t *testing.T) {
-	s, pool := testStore(t)
-	ctx := context.Background()
-	if _, err := s.Keys(ctx, "d", subjectsN(3)); err != nil {
-		t.Fatal(err)
+	for name, c := range map[string][2]string{
+		// As a mint does it: the vault's state first (gate.go), and then the person.
+		"who mints": {`UPDATE vault_state SET only_row = only_row`, `INSERT INTO subject (subject_id, canonical_id) VALUES ('customer:new', 'customer:new')`},
+		// As the triggers of these tables do it.
+		"who records a dump":      {`LOCK TABLE vault_dump IN ROW EXCLUSIVE MODE`, `SELECT count(*) FROM erasure_event`},
+		"who has a word on dumps": {`LOCK TABLE dump_word IN ROW EXCLUSIVE MODE`, `LOCK TABLE vault_database IN ROW EXCLUSIVE MODE`},
+	} {
+		t.Run(name, func(t *testing.T) { upgradeBeside(t, c[0], c[1]) })
 	}
-	// As a mint does it: the vault's state first (gate.go), and then the person.
+}
+
+func upgradeBeside(t *testing.T, first, second string) {
+	_, pool := testStore(t)
+	ctx := context.Background()
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, `UPDATE vault_state SET only_row = only_row`); err != nil {
+	if _, err := tx.Exec(ctx, first); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -257,10 +266,10 @@ func TestAnUpgradeEndsNobodysRequest(t *testing.T) {
 			break
 		}
 		if time.Now().After(until) {
-			t.Fatal("the upgrade does not wait for the vault's state: this shows nothing")
+			t.Fatal("the upgrade waits for nobody: this shows nothing")
 		}
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO subject (subject_id, canonical_id) VALUES ('customer:new', 'customer:new')`); err != nil {
+	if _, err := tx.Exec(ctx, second); err != nil {
 		t.Errorf("the request: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

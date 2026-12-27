@@ -44,8 +44,10 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, say func(string)) error {
 
 	// First what a run that was cut left out: the schema's own CREATE INDEX would build it with
 	// every write waiting.
-	var old, both bool
-	if err := c.QueryRow(ctx, `SELECT to_regclass('subject') IS NOT NULL, to_regclass('subject') IS NOT NULL AND to_regclass('vault_state') IS NOT NULL`).Scan(&old, &both); err != nil {
+	var old bool
+	var first string // which tables to lock before the schema does, of those that are there
+	if err := c.QueryRow(ctx, `SELECT to_regclass('subject') IS NOT NULL, coalesce((SELECT string_agg(t, ', ' ORDER BY n)
+		FROM unnest(ARRAY['vault_state', 'subject', 'vault_dump', 'dump_word', 'vault_database']) WITH ORDINALITY x(t, n) WHERE to_regclass(t) IS NOT NULL), '')`).Scan(&old, &first); err != nil {
 		return fmt.Errorf("pgstore: looking for the schema: %w", err)
 	}
 	apply := []string{pgschema.SQL}
@@ -54,10 +56,12 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, say func(string)) error {
 			return err
 		}
 	}
-	if both {
-		// The schema locks these two and then others. A request that mints has them in this order, and the
-		// other way round one of the two would be ended as a deadlock: a request, mostly.
-		apply = []string{`LOCK TABLE vault_state, subject IN SHARE ROW EXCLUSIVE MODE`, pgschema.SQL}
+	if first != "" {
+		// In the order of those who write beside this. A request that mints has the vault's state and then
+		// the person; whoever records a dump has that table and then, by its trigger, the erasures,
+		// and a word about a place has the vault's database after it. The schema has them the other
+		// way round, and Postgres would end one of the two as a deadlock: a request, mostly.
+		apply = []string{`LOCK TABLE ` + first + ` IN SHARE ROW EXCLUSIVE MODE`, pgschema.SQL}
 	}
 	if err := change(ctx, c, apply...); err != nil {
 		return fmt.Errorf("pgstore: applying the schema: %w", err)
@@ -208,7 +212,7 @@ func change(ctx context.Context, c *pgx.Conn, statements ...string) error {
 			return nil
 		})
 		var pg *pgconn.PgError
-		if err == nil || !errors.As(err, &pg) || pg.Code != "55P03" { // lock_not_available
+		if err == nil || !errors.As(err, &pg) || pg.Code != "55P03" && pg.Code != "40P01" { // lock_not_available, deadlock_detected
 			return err
 		}
 		if try >= lockTries {
