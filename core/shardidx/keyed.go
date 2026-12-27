@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"time"
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -423,6 +424,17 @@ func (r *Reader) LookupKeyed(subject string) (KeyedRecord, KeyedState) {
 	return out, KeyedLive
 }
 
+// Has is whether the file has a subject: an identifier, or a record that is not zeroed. One that is
+// just being written counts.
+func (r *Reader) Has(subject string) bool {
+	defer runtime.KeepAlive(r)
+	if i, _ := r.findKeyed(subject); i >= 0 && r.recordAt(i)[recFlags] != flagErased {
+		return true
+	}
+	_, ok := r.lookupIdentifier(subject)
+	return ok
+}
+
 // Erase zeroes a subject's record in place, keeping only its hash so the file
 // stays searchable, and reports whether a record was there to zero.
 //
@@ -441,9 +453,16 @@ func (r *Reader) Erase(subject string) (bool, error) {
 	}
 	r.wmu.Lock()
 	defer r.wmu.Unlock()
+	was := r.recordAt(i)[recFlags]
 	rec := make([]byte, KeyedRecordLen-HashLen)
 	rec[recFlags-HashLen] = flagErased
-	return true, r.patch(i, HashLen, rec)
+	if err := r.patch(i, HashLen, rec); err != nil {
+		return true, err
+	}
+	if was != flagErased {
+		r.zeroed++
+	}
+	return true, nil
 }
 
 // Rewrap replaces a record's ciphertext and version in place, following a
@@ -540,6 +559,26 @@ func (r *Reader) KeyedCount() int {
 
 // Total is every subject the file covers: identifier entries and keyed records.
 func (r *Reader) Total() int { return r.count + r.KeyedCount() }
+
+// Zeroed is how many of the keyed records are zeroed. All of them are looked at once, and again after
+// ten minutes, as another process can zero some in the same file.
+func (r *Reader) Zeroed() int {
+	defer runtime.KeepAlive(r)
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	if now := time.Now(); r.countedAt.IsZero() || now.Sub(r.countedAt) > countAgain {
+		n := 0
+		for i := range r.KeyedCount() {
+			if r.recordAt(i)[recFlags] == flagErased {
+				n++
+			}
+		}
+		r.zeroed, r.countedAt = n, now
+	}
+	return r.zeroed
+}
+
+const countAgain = 10 * time.Minute
 
 // HasKeys says whether this is a version 2 file with a keyed section, so a
 // caller knows whether it must load keys from elsewhere.

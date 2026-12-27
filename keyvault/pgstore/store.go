@@ -150,6 +150,13 @@ func (s *Store) UseMappedIndex(path string) { s.index.UseMappedFile(path) }
 // the delta carries on top of it.
 func (s *Store) IndexCoverage() (mapped, delta int) { return s.index.Mapped() }
 
+// IndexPeople says how many people are in the index file, in memory beside it, and in neither.
+func (s *Store) IndexPeople() People { return s.index.People() }
+
+// LimitIndexMemory is how many people outside the index file are held in memory at most. Zero is
+// as many as there is memory for.
+func (s *Store) LimitIndexMemory(people int) { s.index.room.max.Store(int64(people)) }
+
 // IndexHeld reports how many wrapped keys and dataset sightings the index
 // holds in memory.
 func (s *Store) IndexHeld() (keys, sightings int) { return s.index.Held() }

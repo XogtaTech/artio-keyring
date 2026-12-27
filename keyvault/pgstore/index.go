@@ -1,6 +1,7 @@
 package pgstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -117,6 +118,12 @@ type Index struct {
 	// path is where the built file lives, empty when none is configured.
 	path string
 
+	// room is how many of the people outside the file may be held, and held how many are. The others are
+	// asked of the database, as far as this process knows of them: left are those for whom there
+	// was no room, and away those who are held when they are asked for, as they were linked.
+	room             room
+	held, left, away atomic.Int64
+
 	// Atomic rather than under mu: a resolve answered from memory should take
 	// a read lock once, not a write lock for its own accounting.
 	hits, misses atomic.Uint64
@@ -134,6 +141,9 @@ const indexShards = 256
 
 // shard is one slice of the subject maps behind its own lock. Maps are
 // allocated on first write, so an empty index costs nothing.
+//
+// delta is what is known of people without a key of their own here: whose they are. Somebody in
+// keys is their own canonical, and is not in delta too.
 type shard struct {
 	mu        sync.RWMutex
 	delta     map[string]string
@@ -284,9 +294,9 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 		}
 	}
 
-	// Tombstones in full, because an erasure must be authoritative however old
-	// it is; live identifiers, wrapped keys and sightings only past the
-	// watermark, because the file covers the rest.
+	// Live identifiers, wrapped keys and sightings only past the watermark, because the file covers the
+	// rest, and of those only what the file does not have. Every tombstone is read last, because an
+	// erasure must be authoritative however old it is.
 	//
 	// The exception is a file with no keyed section — a version 1 file, or none
 	// at all — which says nothing about keys or sightings, so those are read
@@ -303,69 +313,11 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	}
 	set := new(shardSet)
 	if keyWatermark.Unix() == 0 {
-		keyHint := s.rowEstimate(ctx, "subject")
+		// Not for more than there may be room for: what is not filled is locked too.
+		keyHint := min(s.rowEstimate(ctx, "subject"), ix.room.hint())
 		for n := range set {
 			set[n].keys = make(map[string]wrappedKey, keyHint/indexShards)
 		}
-	}
-
-	var tombstoned []string
-	rows, err := s.pool.Query(ctx,
-		`SELECT subject_id, shredded_at FROM subject WHERE shredded_at IS NOT NULL`)
-	if err != nil {
-		return fmt.Errorf("pgstore: loading tombstones: %w", err)
-	}
-	for rows.Next() {
-		var id string
-		var at time.Time
-		if err := rows.Scan(&id, &at); err != nil {
-			rows.Close()
-			return fmt.Errorf("pgstore: scanning tombstone: %w", err)
-		}
-		sh := &set[shardOf(id)]
-		if sh.erased == nil {
-			sh.erased = map[string]time.Time{}
-		}
-		sh.erased[id] = at
-		tombstoned = append(tombstoned, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	// A subject shredded while this process was down, or after the file was
-	// built, still has its wrapped key in the file. The tombstone refuses it
-	// either way; zeroing the record is so the ciphertext does not outlive the
-	// erasure on disk.
-	if mapped != nil && mapped.Writable() {
-		for _, id := range tombstoned {
-			if _, err := mapped.Erase(id); err != nil {
-				return fmt.Errorf("pgstore: zeroing the record of an erased subject: %w", err)
-			}
-		}
-	}
-
-	rows, err = s.pool.Query(ctx, `
-		SELECT subject_id, canonical_id FROM subject
-		 WHERE shredded_at IS NULL AND created_at > $1`, watermark)
-	if err != nil {
-		return fmt.Errorf("pgstore: loading delta: %w", err)
-	}
-	for rows.Next() {
-		var id, canon string
-		if err := rows.Scan(&id, &canon); err != nil {
-			rows.Close()
-			return fmt.Errorf("pgstore: scanning delta: %w", err)
-		}
-		sh := &set[shardOf(id)]
-		if sh.delta == nil {
-			sh.delta = map[string]string{}
-		}
-		sh.delta[id] = canon
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
 	}
 
 	// Streamed row by row, never collected into a slice: production holds tens
@@ -373,87 +325,175 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	// since a linked identifier resolves through another row and its own key
 	// must not be served as the group's. The ciphertext is copied because pgx
 	// may reuse the buffer under the next row.
-	rows, err = s.pool.Query(ctx, `
+	//
+	// The keys come first, as they are what saves a query. Once there is no room the rest of them
+	// is not read, and each of those people is asked of the database.
+	held, at, short := 0, 0, false
+	room := func() bool {
+		at++
+		// Once short, it stays so: a collection makes room for a moment, and names without their keys
+		// save no query.
+		short = short || !ix.room.has(held, at%4096 == 1)
+		return !short
+	}
+	know := func(id, canon string) { // somebody without a key that can be held
+		sh := &set[shardOf(id)]
+		held += 1 - sh.drop(id) // whom a query before this one saw with a key of their own
+		if sh.delta == nil {
+			sh.delta = map[string]string{}
+		}
+		sh.delta[id] = canon
+	}
+	var id, dataset, canon string
+	var keyID *string
+	var ct []byte
+	var version *int
+	seen := 0
+	err := s.stream(ctx, `
 		SELECT subject_id, key_id, dek_ct, dek_version FROM subject
 		 WHERE shredded_at IS NULL AND dek_ct IS NOT NULL AND canonical_id = subject_id
-		   AND created_at > $1`, keyWatermark)
-	if err != nil {
-		return fmt.Errorf("pgstore: loading wrapped keys: %w", err)
-	}
-	for rows.Next() {
-		var id string
-		var keyID *string
-		var ct []byte
-		var version *int
-		if err := rows.Scan(&id, &keyID, &ct, &version); err != nil {
-			rows.Close()
-			return fmt.Errorf("pgstore: scanning wrapped key: %w", err)
+		   AND created_at > $1`, []any{keyWatermark}, []any{&id, &keyID, &ct, &version}, func() bool {
+		if !room() {
+			return false
 		}
+		seen++
 		if keyID == nil || version == nil {
-			continue // incomplete rows are asked about, never guessed at
+			know(id, id) // incomplete rows are asked about, never guessed at
+			return true
+		}
+		if keyWatermark.Unix() != 0 {
+			// The watermark is from before the build, so the file can have them too.
+			if rec, st := mapped.LookupKeyed(id); st == shardidx.KeyedLive && rec.KeyID == *keyID && rec.Version == *version && bytes.Equal(rec.CT, ct) {
+				return true
+			}
 		}
 		sh := &set[shardOf(id)]
 		if sh.keys == nil {
 			sh.keys = map[string]wrappedKey{}
 		}
 		sh.keys[id] = wrappedKey{keyID: *keyID, version: *version, ct: append([]byte(nil), ct...)}
+		held++
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("pgstore: loading wrapped keys: %w", err)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
+	err = s.stream(ctx, `
+		SELECT subject_id, canonical_id FROM subject
+		 WHERE shredded_at IS NULL AND (dek_ct IS NULL OR canonical_id <> subject_id) AND created_at > $1`, []any{watermark}, []any{&id, &canon}, func() bool {
+		if !room() {
+			return false
+		}
+		seen++
+		if inFile(mapped, id) {
+			return true // as it is there, or linked since and seen to below
+		}
+		know(id, canon)
+		return true
+	})
+	if err != nil {
+		return fmt.Errorf("pgstore: loading delta: %w", err)
 	}
-
-	rows, err = s.pool.Query(ctx,
-		`SELECT subject_id, dataset FROM dataset_sighting WHERE first_seen > $1`, keyWatermark)
+	err = s.stream(ctx,
+		`SELECT subject_id, dataset FROM dataset_sighting WHERE first_seen > $1`, []any{keyWatermark}, []any{&id, &dataset}, func() bool {
+			if !room() {
+				return false
+			}
+			if bit := datasetBit(mapped, dataset); bit >= 0 && mapped.SightedIn(id, bit) {
+				return true
+			}
+			sh := &set[shardOf(id)]
+			if sh.sightings == nil {
+				sh.sightings = map[string]map[string]struct{}{}
+			}
+			m := sh.sightings[dataset]
+			if m == nil {
+				m = map[string]struct{}{}
+				sh.sightings[dataset] = m
+			}
+			m[id] = struct{}{}
+			return true
+		})
 	if err != nil {
 		return fmt.Errorf("pgstore: loading sightings: %w", err)
 	}
-	for rows.Next() {
-		var id, dataset string
-		if err := rows.Scan(&id, &dataset); err != nil {
-			rows.Close()
-			return fmt.Errorf("pgstore: scanning sighting: %w", err)
-		}
-		sh := &set[shardOf(id)]
-		if sh.sightings == nil {
-			sh.sightings = map[string]map[string]struct{}{}
-		}
-		m := sh.sightings[dataset]
-		if m == nil {
-			m = map[string]struct{}{}
-			sh.sightings[dataset] = m
-		}
-		m[id] = struct{}{}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
 
+	var unwritten error
+	left, away := 0, 0
 	// Groups linked since the file was built. The file holds each subject as its
 	// own canonical, which a link since then may have changed; the link
 	// listener only hears of links made while it was attached.
+	//
+	// There can be millions of them, and of the erased, so nobody is remembered for whom the file or a
+	// key in memory would not answer. A record in the file is zeroed instead.
 	if mapped != nil && mapped.HasKeys() {
-		rows, err = s.pool.Query(ctx, linkedSinceSQL, watermark)
-		if err != nil {
+		var counted bool // below, or not to be
+		err := s.stream(ctx, `SELECT subject_id, canonical_id, shredded_at IS NOT NULL OR created_at > $1 AND $2`+linkedSince, []any{watermark, short}, []any{&id, &canon, &counted}, func() bool {
+			sh := &set[shardOf(id)]
+			if _, ok := sh.keys[id]; ok && canon != id { // linked while this was reading
+				know(id, canon)
+			}
+			var answers bool
+			if answers, unwritten = mustDoubt(mapped, id); unwritten != nil {
+				return false
+			}
+			if e, ok := mapped.Lookup(id); answers && (!ok || e.Canonical != canon || canon == id) {
+				sh.distrust(mapped, id)
+			}
+			if !counted && !sh.holds(id) && !inFile(mapped, id) {
+				away++
+			}
+			return true
+		})
+		if err = errors.Join(err, unwritten); err != nil {
 			return fmt.Errorf("pgstore: reading links since the build: %w", err)
 		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return fmt.Errorf("pgstore: scanning linked subject: %w", err)
-			}
-			sh := &set[shardOf(id)]
-			if sh.stale == nil {
-				sh.stale = map[string]struct{}{}
-			}
-			sh.stale[id] = struct{}{}
+	}
+	switch {
+	case !short:
+	case keyWatermark.Unix() == 0:
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM subject WHERE shredded_at IS NULL
+			AND (created_at > $1 OR dek_ct IS NOT NULL AND canonical_id = subject_id)`, watermark).Scan(&left); err != nil {
+			return fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
+		left = max(0, left-seen)
+	default:
+		// Some who are younger than the watermark are in the file, and are no reason to warn.
+		if err := s.stream(ctx, `SELECT subject_id FROM subject WHERE shredded_at IS NULL AND created_at > $1`, []any{watermark}, []any{&id}, func() bool {
+			if sh := &set[shardOf(id)]; !sh.holds(id) && !inFile(mapped, id) {
+				left++
+			}
+			return true
+		}); err != nil {
+			return fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
 		}
+	}
+
+	// The erased, last, so that nobody who was read above before their erasure stays. Their record in
+	// the file is zeroed, so that the ciphertext does not outlive the erasure on disk. After that a
+	// lookup finds nothing of them and the database refuses them, so their tombstone is kept only
+	//   - while there is room, as it saves that query;
+	//   - when the record cannot be zeroed;
+	//   - when it is so young that a request can be under way that read their row before it.
+	var gone time.Time
+	young := loadedAt.Add(-resyncOverlap)
+	err = s.stream(ctx, `SELECT subject_id, shredded_at FROM subject WHERE shredded_at IS NOT NULL`, nil, []any{&id, &gone}, func() bool {
+		sh := &set[shardOf(id)]
+		held -= sh.drop(id)
+		var answers bool
+		if answers, unwritten = mustDoubt(mapped, id); unwritten != nil {
+			return false
+		}
+		if room() || answers || gone.After(young) {
+			if sh.erased == nil {
+				sh.erased = map[string]time.Time{}
+			}
+			sh.erased[id] = gone
+		}
+		return true
+	})
+	if err = errors.Join(err, unwritten); err != nil {
+		return fmt.Errorf("pgstore: loading tombstones: %w", err)
 	}
 
 	if beforePublish != nil {
@@ -465,6 +505,9 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	published = true
 	ix.changes.Lock()
 	defer ix.changes.Unlock()
+	ix.left.Store(int64(left))
+	ix.away.Store(int64(away))
+	ix.held.Store(int64(held))
 	for _, apply := range ix.changes.since {
 		apply(set, mapped)
 	}
@@ -481,12 +524,60 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	return nil
 }
 
+// stream reads a query's rows one by one into the same places, until each says that it is enough.
+func (s *Store) stream(ctx context.Context, q string, args, into []any, each func() bool) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := rows.Scan(into...); err != nil {
+			return err
+		}
+		if !each() {
+			stop() // or closing them would read all that is left
+			return nil
+		}
+	}
+	return rows.Err()
+}
+
+// mustDoubt sees to it that the file has no key for somebody, and says whether it still answers for
+// them: with a key, where it cannot be written, or as a name of somebody else.
+func mustDoubt(m *shardidx.Reader, id string) (answers bool, err error) {
+	if m == nil {
+		return false, nil
+	}
+	if m.Writable() {
+		if _, err := m.Erase(id); err != nil {
+			return true, fmt.Errorf("pgstore: zeroing a record in the index file: %w", err)
+		}
+	}
+	return answersFor(m, id), nil
+}
+
+// answersFor is whether the file has something of somebody that a lookup would believe. A record
+// that is just being written can.
+func answersFor(m *shardidx.Reader, id string) bool { return m != nil && m.Has(id) }
+
+func datasetBit(m *shardidx.Reader, dataset string) int {
+	if m == nil {
+		return -1
+	}
+	return m.DatasetBit(dataset)
+}
+
 // linkedSinceSQL is every member of every group linked since a point in time.
-const linkedSinceSQL = `
-	SELECT subject_id FROM subject
-	 WHERE canonical_id IN (SELECT m.canonical_id FROM identity_link l
+const linkedSinceSQL = `SELECT subject_id` + linkedSince
+
+const linkedSince = ` FROM subject WHERE canonical_id IN (` + linkedGroups + `)`
+
+const linkedGroups = `SELECT m.canonical_id FROM identity_link l
 	                          JOIN subject m ON m.subject_id = l.master_id
-	                         WHERE l.linked_at > $1)`
+	                         WHERE l.linked_at > $1`
 
 // beforePublish, when a test sets it, runs once a load has read everything and
 // before anyone can see it: the moment at which a change is easiest to lose.
@@ -519,7 +610,7 @@ func (ix *Index) Mapped() (mapped, delta int) {
 	set := ix.set.Load()
 	for n := range set {
 		set[n].mu.RLock()
-		delta += len(set[n].delta)
+		delta += len(set[n].delta) + len(set[n].keys)
 		set[n].mu.RUnlock()
 	}
 	if m := ix.mapped.Load(); m != nil {
@@ -581,6 +672,9 @@ func (ix *Index) Lookup(subject string) (canonical string, erasedAt time.Time, f
 		return "", at, false, true
 	}
 	c, ok := sh.delta[subject]
+	if _, own := sh.keys[subject]; own {
+		c, ok = subject, true
+	}
 	_, stale := sh.stale[subject]
 	sh.mu.RUnlock()
 	if ok {
@@ -607,34 +701,111 @@ func (ix *Index) Lookup(subject string) (canonical string, erasedAt time.Time, f
 // note here usually means the subject now resolves elsewhere (an alias), and
 // the file still says it is its own canonical with a key of its own.
 func (ix *Index) Note(subject, canonical string) {
-	sh := &ix.set.Load()[shardOf(subject)]
+	room := ix.room.has(int(ix.held.Load()), false)
+	sh, m := &ix.set.Load()[shardOf(subject)], ix.mapped.Load()
 	sh.mu.Lock()
-	sh.note(subject, canonical)
-	sh.distrust(subject)
+	more := sh.note(subject, canonical, room)
+	sh.distrust(m, subject)
 	sh.mu.Unlock()
+	ix.moved(m, []string{subject}, []int{more}, room)
 }
 
-// distrust marks a subject's file record as not to be believed.
-func (sh *shard) distrust(subject string) {
+// moved counts people of whom this index knew and who came into memory (1) or left it (-1).
+// Whoever is not in the file is in memory or only in the database.
+func (ix *Index) moved(m *shardidx.Reader, subjects []string, by []int, room bool) {
+	held, out := 0, 0
+	for i, n := range by {
+		held += n
+		if n != 0 && !inFile(m, subjects[i]) {
+			out -= n
+		}
+	}
+	ix.count(held, out, room)
+}
+
+// count keeps the numbers: how many more are held, and how many more are in the database alone, for
+// want of room or not. Whoever comes back is taken from the first of these while there are any:
+// the warning is about them, and is to end.
+func (ix *Index) count(held, out int, room bool) {
+	if held != 0 {
+		ix.held.Add(int64(held))
+	}
+	switch {
+	case out > 0 && room:
+		ix.away.Add(int64(out))
+	case out > 0:
+		ix.left.Add(int64(out))
+	case out < 0:
+		take(&ix.away, take(&ix.left, int64(-out)))
+	}
+}
+
+// take takes n from a number, down to nothing, and says what is still to be taken. Somebody whom
+// another daemon minted was never counted here.
+func take(from *atomic.Int64, n int64) (rest int64) {
+	for {
+		was := from.Load()
+		less := min(was, n)
+		if from.CompareAndSwap(was, was-less) {
+			return n - less
+		}
+	}
+}
+
+// inFile is whether somebody counts as one of the file's: a zeroed record is nobody's.
+func inFile(m *shardidx.Reader, subject string) bool {
+	return m != nil && m.HasKeys() && m.Has(subject)
+}
+
+// distrust marks a subject's file record as not to be believed, where there is one.
+func (sh *shard) distrust(m *shardidx.Reader, subject string) {
+	if !answersFor(m, subject) {
+		return
+	}
 	if sh.stale == nil {
 		sh.stale = map[string]struct{}{}
 	}
 	sh.stale[subject] = struct{}{}
 }
 
-func (sh *shard) note(subject, canonical string) {
-	delete(sh.erased, subject)
+// drop forgets what is held of somebody, and says how many people that was: one or nobody.
+func (sh *shard) drop(subject string) int {
+	if !sh.holds(subject) {
+		return 0
+	}
+	delete(sh.delta, subject)
 	delete(sh.keys, subject)
+	return 1
+}
+
+func (sh *shard) holds(subject string) bool {
+	_, ok := sh.keys[subject]
+	if !ok {
+		_, ok = sh.delta[subject]
+	}
+	return ok
+}
+
+// note says how many more people are held after it: one, nobody, or one less.
+func (sh *shard) note(subject, canonical string, room bool) int {
+	delete(sh.erased, subject)
+	was := sh.drop(subject) // what it says is not so any more
+	if !room {
+		return -was
+	}
 	if sh.delta == nil {
 		sh.delta = map[string]string{}
 	}
 	sh.delta[subject] = canonical
+	return 1 - was
 }
 
-// NoteBatch is Note for a batch, taking each shard's lock once. The result is
-// exactly that of calling Note for each pair in order.
+// NoteBatch is Note for a batch of people who were just minted, taking each shard's lock once. What
+// it knows afterwards is exactly what calling Note for each pair in order would leave.
 func (ix *Index) NoteBatch(subjects, canonicals []string) {
-	set := ix.set.Load()
+	set, m := ix.set.Load(), ix.mapped.Load()
+	room := ix.room.has(int(ix.held.Load()), false)
+	held, left := 0, 0
 	g := byShard(len(subjects), func(i int) string { return subjects[i] })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -643,10 +814,14 @@ func (ix *Index) NoteBatch(subjects, canonicals []string) {
 		sh := &set[n]
 		sh.mu.Lock()
 		for _, i := range g[n] {
-			sh.note(subjects[i], canonicals[i])
+			held += sh.note(subjects[i], canonicals[i], room)
+			if !room && !inFile(m, subjects[i]) {
+				left++
+			}
 		}
 		sh.mu.Unlock()
 	}
+	ix.count(held, left, room)
 }
 
 // NoteErased tombstones every identifier in an erased group.
@@ -655,7 +830,7 @@ func (ix *Index) NoteBatch(subjects, canonicals []string) {
 // identifier live in the index would let the next batch resolve through it and
 // hand back a key for someone the attestation says is gone.
 func (ix *Index) NoteErased(subjects []string, at time.Time) {
-	ix.change(func(set *shardSet, m *shardidx.Reader) { noteErased(set, m, subjects, at) })
+	ix.change(func(set *shardSet, m *shardidx.Reader) { ix.noteErased(set, m, subjects, at) })
 }
 
 // change makes a change that a load must not lose.
@@ -668,7 +843,9 @@ func (ix *Index) change(apply func(*shardSet, *shardidx.Reader)) {
 	apply(ix.set.Load(), ix.mapped.Load())
 }
 
-func noteErased(set *shardSet, mapped *shardidx.Reader, subjects []string, at time.Time) {
+func (ix *Index) noteErased(set *shardSet, mapped *shardidx.Reader, subjects []string, at time.Time) {
+	held, out := 0, 0
+	defer func() { ix.count(held, out, true) }()
 	g := byShard(len(subjects), func(i int) string { return subjects[i] })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -681,8 +858,13 @@ func noteErased(set *shardSet, mapped *shardidx.Reader, subjects []string, at ti
 		}
 		for _, i := range g[n] {
 			s := subjects[i]
-			delete(sh.delta, s)
-			delete(sh.keys, s)
+			_, again := sh.erased[s]
+			switch was := sh.drop(s); {
+			case was > 0:
+				held--
+			case !again && !inFile(mapped, s):
+				out-- // they were in the database alone
+			}
 			for _, m := range sh.sightings {
 				delete(m, s)
 			}
@@ -708,10 +890,12 @@ func noteErased(set *shardSet, mapped *shardidx.Reader, subjects []string, at ti
 // canonical ids for a whole group, and re-reading is cheaper than reasoning
 // about which entries moved.
 func (ix *Index) Forget(subjects []string) {
-	ix.change(func(set *shardSet, _ *shardidx.Reader) { forget(set, subjects) })
+	ix.change(func(set *shardSet, m *shardidx.Reader) { ix.forget(set, m, subjects) })
 }
 
-func forget(set *shardSet, subjects []string) {
+func (ix *Index) forget(set *shardSet, m *shardidx.Reader, subjects []string) {
+	room := ix.room.has(int(ix.held.Load()), false)
+	held, out := 0, 0
 	g := byShard(len(subjects), func(i int) string { return subjects[i] })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -720,12 +904,21 @@ func forget(set *shardSet, subjects []string) {
 		sh := &set[n]
 		sh.mu.Lock()
 		for _, i := range g[n] {
-			delete(sh.delta, subjects[i])
-			delete(sh.keys, subjects[i])
-			sh.distrust(subjects[i])
+			s := subjects[i]
+			known := sh.holds(s) || inFile(m, s)
+			held -= sh.drop(s)
+			// The file's record goes, as at a start: then nobody has to remember that it is wrong.
+			if m != nil && m.Writable() {
+				_, _ = m.Erase(s)
+			}
+			sh.distrust(m, s)
+			if known && !inFile(m, s) {
+				out++
+			}
 		}
 		sh.mu.Unlock()
 	}
+	ix.count(held, out, room)
 }
 
 // ResolveKey answers a resolve from memory when it can: the delta first, then
@@ -771,7 +964,10 @@ func (ix *Index) NoteKeys(entries []KeyEntry) {
 	if !ix.loaded.Load() {
 		return
 	}
-	set := ix.set.Load()
+	set, m := ix.set.Load(), ix.mapped.Load()
+	room := ix.room.has(int(ix.held.Load()), false)
+	held, out, short := 0, 0, ix.left.Load()+ix.away.Load() > 0
+	defer func() { ix.count(held, out, room) }()
 	g := byShard(len(entries), func(i int) string { return entries[i].Subject })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -787,6 +983,20 @@ func (ix *Index) NoteKeys(entries []KeyEntry) {
 			if _, gone := sh.erased[e.Subject]; gone {
 				continue
 			}
+			if _, have := sh.keys[e.Subject]; !have {
+				canon, known := sh.delta[e.Subject]
+				if !room || known && canon != e.Subject {
+					continue // no place, or linked since that row was read
+				}
+				if known {
+					delete(sh.delta, e.Subject)
+				} else {
+					held++
+					if short && !inFile(m, e.Subject) {
+						out-- // they were in the database alone
+					}
+				}
+			}
 			sh.keys[e.Subject] = wrappedKey{keyID: e.KeyID, version: e.Version, ct: append([]byte(nil), e.CT...)}
 		}
 		sh.mu.Unlock()
@@ -797,10 +1007,16 @@ func (ix *Index) NoteKeys(entries []KeyEntry) {
 // The file's record is distrusted too, or the next request would be handed the
 // same ciphertext that just failed to open.
 func (ix *Index) DropKey(subject string) {
-	sh := &ix.set.Load()[shardOf(subject)]
+	sh, m := &ix.set.Load()[shardOf(subject)], ix.mapped.Load()
 	sh.mu.Lock()
-	delete(sh.keys, subject)
-	sh.distrust(subject)
+	if _, have := sh.keys[subject]; have {
+		delete(sh.keys, subject)
+		if sh.delta == nil {
+			sh.delta = map[string]string{}
+		}
+		sh.delta[subject] = subject // known still, and without a key
+	}
+	sh.distrust(m, subject)
 	sh.mu.Unlock()
 }
 
@@ -836,7 +1052,7 @@ func (ix *Index) RewrapKeys(subjects []string, cts [][]byte, version int) {
 					done, err = m.Rewrap(subjects[i], version, cts[i])
 				}
 				if !m.Writable() || err != nil || (!done && fileHolds(m, subjects[i])) {
-					sh.distrust(subjects[i])
+					sh.distrust(m, subjects[i])
 				}
 			}
 		}
@@ -880,7 +1096,7 @@ func (ix *Index) Unsighted(dataset string, subjects []string) []string {
 
 // NoteSightings records subjects whose sighting row has committed.
 func (ix *Index) NoteSightings(dataset string, subjects []string) {
-	if !ix.loaded.Load() {
+	if !ix.loaded.Load() || !ix.room.has(int(ix.held.Load()), false) {
 		return
 	}
 	set := ix.set.Load()
@@ -908,6 +1124,54 @@ func (ix *Index) NoteSightings(dataset string, subjects []string) {
 	}
 }
 
+// People says where the people of this vault are, as far as this process knows: in the file, held in
+// memory beside it, and neither, so that each is asked of the database. NoRoom are those of the last for
+// whom there was no memory; the others are held once they are asked for. Built is when the file
+// was, and zero where there is none.
+type People struct {
+	File, Memory, Database, NoRoom int
+	Built                          time.Time
+}
+
+// OutsidePercent is how many of a hundred are not in the file, and at least one when anybody is not.
+func (p People) OutsidePercent() int {
+	out, all := p.Memory+p.Database, p.File+p.Memory+p.Database
+	if out == 0 {
+		return 0
+	}
+	return max(1, out*100/all)
+}
+
+// worthABuild is how many people outside the file are worth one, when they are a tenth of all too.
+const worthABuild = 100_000
+
+// Warning is what an operator should know of it, without a number of people. It is empty when
+// there is nothing to do.
+func (p People) Warning() string {
+	switch {
+	case p.NoRoom > 0:
+		return "there is no memory for all people who are not in the index file, so some are asked of the database, which is slower: build the file anew and start again (-build-index)"
+	case p.Memory+p.Database >= worthABuild && p.OutsidePercent() >= 10:
+		return "many people are not in the index file, and each start needs memory for them: build it anew (-build-index)"
+	}
+	return ""
+}
+
+func (ix *Index) People() (p People) {
+	if m := ix.mapped.Load(); m != nil && m.HasKeys() {
+		p.File, p.Built = m.Total()-m.Zeroed(), time.Unix(0, m.Watermark()).UTC()
+	}
+	set := ix.set.Load()
+	for n := range set {
+		set[n].mu.RLock()
+		p.Memory += len(set[n].delta) + len(set[n].keys)
+		set[n].mu.RUnlock()
+	}
+	p.NoRoom = int(ix.left.Load())
+	p.Database = p.NoRoom + int(ix.away.Load())
+	return p
+}
+
 // Held reports how many wrapped keys and sightings the index holds in the heap:
 // the delta, not the mapped file, which MappedKeys counts.
 func (ix *Index) Held() (keys, sightings int) {
@@ -928,12 +1192,12 @@ func (ix *Index) Stats() (live, erased int, hits, misses uint64) {
 	set := ix.set.Load()
 	for n := range set {
 		set[n].mu.RLock()
-		live += len(set[n].delta)
+		live += len(set[n].delta) + len(set[n].keys)
 		erased += len(set[n].erased)
 		set[n].mu.RUnlock()
 	}
 	if m := ix.mapped.Load(); m != nil {
-		live += m.Total()
+		live += m.Total() - m.Zeroed()
 	}
 	return live, erased, ix.hits.Load(), ix.misses.Load()
 }
