@@ -222,6 +222,24 @@ func readableBy(file string, group int) error {
 	return fmt.Errorf("%s is not a file that the service may read", file)
 }
 
+// LookAsRoot is the same for a command of root's that only opens the set in use, by its name: base's
+// active/current. A set of another name is opened as before, and names no file for root to read
+// that another account can say.
+func LookAsRoot(current string) error {
+	if !asRoot() {
+		return nil
+	}
+	rootsCommand.Store(true)
+	current, err := filepath.Abs(current)
+	if err != nil {
+		return err
+	}
+	if base := filepath.Dir(filepath.Dir(current)); Current(base) == current {
+		return vet(base)
+	}
+	return nil
+}
+
 // vet is all of that for one command.
 func vet(base string, identities ...string) error {
 	if !asRoot() {

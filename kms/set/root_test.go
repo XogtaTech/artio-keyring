@@ -88,6 +88,9 @@ func TestRootWorksOnlyWhereNobodyElseCanChangeAnything(t *testing.T) {
 			if err := vet(w.base); (c.says == "") != (err == nil) {
 				t.Errorf("before a command: %v", err)
 			}
+			if err := LookAsRoot(Current(w.base)); (c.says == "") != (err == nil) {
+				t.Errorf("to open what is in use: %v", err)
+			}
 			t.Chdir(w.dir)
 			if err := vet(filepath.Base(w.base)); (c.says == "") != (err == nil) {
 				t.Errorf("by a path from here: %v", err)
@@ -228,6 +231,10 @@ func TestWhoMayNameAFileInACredential(t *testing.T) {
 	_ = forRoot(t.TempDir())
 	if !rootsCommand.Load() {
 		t.Error("root's command is taken for a daemon")
+	}
+	rootsCommand.Store(false)
+	if err := LookAsRoot(t.TempDir()); err != nil || !rootsCommand.Load() {
+		t.Errorf("root's command that opens a set of another name: %v", err)
 	}
 }
 

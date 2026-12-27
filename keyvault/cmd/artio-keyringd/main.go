@@ -50,6 +50,7 @@ import (
 	"github.com/xogtatech/artio-keyring/keyvault/remains"
 	"github.com/xogtatech/artio-keyring/keyvault/reveal"
 	"github.com/xogtatech/artio-keyring/keyvault/revealstate"
+	"github.com/xogtatech/artio-keyring/kms/set"
 	"github.com/xogtatech/artio-keyring/kms/wrapped"
 )
 
@@ -317,6 +318,11 @@ func main() {
 	// Settled before anything connects, so a misconfiguration is refused first.
 	if *matchHexFlag && *kekSetDir == "" {
 		fatalf("-match-hex-keks needs -kek-set")
+	}
+	if *matchHexFlag { // a command, which root can give, and no daemon
+		if err := set.LookAsRoot(*kekSetDir); err != nil {
+			fatalf("-match-hex-keks: %v", err)
+		}
 	}
 	if *kekSetDir != "" && !*matchHexFlag {
 		if err := refuseHexBesideSet(processEnv{}); err != nil {
