@@ -2,7 +2,7 @@
 
 Earlier releases are described on the GitHub releases page.
 
-## v1.8.0 (unreleased)
+## v1.8.0
 
 When a person is erased, their key can leave the files of the vault's hosts too, and not only its tables. A run of
 `artio-keyringd clean` takes it out of Postgres's files and log and out of the index file, and from then on the vault says
