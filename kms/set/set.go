@@ -534,7 +534,7 @@ func own(base, dir string) error {
 		if err != nil {
 			return err
 		}
-		if who := ownerOf(at); isLogin(rel) && who.uid > 0 && who.gid == int(st.Gid) {
+		if who := ownerOf(at); !e.IsDir() && who.uid > 0 && who.uid != sudoer() && who.gid == int(st.Gid) && isLogin(filepath.Join(dir, rel)) {
 			return nil // the service's own, and as it was (copyTree)
 		}
 		if err := root.Lchown(rel, int(st.Uid), int(st.Gid)); err != nil || fi.Mode().Perm()&0o050 != 0o050 {
@@ -545,11 +545,6 @@ func own(base, dir string) error {
 		}
 		return root.Chmod(rel, 0o440)
 	})
-}
-
-// isLogin is whether a file of a set is a credential of an identity, by its path there.
-func isLogin(rel string) bool {
-	return slices.Contains(strings.Split(filepath.Dir(rel), string(filepath.Separator)), identityDir) && filepath.Base(rel) != settingsFile
 }
 
 // flip makes dir what the vault uses. This is the change; all before it is

@@ -18,7 +18,8 @@ func private(path string, fi fs.FileInfo) bool {
 	if perm&0o077 == 0 {
 		return true
 	}
-	if perm != 0o440 || !ofRootAndGroup(fi, os.Getegid()) {
+	// Root's own commands read it too, whoever it is for: root's group is not the service's.
+	if perm != 0o440 || !ofRoot(fi) || os.Geteuid() != 0 && !ofGroup(fi, os.Getegid()) {
 		return false
 	}
 	real, err := filepath.EvalSymlinks(path)

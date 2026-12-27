@@ -79,6 +79,11 @@ func newWorld(t *testing.T) *world {
 		if m == nil {
 			return nil, errors.New("no such KMS")
 		}
+		if s.Get("X_FILE") != "" { // a login, as a KMS elsewhere has one
+			if v, err := s.Secret("X"); err != nil || v != "the login" {
+				return nil, fmt.Errorf("the login: %q, %w", v, err)
+			}
+		}
 		return identity{m, s.Get("MAY")}, nil
 	}
 	for _, name := range []string{"a", "b", "c"} {

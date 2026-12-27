@@ -57,6 +57,20 @@ func TestRootWorksOnlyWhereNobodyElseCanChangeAnything(t *testing.T) {
 			must(os.Remove(filepath.Join(w.base, link)))
 			must(os.Symlink(theirs+"/set-0123456789abcdef", filepath.Join(w.base, link)))
 		}, nil, "is a link"},
+		"a CA of the service's": {func(w *world) {
+			id := filepath.Join(Current(w.base), identityDir)
+			must(os.WriteFile(filepath.Join(id, "ca.pem"), []byte("x"), 0o400))
+			setting(t, id, "VAULT_CACERT=@ca.pem")
+		}, map[string]int{"ca.pem": 1000}, "belongs to the account 1000"},
+		"a credential of Google's that is the service's": {func(w *world) {
+			setting(t, filepath.Join(Current(w.base), identityDir), "GOOGLE_APPLICATION_CREDENTIALS=@login")
+		}, map[string]int{"login": 1000}, "belongs to the account 1000"},
+		"a CA that is called a secret too": {func(w *world) {
+			setting(t, filepath.Join(Current(w.base), identityDir), "X_FILE=@login\nVAULT_CACERT=@login")
+		}, map[string]int{"login": 1000}, "belongs to the account 1000"},
+		"a keytab of the service's": {func(w *world) {
+			setting(t, filepath.Join(Current(w.base), identityDir), "RANGER_KMS_KEYTAB=@login")
+		}, map[string]int{"login": 1000}, ""},
 		"another link beside it": {func(w *world) { must(os.Symlink("set-0123456789abcdef", filepath.Join(w.base, "other"))) }, nil, "is a link"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -76,6 +90,22 @@ func TestRootWorksOnlyWhereNobodyElseCanChangeAnything(t *testing.T) {
 				t.Errorf("elsewhere is %s now", after)
 			}
 		})
+	}
+}
+
+// setting adds a line to an identity.
+func setting(t *testing.T, id, line string) {
+	t.Helper()
+	env := filepath.Join(id, settingsFile)
+	text, err := os.ReadFile(env)
+	if err == nil {
+		err = os.Chmod(env, 0o600)
+	}
+	if err == nil {
+		err = os.WriteFile(env, append(text, line+"\n"...), 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -120,6 +150,35 @@ func TestAnIdentityNamesNoFileThatTheServiceMayNotRead(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	// One that is given by a link is looked into all the same.
+	to := filepath.Join(dir, "a link")
+	if err := os.Symlink(id, to); err != nil {
+		t.Fatal(err)
+	}
+	_ = try("X_FILE="+file, 0o600, 7, nil)
+	if err := identityForRoot(to, 7); err == nil || !strings.Contains(err.Error(), "not a file that the service may read") {
+		t.Errorf("an identity by a link: %v", err)
+	}
+	for _, line := range []string{"X_FILE=somebody's", "VAULT_CACERT=../ca.pem", "KRB5_CONFIG=krb5.conf", "RANGER_KMS_KEYTAB=a", "GOOGLE_APPLICATION_CREDENTIALS=a", "AWS_CA_BUNDLE=a"} {
+		if err := try(line, 0o644, 7, nil); err == nil || !strings.Contains(err.Error(), "name it with @") {
+			t.Errorf("%s, wherever the command is given: %v", line, err)
+		}
+	}
+	if err := try("GOOGLE_KMS_KEY_RING=projects/p/locations/l/keyRings/r", 0o644, 7, nil); err != nil {
+		t.Errorf("a setting that is no file: %v", err)
+	}
+	for _, name := range []string{settingsFile, "login"} { // a link in it leads to somebody's
+		at := filepath.Join(id, name)
+		_ = try("AT=a", 0o644, 7, nil)
+		_ = os.Remove(at)
+		if err := os.Symlink(file, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := identityForRoot(id, 7); err == nil || !strings.Contains(err.Error(), "a link in it") {
+			t.Errorf("%s is a link: %v", name, err)
+		}
+		_ = os.Remove(at)
+	}
 	if err := try("AT=a", 0o600, 7, map[string]int{"id": 1000}); err == nil || !strings.Contains(err.Error(), "another account can change") {
 		t.Errorf("an identity in the service's hands: %v", err)
 	}
@@ -129,5 +188,43 @@ func TestAnIdentityNamesNoFileThatTheServiceMayNotRead(t *testing.T) {
 	}
 	if err := forRoot(id); err != nil && strings.Contains(err.Error(), "501") == false {
 		t.Errorf("%v", err)
+	}
+}
+
+// Tidy opens the sets from before as well, so root looks at the identity of each.
+func TestRootLooksAtEverySetThatIsThere(t *testing.T) {
+	w, a, _ := installed(t)
+	secret := filepath.Join(w.dir, "root's")
+	if err := os.WriteFile(secret, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := PrepareRewrap(ctx, log, w.base, a.target.Custodian, "")
+	if err == nil {
+		err = Activate(w.base, dir)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	asIfRoot(t, nil)
+	if err := vet(w.base); err != nil {
+		t.Fatal(err)
+	}
+	sets, _ := filepath.Glob(filepath.Join(w.base, "set-*", "current", identityDir))
+	if len(sets) != 2 {
+		t.Fatalf("there are %v", sets)
+	}
+	for _, id := range sets {
+		env := filepath.Join(id, settingsFile)
+		text, err := os.ReadFile(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setting(t, id, "X_FILE="+secret)
+		if err := vet(w.base); err == nil || !strings.Contains(err.Error(), "not a file that the service may read") {
+			t.Errorf("%s: %v", id, err)
+		}
+		if err := os.WriteFile(env, text, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

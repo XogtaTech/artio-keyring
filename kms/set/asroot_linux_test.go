@@ -39,7 +39,6 @@ func TestReadAsTheService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s["X_FILE"] = filepath.Join(id, "login")
 	if v, err := s.Secret("X"); err != nil || v != "the login" {
 		t.Fatalf("the login: %q, %v", v, err)
 	}
@@ -78,16 +77,22 @@ func rootWorld(t *testing.T) *world {
 // Root's commands in a directory of root's, which the service reads by its group: it can use every set
 // that they leave, whoever its login belongs to, and change nothing.
 func TestAsRootForAService(t *testing.T) {
-	for name, uid := range map[string]int{"a login of root's": 0, "a login of the service's own": service} {
+	const operator = 501
+	for name, c := range map[string]struct{ from, gid, uid int }{
+		"a login of root's": {0, 0, 0}, "a login of the service's own": {service, service, service},
+		"one of the operator's, who is in the service's group": {operator, service, 0},
+	} {
 		t.Run(name, func(t *testing.T) {
+			t.Setenv("SUDO_UID", fmt.Sprint(operator))
+			uid := c.uid
 			w := rootWorld(t)
 			if err := errors.Join(os.Chown(w.base, 0, service), os.Chmod(w.base, 0o750)); err != nil {
 				t.Fatal(err)
 			}
 			a, b := w.approver("a"), w.approver("b")
 			for _, at := range []*approver{a, b} {
-				login := filepath.Join(at.target.Identity, "login")
-				if err := errors.Join(os.WriteFile(login, []byte("the login"), 0o400), os.Chown(login, uid, uid)); err != nil {
+				withLogin(t, at.target.Identity)
+				if err := os.Chown(filepath.Join(at.target.Identity, "login"), c.from, c.gid); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -121,7 +126,41 @@ func TestAsRootForAService(t *testing.T) {
 			if err := Tidy(ctx, log, w.base, nil); err != nil {
 				t.Error(err)
 			}
+			if err := vet(w.base); err != nil {
+				t.Errorf("root would not go on from what it left: %v", err)
+			}
 		})
+	}
+}
+
+func withLogin(t *testing.T, id string) {
+	t.Helper()
+	setting(t, id, "X_FILE=@login")
+	if err := os.WriteFile(filepath.Join(id, "login"), []byte("the login"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A directory that was the service's, and that is given to root as the README says, login and all.
+func TestAsRootInOneThatWasTheServices(t *testing.T) {
+	w := rootWorld(t)
+	a := w.approver("a")
+	withLogin(t, a.target.Identity)
+	w.must(Init(ctx, log, w.base, vaultID, plain(), a.target))
+	for _, c := range []string{"chown -R 1000:1000", "chown -R root:1000", "chmod -R u=rX,g=rX,o="} {
+		if out, err := exec.Command("sh", "-c", c+` "$0"`, w.base).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v, %s", c, err, out)
+		}
+	}
+	if err := vet(w.base); err != nil {
+		t.Fatal(err)
+	}
+	if err := readAsService(t, w.base); err != nil {
+		t.Fatal(err)
+	}
+	w.must(PrepareRewrap(ctx, log, w.base, a.target.Custodian, ""))
+	if err := readAsService(t, w.base); err != nil {
+		t.Error(err)
 	}
 }
 

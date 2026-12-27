@@ -74,9 +74,8 @@ func ofRoots(path string, fi fs.FileInfo, others ...int) error {
 
 var setName = regexp.MustCompile(`^set-[0-9a-f]{16}$`)
 
-// forRoot is whether root may work in a vault's key directory. The files of an identity other than its
-// settings are credentials, and may be the service's own: what they are called, and where they
-// lie, is still root's to say.
+// forRoot is whether root may work in a vault's key directory. A credential of an identity may be the
+// service's own (isLogin): what it is called, and where it lies, is still root's to say.
 func forRoot(base string) error {
 	if !asRoot() {
 		return nil
@@ -112,7 +111,7 @@ func forRoot(base string) error {
 			return nil
 		case !fi.IsDir() && !fi.Mode().IsRegular():
 			return fmt.Errorf("%s is not a file", path)
-		case !fi.IsDir() && isLogin(rel):
+		case !fi.IsDir() && isLogin(path):
 			return nil
 		}
 		return ofRoots(path, fi)
@@ -135,15 +134,28 @@ func identityForRoot(dir string, group int) error {
 		return nil
 	}
 	var others []int
-	if uid, err := strconv.Atoi(os.Getenv("SUDO_UID")); err == nil {
+	if uid := sudoer(); uid > 0 {
 		others = append(others, uid)
 	}
-	if err := fixed(dir, others...); err != nil {
+	err := fixed(dir, others...)
+	if err == nil { // and what is walked is the directory itself, and not a link to it
+		dir, err = filepath.Abs(dir)
+	}
+	if err == nil {
+		dir, err = filepath.EvalSymlinks(dir)
+	}
+	if err != nil {
 		return fmt.Errorf("root does not use an identity that another account can change: %w", err)
 	}
 	return filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
-		if err != nil || e.Name() != settingsFile {
+		if err != nil {
 			return err
+		}
+		if !e.IsDir() && !e.Type().IsRegular() {
+			return fmt.Errorf("root does not use an identity with a link in it: %s", path)
+		}
+		if e.IsDir() || e.Name() != settingsFile {
+			return nil
 		}
 		fi, err := e.Info()
 		if err != nil {
@@ -157,7 +169,11 @@ func identityForRoot(dir string, group int) error {
 			return err
 		}
 		for _, name := range slices.Sorted(maps.Keys(s)) {
-			if v := s[name]; filepath.IsAbs(v) && !strings.HasPrefix(filepath.Clean(v), filepath.Dir(path)+string(filepath.Separator)) {
+			v := s[name]
+			if namesAFile(name) && v != "" && !filepath.IsAbs(v) {
+				return fmt.Errorf("%s in %s is %q, which is a file wherever this command is given. Put the file beside it, and name it with @", name, path, v)
+			}
+			if filepath.IsAbs(v) && !strings.HasPrefix(filepath.Clean(v), filepath.Dir(path)+string(filepath.Separator)) {
 				if err := readableBy(v, group); err != nil {
 					return fmt.Errorf("%s in %s: %w. Put the file beside it, and name it with @", name, path, err)
 				}
@@ -165,6 +181,15 @@ func identityForRoot(dir string, group int) error {
 		}
 		return nil
 	})
+}
+
+// sudoer is the account that gave the command by sudo, or 0. It can do what root can.
+func sudoer() int {
+	uid, err := strconv.Atoi(os.Getenv("SUDO_UID"))
+	if err != nil {
+		return 0
+	}
+	return uid
 }
 
 // readableBy is whether a file outside an identity is one that the service may read.
@@ -194,10 +219,13 @@ func vet(base string, identities ...string) error {
 	if err != nil {
 		return err
 	}
-	for _, side := range []string{"current", "previous"} {
-		if dir := filepath.Join(base, link, side, identityDir); exists(dir) {
-			identities = append(identities, dir)
+	// Of every set that is there, as tidy opens the ones from before as well.
+	for _, of := range []string{"current", "previous"} {
+		dirs, err := filepath.Glob(filepath.Join(base, "set-*", of, identityDir))
+		if err != nil {
+			return err
 		}
+		identities = append(identities, dirs...)
 	}
 	for _, dir := range identities {
 		if err := identityForRoot(dir, ownerOf(fi).gid); err != nil {
@@ -207,7 +235,41 @@ func vet(base string, identities ...string) error {
 	return nil
 }
 
-func exists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
+// isLogin is whether a file in a set may be the service's own, as its credentials have been: one beside
+// the settings of an identity, which are root's, that they do not name as anything else. A CA, or a
+// credential of Google's, says whom to trust or what else to read, and is root's. The settings
+// themselves are too. A file that they do not name is read by nobody.
+func isLogin(path string) bool {
+	dir, file := filepath.Split(path)
+	if file == settingsFile {
+		return false
+	}
+	of := filepath.Join(dir, settingsFile)
+	env, err := os.Lstat(of)
+	if err != nil || !env.Mode().IsRegular() || ofRoots(of, env) != nil {
+		return false
+	}
+	s, err := readSettings(filepath.Clean(dir))
+	if err != nil {
+		return false
+	}
+	is, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	for name, v := range s {
+		if !filepath.IsAbs(v) || strings.HasSuffix(name, "_FILE") || name == "RANGER_KMS_KEYTAB" {
+			continue
+		}
+		if named, err := os.Stat(v); err == nil && os.SameFile(is, named) {
+			return false
+		}
+	}
+	return true
+}
+
+// namesAFile is whether a setting is a file's name. Any other that is a whole path is taken for one too.
+func namesAFile(name string) bool {
+	return strings.HasSuffix(name, "_FILE") || strings.HasSuffix(name, "_CACERT") ||
+		slices.Contains([]string{"AWS_CA_BUNDLE", "KRB5_CONFIG", "RANGER_KMS_KEYTAB", "GOOGLE_APPLICATION_CREDENTIALS"}, name)
 }

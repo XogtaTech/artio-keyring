@@ -58,8 +58,9 @@ if [ "$(uname)" = Linux ] && { [ "$(id -u)" = 0 ] || [ "${CI:-}" = true ]; }; th
 	bins=$(mktemp -d)
 	chmod 755 "$bins" # the tests start themselves again as another account
 	(cd kms && CGO_ENABLED=0 go test -c -o "$bins/set" ./set)
+	(cd kms && CGO_ENABLED=0 go test -c -o "$bins/kms" .)
 	(cd core && CGO_ENABLED=0 go test -c -o "$bins/secretenv" ./secretenv)
-	for t in "set TestAsRootForAService" "set TestAsRootInADirectoryOfTheServices" "secretenv TestASecretOfRoots"; do
+	for t in "set TestAsRootForAService" "set TestAsRootInOneThatWasTheServices" "set TestAsRootInADirectoryOfTheServices" "kms TestALoginOfRoots" "secretenv TestASecretOfRoots"; do
 		out=$(cd "$bins" && $as "./${t% *}" -test.v -test.run "^${t#* }\$" 2>&1) || { echo "$out" >&2; exit 1; }
 		echo "$out" | grep -- "^--- PASS: ${t#* } " || { echo "$out" >&2; echo "${t#* } did not run" >&2; exit 1; }
 	done
