@@ -125,16 +125,7 @@ beside the older one relies on no note. Who goes back to
 such a release has to look at a note that is there by hand, and to remove `clean/sign` on that host: a daemon of this release
 would still rely on it, and the older `clean` reads no notes.
 
-**Later:** a second look that needs neither a note nor the number of a transaction. On a page that has not changed since,
-every row that has a key must be one that Postgres shows to a new reader. Any other was left there. For whoever
-builds it:
-
-- A page that has changed counts as not looked at, and never as good. Beside steady work those are the ones that matter.
-- The file can be older than what a reader is shown. So: a checkpoint, read the page, ask, another checkpoint, and the
-  page's place in the log is still the same. Otherwise somebody who was erased just then looks like a row that was left.
-- Ask by the row's place (`ctid`) or by going through the table, and not through an index.
-- The answer comes with the rights of the tables' owner, and is that login's word. A page that is marked wrongly as
-  visible to everybody would be believed too.
+**Later:** a second look that needs neither a note nor the number of a transaction (ADR 0006).
 
 ### Where else a form can be
 
