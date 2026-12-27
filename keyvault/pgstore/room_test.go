@@ -456,8 +456,73 @@ func TestAFileOfZeroedRecordsPays(t *testing.T) {
 	if p := r.IndexPeople(); p.File != 358 || p.Memory+p.Database != 2 {
 		t.Errorf("after a link: %+v", p)
 	}
-	build(360)
-	pays(false, "360 people are in it and 0 are not, and 0 of its records are empty")
+	// Who was linked and is erased then is nowhere any more.
+	if _, err := r.Shred(ctx, subs[200], "DSR"); err != nil {
+		t.Fatal(err)
+	}
+	if p := r.IndexPeople(); p.File != 358 || p.Memory+p.Database != 0 {
+		t.Errorf("after they were erased: %+v", p)
+	}
+	pays(true, "358 people are in it and 0 are not, and 42 of its records are empty")
+	build(358)
+	pays(false, "358 people are in it and 0 are not, and 0 of its records are empty")
+}
+
+// Two daemons serve from one file, and one of them has no room for whoever came later. What the other does
+// to people of the file gives nobody room.
+func TestAnotherDaemonOfTheFileGivesNoRoom(t *testing.T) {
+	for name, linked := range map[string]bool{"erased": false, "linked": true} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := testStore(t)
+			ctx := context.Background()
+			subs := subjectsN(300)
+			if _, err := s.Keys(ctx, "orders", subs[:200]); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "resolve.idx")
+			if _, err := s.BuildIndex(ctx, path); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Keys(ctx, "orders", subs[200:]); err != nil {
+				t.Fatal(err)
+			}
+			a, b := reload(t, s, path), secondStore(t, s)
+			b.UseMappedIndex(path)
+			b.index.room.memory = func() memory { return memory{8 << 30, 0, 1 << 30} }
+			if err := b.LoadIndex(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if p := b.IndexPeople(); p.NoRoom != 100 {
+				t.Fatalf("%+v: 100 have no room", p)
+			}
+			for i := 0; i < 120; i += 2 {
+				if linked {
+					if _, err := a.Link(ctx, subs[i], subs[i+1], "mdm", "ref"); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				for _, id := range subs[i : i+2] {
+					if _, err := a.Shred(ctx, id, "DSR"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if _, _, err := b.resync(ctx, b.index.SyncedTo()); err != nil { // as the listener does
+				t.Fatal(err)
+			}
+			if p := b.IndexPeople(); p.NoRoom != 100 || p.Warning() == "" {
+				t.Errorf("%+v, %q; 100 still have no room", p, p.Warning())
+			}
+			// One who does wait for it, and is erased, waits no more.
+			if _, err := b.Shred(ctx, subs[250], "DSR"); err != nil {
+				t.Fatal(err)
+			}
+			if p := b.IndexPeople(); p.NoRoom != 99 {
+				t.Errorf("%+v; 99 still have no room", p)
+			}
+		})
+	}
 }
 
 // Of an erased person whom the file has under another's name, a lookup finds nothing but the erasure.

@@ -225,6 +225,9 @@ func TestEraseZeroesTheRecordInPlace(t *testing.T) {
 	if r.Has(subjectFor(9)) || !r.Has(subjectFor(10)) || r.Has("cust:absent") {
 		t.Error("Has is wrong of the erased, of a live one or of nobody")
 	}
+	if !r.Erased(subjectFor(9)) || r.Erased(subjectFor(10)) || r.Erased("cust:absent") {
+		t.Error("Erased is wrong of the erased, of a live one or of nobody")
+	}
 	// Each is counted once, whoever zeroed it.
 	if n := r.Zeroed(); n != 1 {
 		t.Errorf("%d zeroed, want 1", n)
