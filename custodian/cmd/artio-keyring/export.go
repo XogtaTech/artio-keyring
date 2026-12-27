@@ -61,15 +61,29 @@ func exportKeygen(out io.Writer, pubPath, privPath string) error {
 		return err
 	}
 	pub := priv.PublicKey().Bytes()
-	if err := os.WriteFile(privPath, privBytes, 0o600); err != nil {
+	if err := writeNew(privPath, privBytes); err != nil {
 		return err
 	}
-	if err := os.WriteFile(pubPath, pub, 0o600); err != nil {
-		return err
+	if err := writeNew(pubPath, pub); err != nil {
+		return errors.Join(err, os.Remove(privPath)) // half a pair is of no use, and in the way of the next try
 	}
 	return json.NewEncoder(out).Encode(map[string]string{
 		"recipient_key": hex.EncodeToString(pub), "fingerprint": fingerprint(pub),
 	})
+}
+
+// writeNew writes a file that is not there yet. One that is may be an earlier key, whose exports nobody
+// could open any more, or be open to others, or lead elsewhere.
+func writeNew(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- the path the operator names on this local CLI
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return errors.Join(err, os.Remove(path)) // a part of a key is of no use, and in the way of the next try
+	}
+	return nil
 }
 
 func cmdExportOpen(args []string) int {

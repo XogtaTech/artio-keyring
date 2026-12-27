@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/xogtatech/artio-keyring/kms"
 )
 
 // settingsFile holds a KMS's settings as NAME=value, one to a line. A value that
@@ -102,8 +104,8 @@ func (s settings) Secret(name string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%s_FILE: %w", name, err)
 	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("%s_FILE: %s is open to others; make it a file of mode 0400", name, path)
+	if !kms.Private(path, fi) {
+		return "", fmt.Errorf("%s_FILE: %s is open to others; make it a file of mode 0400, or root's of mode 0440 with the service's group", name, path)
 	}
 	b, err := os.ReadFile(path) // #nosec G304 -- as above
 	if err != nil {

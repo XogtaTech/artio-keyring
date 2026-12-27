@@ -166,6 +166,9 @@ func (c Command) Run(ctx context.Context, args []string) error {
 	if *base == "" {
 		return errors.New("-base is needed")
 	}
+	if err := vet(*base, to.Identity, to.Custodian, *previousCust); err != nil {
+		return err
+	}
 	switch args[0] {
 	case "init":
 		if err := target(); err != nil {

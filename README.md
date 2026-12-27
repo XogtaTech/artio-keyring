@@ -86,7 +86,8 @@ go install github.com/xogtatech/artio-keyring/custodian/cmd/artio-keyring@latest
 Secrets are read from **owner-only files** named by `*_FILE` variables. That is
 the form Docker and Kubernetes secrets (mount them 0400) and systemd
 `LoadCredential=` produce. A file that group or other can read is refused at
-startup.
+startup, with one exception: root's own, of mode 0440 and with the service's group, in a directory that
+only root can change. The service then reads its secret and cannot change it.
 
 ```sh
 umask 077
@@ -195,6 +196,15 @@ artio-keyringd key-set activate -base $B -prepared <the directory it printed>
 # The daemon, without the variables of its hex KEKs:
 artio-keyringd -kek-set $B/active/current -addr :18090 -tls-cert … -tls-key …
 ```
+
+**Whose the key directory is.** Either the service's own account has it and gives the `key-set` commands, or root
+does both. Then `$B` and all in it belong to root with the service's group, which reads and changes nothing
+(`chown -R root:<group> $B; chmod -R u=rX,g=rX,o= $B`), and every directory above it is root's. Root's commands refuse a directory that another
+account can change, and leave new sets with the same owner and rights. The files that a `*_FILE` setting, `RANGER_KMS_KEYTAB` or
+`GOOGLE_APPLICATION_CREDENTIALS` names may stay the service's own, of mode 0400; `kms.env`, a CA and `krb5.conf` may not, nor
+a credential file of Google's of the type `external_account`, which names another file. A
+file in `kms.env` is named with `@`, beside it, or by its whole path. With Artio's installer, `estate.sh install`
+sees to it. `-index` is different: its directory stays the service's, as the daemon writes there.
 
 No row changes. Before it serves, the daemon tries each KEK on a sample of the rows
 recorded under its version, refuses to start if it opens none, and logs a `kek check`

@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io/fs"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -80,7 +81,11 @@ func New(settings kms.Settings) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.identity, err = newIdentity(p.client, token, settings.Get("GOOGLE_APPLICATION_CREDENTIALS")); err != nil {
+	may := func(fs.FileInfo) error { return nil }
+	if w, ok := settings.(kms.Wary); ok {
+		may = w.MayNameAFile
+	}
+	if p.identity, err = newIdentity(p.client, token, settings.Get("GOOGLE_APPLICATION_CREDENTIALS"), may); err != nil {
 		return nil, err
 	}
 	p.login.Login = p.identity.token

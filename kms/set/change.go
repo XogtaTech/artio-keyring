@@ -315,7 +315,7 @@ func lookFor(ctx context.Context, log *slog.Logger, base, action string) (*state
 	}
 	switch {
 	case action == Switch && s.kept:
-		err = errors.New("the vault has a previous KMS that is not retired; a third one is refused until it is (forget)")
+		err = errors.New("the vault has a previous KMS that is not retired; a third one is refused until it is: request-retire, and then retire with its approver's signature")
 	case action == Retire && !s.kept:
 		err = errors.New("the vault has no previous KMS to retire")
 	}

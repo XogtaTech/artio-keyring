@@ -119,3 +119,28 @@ func TestEndpointLinkPolicy(t *testing.T) {
 		t.Fatalf("https: %v", err)
 	}
 }
+
+// A key that is there stays, and nothing is written where a link leads.
+func TestKeygenWritesNewFilesOnly(t *testing.T) {
+	dir := t.TempDir()
+	priv, pub, there := filepath.Join(dir, "k"), filepath.Join(dir, "k.pub"), filepath.Join(dir, "there")
+	if err := exportKeygen(&bytes.Buffer{}, pub, priv); err != nil {
+		t.Fatal(err)
+	}
+	was, _ := os.ReadFile(priv)
+	if err := exportKeygen(&bytes.Buffer{}, pub+"2", priv); err == nil {
+		t.Error("an earlier key was written over")
+	}
+	if now, _ := os.ReadFile(priv); !bytes.Equal(was, now) || len(was) == 0 {
+		t.Error("the earlier key is another one now")
+	}
+	if err := os.Symlink(there, priv+"3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := exportKeygen(&bytes.Buffer{}, pub+"3", priv+"3"); err == nil {
+		t.Error("the key was written where a link leads")
+	}
+	if _, err := os.Lstat(there); !os.IsNotExist(err) {
+		t.Error("a file was made where a link leads")
+	}
+}

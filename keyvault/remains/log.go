@@ -139,10 +139,26 @@ type settings struct {
 }
 
 func (s settings) set(ctx context.Context) error {
-	if err := os.WriteFile(s.file, []byte("# artio-keyringd clean, while it runs\nwal_keep_size = 0\nwal_recycle = off\n"), 0o600); err != nil {
-		return fmt.Errorf("remains: the settings for the log: %w", err)
+	if err := s.write(); err != nil {
+		return err
 	}
 	return s.reload(ctx, true)
+}
+
+func (s settings) write() error {
+	// A new file that takes the name, whatever has it now: a link there leads nowhere.
+	f, err := os.CreateTemp(filepath.Dir(s.file), ".new-*")
+	if err != nil {
+		return fmt.Errorf("remains: the settings for the log: %w", err)
+	}
+	_, err = f.WriteString("# artio-keyringd clean, while it runs\nwal_keep_size = 0\nwal_recycle = off\n")
+	if err = errors.Join(err, f.Close()); err == nil {
+		err = os.Rename(f.Name(), s.file)
+	}
+	if err != nil {
+		return fmt.Errorf("remains: the settings for the log: %w", errors.Join(err, os.Remove(f.Name())))
+	}
+	return nil
 }
 
 func (s settings) unset(ctx context.Context) error {

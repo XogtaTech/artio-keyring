@@ -111,7 +111,7 @@ func readKeytab(path string) (*keytab.Keytab, error) {
 	if err != nil {
 		return nil, fmt.Errorf("RANGER_KMS_KEYTAB: %w", err)
 	}
-	if perm := fi.Mode().Perm(); !fi.Mode().IsRegular() || perm&0o077 != 0 {
+	if perm := fi.Mode().Perm(); !kms.Private(path, fi) {
 		return nil, fmt.Errorf("RANGER_KMS_KEYTAB: %s is mode %04o; a keytab is the identity itself: make it a file of mode 0400, owned by the service user", path, perm)
 	}
 	kt, err := keytab.Load(path)

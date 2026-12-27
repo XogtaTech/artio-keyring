@@ -18,6 +18,7 @@ package kms
 import (
 	"context"
 	"errors"
+	"io/fs"
 )
 
 // DataKeyBytes is the length of a data key.
@@ -71,6 +72,12 @@ type Settings interface {
 	// Secret reads a credential by the caller's rule: from NAME_FILE. An unset one
 	// is "" and no error.
 	Secret(name string) (string, error)
+}
+
+// Wary are Settings that have a say when a credential file names another file to be read, by who has the
+// first one: it is given what the open file is, and not what has its name by then.
+type Wary interface {
+	MayNameAFile(credential fs.FileInfo) error
 }
 
 // Inspector is a provider that can say what is wrong with a KMS key: that it
