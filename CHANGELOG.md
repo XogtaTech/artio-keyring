@@ -58,6 +58,7 @@ Earlier releases are described on the GitHub releases page.
 ### Fixed
 - A KMS whose empty answer came just as the time was up was called broken instead of unavailable, and was
   not asked again.
+- A move to a third KMS while the previous one is not retired is refused with what helps: `request-retire`, and then `retire`.
 
 ## v1.7.1
 

@@ -343,7 +343,7 @@ func TestWhileThePreviousKMSIsKept(t *testing.T) {
 	c := w.approver("c")
 	before := w.snapshot()
 	_, err := Request(ctx, log, w.base, Switch, c.target, time.Hour)
-	w.refused("a third KMS", "previous KMS that is not retired", err, before)
+	w.refused("a third KMS", "refused until it is: request-retire, and then retire", err, before)
 
 	add := Keys{{"op", 3}: key(4)}
 	w.kms["a"].Err, w.kms["a"].Failures = errors.New("gone"), -1
