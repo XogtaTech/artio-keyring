@@ -319,9 +319,9 @@ func main() {
 	if *matchHexFlag && *kekSetDir == "" {
 		fatalf("-match-hex-keks needs -kek-set")
 	}
-	if *matchHexFlag { // a command, which root can give, and no daemon
+	if (*matchHexFlag || *checkOnly) && *kekSetDir != "" { // a command, which root can give, and no daemon
 		if err := set.LookAsRoot(*kekSetDir); err != nil {
-			fatalf("-match-hex-keks: %v", err)
+			fatalf("-kek-set: %v", err)
 		}
 	}
 	if *kekSetDir != "" && !*matchHexFlag {

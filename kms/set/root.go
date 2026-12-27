@@ -105,7 +105,15 @@ func forRoot(base string) error {
 	if err != nil {
 		return notForRoot(base, err)
 	}
-	err = filepath.WalkDir(base, func(path string, e fs.DirEntry, err error) error {
+	if err := onlyRoots(base); err != nil {
+		return notForRoot(base, err)
+	}
+	return nil
+}
+
+// onlyRoots is that nobody else can change anything in a directory, but for what isLogin allows.
+func onlyRoots(base string) error {
+	return filepath.WalkDir(base, func(path string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -131,10 +139,6 @@ func forRoot(base string) error {
 		}
 		return ofRoots(path, fi)
 	})
-	if err != nil {
-		return notForRoot(base, err)
-	}
-	return nil
 }
 
 func notForRoot(base string, why error) error {
@@ -222,22 +226,46 @@ func readableBy(file string, group int) error {
 	return fmt.Errorf("%s is not a file that the service may read", file)
 }
 
-// LookAsRoot is the same for a command of root's that only opens the set in use, by its name: base's
-// active/current. A set of another name is opened as before, and names no file for root to read
-// that another account can say.
-func LookAsRoot(current string) error {
+// LookAsRoot is the same for a command of root's that opens a set and is not given its key directory: by the
+// name of the one in use, base's active/current, or by any other. Root opens none that another
+// account can change, by whatever name.
+func LookAsRoot(dir string) error {
 	if !asRoot() {
 		return nil
 	}
 	rootsCommand.Store(true)
-	current, err := filepath.Abs(current)
+	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
-	if base := filepath.Dir(filepath.Dir(current)); Current(base) == current {
+	of := func(dir string) (base string, ok bool) { // the key directory that it is in
+		side := filepath.Dir(dir)
+		return filepath.Dir(side), filepath.Base(side) == link || setName.MatchString(filepath.Base(side))
+	}
+	if base, ok := of(dir); ok {
 		return vet(base)
 	}
-	return nil
+	if err := fixed(dir); err != nil {
+		return notForRoot(dir, err)
+	}
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return err
+	}
+	if base, ok := of(dir); ok {
+		return vet(base)
+	}
+	if err := onlyRoots(dir); err != nil { // one that lies by itself
+		return notForRoot(dir, err)
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	identity := filepath.Join(dir, identityDir)
+	if _, err := os.Stat(identity); errors.Is(err, fs.ErrNotExist) {
+		return nil // whoever opens it says so
+	}
+	return identityForRoot(identity, ownerOf(fi).gid)
 }
 
 // vet is all of that for one command.

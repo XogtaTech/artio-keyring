@@ -88,8 +88,14 @@ func TestRootWorksOnlyWhereNobodyElseCanChangeAnything(t *testing.T) {
 			if err := vet(w.base); (c.says == "") != (err == nil) {
 				t.Errorf("before a command: %v", err)
 			}
-			if err := LookAsRoot(Current(w.base)); (c.says == "") != (err == nil) {
-				t.Errorf("to open what is in use: %v", err)
+			names := []string{Current(w.base)}
+			if own, err := filepath.Glob(filepath.Join(w.base, "set-*", "current")); err == nil {
+				names = append(names, own...)
+			}
+			for _, name := range names { // the set in use by each name that it has
+				if err := LookAsRoot(name); (c.says == "") != (err == nil) {
+					t.Errorf("to open %s: %v", name, err)
+				}
 			}
 			t.Chdir(w.dir)
 			if err := vet(filepath.Base(w.base)); (c.says == "") != (err == nil) {
@@ -232,9 +238,34 @@ func TestWhoMayNameAFileInACredential(t *testing.T) {
 	if !rootsCommand.Load() {
 		t.Error("root's command is taken for a daemon")
 	}
-	rootsCommand.Store(false)
-	if err := LookAsRoot(t.TempDir()); err != nil || !rootsCommand.Load() {
-		t.Errorf("root's command that opens a set of another name: %v", err)
+}
+
+// A set that lies by itself, a copy somewhere, is opened by root on the same terms.
+func TestRootLooksAtASetThatLiesByItself(t *testing.T) {
+	w, _, _ := installed(t)
+	alone := filepath.Join(w.dir, "a copy")
+	if err := copyTree(Current(w.base), alone); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(w.dir, "root's")
+	if err := os.WriteFile(secret, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	look := func(belongs map[string]int) error {
+		asIfRoot(t, belongs)
+		return LookAsRoot(alone)
+	}
+	if err := look(nil); err != nil || !rootsCommand.Load() {
+		t.Errorf("root's own: %v", err)
+	}
+	for name, belongs := range map[string]map[string]int{"it": {"a copy": 1000}, "what is above it": {"001": 1000}, "its settings": {settingsFile: 1000}, "its record": {metaFile: 1000}} {
+		if err := look(belongs); err == nil || !strings.Contains(err.Error(), "belongs to the account 1000") {
+			t.Errorf("%s is the service's: %v", name, err)
+		}
+	}
+	setting(t, filepath.Join(alone, identityDir), "X_FILE="+secret)
+	if err := look(nil); err == nil || !strings.Contains(err.Error(), "not a file that the service may read") {
+		t.Errorf("a file of root's alone: %v", err)
 	}
 }
 

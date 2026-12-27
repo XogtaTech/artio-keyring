@@ -14,7 +14,8 @@ it, call it each night on both hosts (README, "Erased keys in Postgres's files")
 A daemon needs less memory at its start, and a service need no longer be able to change what it only reads.
 
 ### Before you upgrade
-With Artio's estate installer, an install does 1, 2 for the file that it makes itself, and 4.
+With the installer of the Artio platform release that brings this version, an install does 1, 2 for the file that it makes
+itself, and 4. The one of 1.0.0.105 does not do the last sentence of 4.
 1. Run `artio-keyringd -migrate`: there are new tables.
 2. Build each index file anew, or delete it with `-delete-index`. One from before that no daemon opens is known to
    nobody, and has the wrapped keys of people who were erased since.
@@ -23,7 +24,7 @@ With Artio's estate installer, an install does 1, 2 for the file that it makes i
    "Whose the key directory is"). A credential file of Google's of the type `external_account` is root's then too.
 5. Encrypt the disks of the vault's hosts. An overwrite does not reach what an SSD keeps aside (ADR 0005).
 
-To go back to v1.7.1: a login of mode 0440 has to be the service's own again, of mode 0400.
+To go back to v1.7.1: every secret and login of mode 0440 has to be the service's own again, of mode 0400.
 
 ### Added
 - **`artio-keyringd clean`: an erased key leaves Postgres's own files and log**, on both hosts of a
@@ -66,7 +67,7 @@ To go back to v1.7.1: a login of mode 0440 has to be the service's own again, of
   service reads it and cannot change it. Mode 0400 and the service's own goes on as before.
 
 ### Changed
-- **`key-set` given by root needs a key directory that is root's,** with the service's group (directories 0750,
+- **`key-set` given by root, and `-match-hex-keks` and `-check-keks` with `-kek-set`, need a key directory that is root's,** with the service's group (directories 0750,
   files 0440), and says so where it is not. Artio's installer sees to it: `estate.sh install`. New sets get the same
   owner and rights. An account that has the directory itself gives the commands as before.
 - `-index` and the settings of `clean` name the file itself, and no link to it.
