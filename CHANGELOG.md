@@ -80,6 +80,8 @@ To go back to v1.7.1: every secret and login of mode 0440 has to be the service'
 ### Fixed
 - A KMS whose empty answer came just as the time was up was called broken instead of unavailable, and was
   not asked again.
+- `-migrate` beside a daemon that serves could end a request of somebody new with an error (500, "deadlock detected"
+  in Postgres's log). Nothing was lost, and the request could be made again. It waits for whoever is at work now.
 - A move to a third KMS while the previous one is not retired is refused with what helps: `request-retire`, and then `retire`.
 
 ## v1.7.1

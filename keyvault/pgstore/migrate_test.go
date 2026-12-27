@@ -229,3 +229,44 @@ func TestANewVaultKeepsNoStatisticsOfWrappedKeys(t *testing.T) {
 		t.Errorf("%d wrapped keys are in the statistics", n)
 	}
 }
+
+// An upgrade beside a vault that serves waits for whoever mints, and ends nobody's request.
+func TestAnUpgradeEndsNobodysRequest(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "d", subjectsN(3)); err != nil {
+		t.Fatal(err)
+	}
+	// As a mint does it: the vault's state first (gate.go), and then the person.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE vault_state SET only_row = only_row`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- Migrate(ctx, pool, quietly) }()
+	for until := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var waits bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waits); err != nil {
+			t.Fatal(err)
+		}
+		if waits {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("the upgrade does not wait for the vault's state: this shows nothing")
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO subject (subject_id, canonical_id) VALUES ('customer:new', 'customer:new')`); err != nil {
+		t.Errorf("the request: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Errorf("the request: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("the upgrade: %v", err)
+	}
+}

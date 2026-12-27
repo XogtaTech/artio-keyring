@@ -44,16 +44,22 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, say func(string)) error {
 
 	// First what a run that was cut left out: the schema's own CREATE INDEX would build it with
 	// every write waiting.
-	var old bool
-	if err := c.QueryRow(ctx, `SELECT to_regclass('subject') IS NOT NULL`).Scan(&old); err != nil {
+	var old, both bool
+	if err := c.QueryRow(ctx, `SELECT to_regclass('subject') IS NOT NULL, to_regclass('subject') IS NOT NULL AND to_regclass('vault_state') IS NOT NULL`).Scan(&old, &both); err != nil {
 		return fmt.Errorf("pgstore: looking for the schema: %w", err)
 	}
+	apply := []string{pgschema.SQL}
 	if old {
 		if err := haveRotationIndex(ctx, c, say); err != nil {
 			return err
 		}
 	}
-	if _, err := c.Exec(ctx, pgschema.SQL); err != nil {
+	if both {
+		// The schema locks these two and then others. A request that mints has them in this order, and the
+		// other way round one of the two would be ended as a deadlock: a request, mostly.
+		apply = []string{`LOCK TABLE vault_state, subject IN SHARE ROW EXCLUSIVE MODE`, pgschema.SQL}
+	}
+	if err := change(ctx, c, apply...); err != nil {
 		return fmt.Errorf("pgstore: applying the schema: %w", err)
 	}
 	if err := withoutKeyStatistics(ctx, c, say); err != nil {
