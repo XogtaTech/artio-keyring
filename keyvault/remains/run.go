@@ -130,6 +130,7 @@ type run struct {
 	fillers  []*filler
 	place    string // in the log, before xid
 	xid      string // older transactions are over, once nobodySees has said so
+	groups   uint32 // of transactions (MultiXact), made since then: none has an older one in it
 	// everyPage is the tables where VACUUM has to go to every page.
 	everyPage map[string]bool
 	anew      []int64 // the pages because of which
@@ -215,6 +216,16 @@ func (r *run) tables(ctx context.Context) error {
 	if err := r.nobodySees(ctx); err != nil {
 		return err
 	}
+	// The checkpoint says which number is next. One that was given just before it counts as old, and the
+	// next VACUUM takes that row.
+	var groups int64
+	if err := r.level(ctx); err != nil {
+		return err
+	}
+	if err := r.super.QueryRow(ctx, `SELECT next_multixact_id::text::bigint FROM pg_control_checkpoint()`).Scan(&groups); err != nil {
+		return fmt.Errorf("remains: asking which groups of transactions are younger: %w", err)
+	}
+	r.groups = uint32(groups) // #nosec G115 -- it is one of 32 bits
 	if err := r.statistics(ctx); err != nil {
 		return err
 	}

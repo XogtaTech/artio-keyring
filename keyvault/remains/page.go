@@ -72,8 +72,10 @@ func older(xid, than uint32) bool { return int32(xid-than) < 0 } // #nosec G115 
 
 // leftover is whether the page still has a row that VACUUM should have taken away: one that
 // was replaced, deleted or never committed by a transaction before the one given. VACUUM
-// leaves a page alone that somebody has in use, and says nothing of it.
-func leftover(page []byte, before uint32) (left bool) {
+// leaves a page alone that somebody has in use, and says nothing of it. A link or an erasure locks a row and
+// then changes it, and Postgres keeps the two as a group, by a number of its own kind. The groups before
+// groups can be of any age; the others are younger than the run.
+func leftover(page []byte, before, groups uint32) (left bool) {
 	rows(page, func(_ int, row []byte, _ int) {
 		if len(row) < 24 {
 			return
@@ -84,7 +86,7 @@ func leftover(page []byte, before uint32) (left bool) {
 			left = true // one that was committed says so once VACUUM has been there
 		case xmax == 0 || info&(xmaxInvalid|xmaxLockOnly) != 0:
 		case info&xmaxIsMulti != 0:
-			left = true // by several, whose numbers are kept elsewhere
+			left = left || groups == 0 || older(xmax, groups)
 		case older(xmax, before):
 			left = true
 		}

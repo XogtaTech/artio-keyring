@@ -245,6 +245,9 @@ func TestAnUpgradeEndsNobodysRequest(t *testing.T) {
 }
 
 func upgradeBeside(t *testing.T, first, second string) {
+	tries := lockTries
+	defer func() { lockTries = tries }()
+	lockTries = 1 // or an upgrade that was ended as a deadlock would be through the next time
 	_, pool := testStore(t)
 	ctx := context.Background()
 	tx, err := pool.Begin(ctx)

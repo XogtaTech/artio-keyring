@@ -39,12 +39,21 @@ func TestARowThatVacuumLeftIsSeen(t *testing.T) {
 		"never committed, before the run":   {[3]uint32{900, 0, xmaxInvalid}, true},
 		"not known to be committed, after":  {[3]uint32{1100, 0, xmaxInvalid}, false},
 		"replaced beside several who lock":  {[3]uint32{500, 7, xminCommitted | xmaxIsMulti}, true},
+		"the same, just before":             {[3]uint32{500, 6999, xminCommitted | xmaxIsMulti}, true},
+		"linked after the run began":        {[3]uint32{500, 7000, xminCommitted | xmaxIsMulti}, false},
 		"replaced before the numbers wrap":  {[3]uint32{500, 1<<32 - 5, xminCommitted}, true},
 		"frozen, and replaced before a run": {[3]uint32{2, 900, xminCommitted | 0x0200}, true},
 	} {
-		if got := leftover(aPage(nil, [3]uint32{500, 0, xminCommitted | xmaxInvalid}, c.row), run); got != c.left {
+		if got := leftover(aPage(nil, [3]uint32{500, 0, xminCommitted | xmaxInvalid}, c.row), run, 7000); got != c.left {
 			t.Errorf("%s: left is %v", name, got)
 		}
+	}
+	linked := [3]uint32{500, 7001, xminCommitted | xmaxIsMulti}
+	if !leftover(aPage(nil, linked), run, 0) {
+		t.Error("where it is not known which are younger, each counts")
+	}
+	if !leftover(aPage(nil, [3]uint32{500, 900, xminCommitted}, linked), run, 7000) || !leftover(aPage(nil, linked, [3]uint32{500, 900, xminCommitted}), run, 7000) {
+		t.Error("one that VACUUM left is not seen beside one that was linked since")
 	}
 }
 

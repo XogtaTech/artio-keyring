@@ -11,7 +11,7 @@ cd "$(dirname "$0")/../.."
 PRIMARY=${PRIMARY:-artio-keyring-pg-primary} STANDBY=${STANDBY:-artio-keyring-pg-standby} PORT=${PORT:-5456} API=${API:-18093}
 NET=${NET:-artio-keyring-dr} IMAGE=${IMAGE:-postgres:17-alpine} OTHER=${OTHER:-${PRIMARY%-primary}-other} PORT_STANDBY=${PORT_STANDBY:-5457}
 DATA=/var/lib/postgresql/data CONF=/run/artio-keyring-clean/postgresql.conf
-ALL="hold simple purge load late second slots pinned index early rolledback forged alone locked pending cuts unnoted beside kek answers hostile failover restored"
+ALL="hold simple purge load linked late second slots pinned index early rolledback forged alone locked pending cuts unnoted beside kek answers hostile failover restored"
 PRIMARY_FIRST=$PRIMARY STANDBY_FIRST=$STANDBY KEK_VERSION=1
 W=$(mktemp -d); PID="" FIRST=""
 local_commit() { docker exec -e PGOPTIONS="-c synchronous_commit=local" "$PRIMARY" "$@" >/dev/null 2>&1 || true; }
@@ -173,6 +173,25 @@ X
   [ $rc = 0 ] || die "under load: $(why)"
   echo "   pages that changed during a search: $(grep -o '"changed_meanwhile":[0-9]*' "$W/primary.log" | cut -d: -f2 | tr '\n' ' ')"; clear_of "after"; gone "under load"
   q "DELETE FROM dataset_sighting WHERE subject_id BETWEEN 'customer:100000' AND 'customer:199999'"; q "DELETE FROM subject WHERE subject_id LIKE 'load:%' OR subject_id BETWEEN 'customer:100000' AND 'customer:199999'"; }
+
+case_linked() {
+  say "people are linked and erased all the while"
+  people 20000 24000; remember subject "$(some 20000 20001 20002)"; erase 20000 20001 20002; sees; rm -f "$W/enough"
+  python3 - "$W" "http://127.0.0.1:$API" <<'PY' & local LINKS=$!
+import json, os, sys, threading, urllib.request
+w, url = sys.argv[1:3]
+h = {"authorization": "Bearer " + open(w + "/token").read().strip(), "x-restricted-capability": open(w + "/capability").read().strip(), "content-type": "application/json"}
+def go(n):
+    for i in range(20010 + n, 23990, 8):
+        if os.path.exists(w + "/enough"): return
+        urllib.request.urlopen(urllib.request.Request(url + "/v1/link", json.dumps({"subject": f"customer:{i:06d}", "master": f"customer:{i + 4:06d}", "authority": "mdm", "reference": "test"}).encode(), h), timeout=30).read()
+        with open(f"{w}/linked-{n}", "a") as f: f.write("x")
+ts = [threading.Thread(target=go, args=(n,)) for n in range(4)]
+[t.start() for t in ts]; [t.join() for t in ts]
+PY
+  local rc=0 n; sleep 0.5; clean || rc=$?; kill -0 "$LINKS" 2>/dev/null || die "the links were through before the run: this shows nothing"
+  touch "$W/enough"; wait "$LINKS" || die "linking"; n=$(cat "$W"/linked-* | wc -c | tr -d ' '); [ $rc = 0 ] || die "with links beside it: $(why)"; echo "   $n were linked meanwhile"
+  clear_of "after"; gone "with links beside it"; }
 
 case_late() {
   say "two erasures at once: the one with the lower note comes only during the run"

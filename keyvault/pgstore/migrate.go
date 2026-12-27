@@ -47,7 +47,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, say func(string)) error {
 	var old bool
 	var first string // which tables to lock before the schema does, of those that are there
 	if err := c.QueryRow(ctx, `SELECT to_regclass('subject') IS NOT NULL, coalesce((SELECT string_agg(t, ', ' ORDER BY n)
-		FROM unnest(ARRAY['vault_state', 'subject', 'vault_dump', 'dump_word', 'vault_database']) WITH ORDINALITY x(t, n) WHERE to_regclass(t) IS NOT NULL), '')`).Scan(&old, &first); err != nil {
+		FROM unnest(ARRAY['vault_state', 'subject', 'dump_target', 'vault_dump', 'dump_word', 'vault_database']) WITH ORDINALITY x(t, n) WHERE to_regclass(t) IS NOT NULL), '')`).Scan(&old, &first); err != nil {
 		return fmt.Errorf("pgstore: looking for the schema: %w", err)
 	}
 	apply := []string{pgschema.SQL}

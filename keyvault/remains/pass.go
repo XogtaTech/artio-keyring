@@ -25,6 +25,7 @@ type passArg struct {
 	To     int64   `json:"to,omitempty"`
 	Since  uint64  `json:"since,omitempty"`
 	Before uint32  `json:"before,omitempty"`
+	Groups uint32  `json:"groups,omitempty"` // and the first group of transactions that is younger
 	Pages  []int64 `json:"pages,omitempty"`
 	// Pages to look at as if for the first time: they had rows then that were still to go, and
 	// what those had is free space only now. The rows are the primary's, so it says which.
@@ -81,7 +82,7 @@ func (r *run) pass(ctx context.Context, f *filler, deadline time.Time) (again st
 				r.log.Info("the pass over a table goes on in the next run", "run", r.id, "table", f.name, "next", next, "of", f.blocks)
 				return "", pending("the pass over %s is at page %d of %d; the next run goes on", f.name, next, f.blocks)
 			}
-			arg := passArg{Table: f.name, From: next, To: min(next+passBlocks, f.blocks), Since: uint64(since), Before: uint32(before), Anew: r.anew} // #nosec G115 -- a place in the log is not negative
+			arg := passArg{Table: f.name, From: next, To: min(next+passBlocks, f.blocks), Since: uint64(since), Before: uint32(before), Groups: r.groups, Anew: r.anew} // #nosec G115 -- a place in the log is not negative
 			n, again, err := r.range_(ctx, f, arg)
 			if err != nil || again != "" {
 				return again, err
@@ -161,7 +162,7 @@ func (s *side) dirtyPages(ctx context.Context, f *filler, arg passArg) (dirt, le
 			if lsnOf(page) <= arg.Since {
 				continue
 			}
-			if arg.Before != 0 && leftover(page, arg.Before) {
+			if arg.Before != 0 && leftover(page, arg.Before, arg.Groups) {
 				left = append(left, b)
 			}
 			if arg.Pages != nil {
