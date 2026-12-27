@@ -1,6 +1,6 @@
 # 6. A second look at the rows, that needs no transaction's age
 
-Proposed, 2026-12-27. For the version after v1.8.0. Built, and in no release yet.
+Proposed, 2026-12-27. For the version after v1.8.1. Built, and in no release yet.
 
 ## Context
 
@@ -76,6 +76,9 @@ of that side was good. With the pass's place a run that ended early could lose p
   every page, also when it is seen, unless the transaction that it names is known to have been taken back. That is
   asked of Postgres (`pg_xact_status`, and `pg_get_multixact_members` for a group). No answer is an answer against the
   page.
+  Such a page also shows a row that was rolled back, which is a form of a key without a note. So a row whose maker is
+  known to have been taken back is a suspect too. Here no answer is none against the page: of old rows Postgres may not
+  know it any more.
 - **The clean-up's own changes.** It fills free space with a change that it takes back, so that a row names a
   transaction that never was. On the primary somebody notes that at the row, and without checksums the note is not in the log. A
   standby may never get it. Without the question above such a page would be a suspect there in every run.
@@ -146,7 +149,7 @@ every other program there is nothing that a flag, a variable or the linker could
 | Somebody tidies the page (`tidied`) | the key is overwritten | with the order turned round: said to be gone, and the key is in the file |
 | A run that ended early (`again`) | the next one sees the page again | with a record for a side that was not good: said to be gone, and the key is in the file |
 | A change that was taken back, on a standby without the note of it (`standbynote`) | good in the first round | a suspect, until a `VACUUM` brings the note |
-| A page marked wrongly as visible to everybody (`marked`) | a suspect, and good in the fourth round: that `VACUUM` goes to every page | not tried |
+| Two pages marked wrongly as visible to everybody, with an erased row and with one that was rolled back (`marked`) | both suspects, and good in the fourth round: that `VACUUM` goes to every page | not tried |
 | A rewrite between two rounds (`rewritten`) | all pages again, and pending because of it | not tried |
 | A standby that is held behind (`behind`) | before the erasure and after it: pending, and clean when it goes on | not tried |
 | Somebody who reads on the standby (`readers`) | clean if the replay goes first; otherwise pending until they are done | not tried |

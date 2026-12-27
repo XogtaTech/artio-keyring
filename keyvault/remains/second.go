@@ -2,6 +2,7 @@ package remains
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -161,11 +162,15 @@ func (s *side) lookOver(ctx context.Context, f *filler, table string, l *looking
 	for try := 1; ; try++ {
 		bad, asked, err := s.lookOnce(ctx, f, table, l.since, from, n, picked)
 		var pg *pgconn.PgError
-		if errors.As(err, &pg) && pg.Code == "40001" && try < 10 { // canceling statement due to conflict with recovery
+		if errors.As(err, &pg) && pg.Code == "40001" && !s.db.IsClosed() && try < 10 { // canceling statement due to conflict with recovery
 			if err := pause(ctx, time.Duration(try)*100*time.Millisecond); err != nil {
 				return err
 			}
 			continue
+		}
+		if err != nil && errors.As(err, &pg) && s.db.IsClosed() { // that can also end the whole connection
+			who, _ := s.readers(ctx)
+			return pending("Postgres ended the connection while it was asked which rows people see (%s). On a standby that is for the sake of the replay. Open there for a while: %s", pg.Message, cmp.Or(who, "nobody"))
 		}
 		l.pages += asked
 		maps.Copy(left, bad)
@@ -259,26 +264,30 @@ func (s *side) lookOnce(ctx context.Context, f *filler, table string, since uint
 		return bad, asked, err
 	}
 
-	void := map[replaced]bool{}
+	void, never := map[replaced]bool{}, map[uint32]bool{}
 	for _, h := range there {
 		if by, is := h.replaced(); is {
 			void[by] = false
 		}
+		if h.info&(xminCommitted|xminInvalid) == 0 {
+			never[h.xmin] = false
+		}
 	}
-	if len(void) > 0 && !leftOut("taken back") {
-		if err := s.takenBack(ctx, void); err != nil {
+	if len(void)+len(never) > 0 && !leftOut("taken back") {
+		if err := s.takenBack(ctx, void, never); err != nil {
 			return bad, asked, err
 		}
 	}
-	maps.Copy(bad, judge(there, seen, void))
+	maps.Copy(bad, judge(there, seen, void, never))
 	return bad, asked, nil
 }
 
 // judge is the pages of which not every row is seen, and why. there is what was read, seen the places at which a reader
 // who came later saw a row, and who made that one: with another maker it is another row, that got the place meanwhile.
 // One that is seen can still say that it was replaced: by a transaction that was taken back, which void knows, or on a
-// page that is marked wrongly as visible to everybody.
-func judge(there map[rowKey]rowHead, seen map[rowKey]uint32, void map[replaced]bool) map[int64]string {
+// page that is marked wrongly as visible to everybody. Such a page also shows a row that was never committed: one with a
+// note of that, or by a maker that never knows to be taken back.
+func judge(there map[rowKey]rowHead, seen map[rowKey]uint32, void map[replaced]bool, never map[uint32]bool) map[int64]string {
 	bad := map[int64]string{}
 	for k, h := range there {
 		by, is := h.replaced()
@@ -286,14 +295,17 @@ func judge(there map[rowKey]rowHead, seen map[rowKey]uint32, void map[replaced]b
 			bad[int64(k.block)] = "row " + strconv.Itoa(int(k.line)) + " is seen by nobody"
 		} else if is && !void[by] {
 			bad[int64(k.block)] = "row " + strconv.Itoa(int(k.line)) + " says that it was replaced, and is seen"
+		} else if note := h.info & (xminCommitted | xminInvalid); note == xminInvalid || note == 0 && never[h.xmin] {
+			bad[int64(k.block)] = "row " + strconv.Itoa(int(k.line)) + " was never committed, and is seen"
 		}
 	}
 	return bad
 }
 
 // takenBack sets for each whether nothing came of it: the transaction was taken back, or the group has none that changed
-// the row. Where Postgres does not say, it stays false.
-func (s *side) takenBack(ctx context.Context, asked map[replaced]bool) error {
+// the row. The same for the makers of rows. Where Postgres does not say, it stays false: that is against a page where a row
+// was replaced, and not against one for its maker, of whom Postgres may know nothing any more.
+func (s *side) takenBack(ctx context.Context, asked map[replaced]bool, makers map[uint32]bool) error {
 	var next int64
 	if err := s.super.QueryRow(ctx, `SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint`).Scan(&next); err != nil {
 		return err
@@ -306,6 +318,13 @@ func (s *side) takenBack(ctx context.Context, asked map[replaced]bool) error {
 	}
 	of := map[replaced][]int64{} // who changed the row, of each
 	var all []int64
+	made := map[uint32]int64{}
+	for xid := range makers {
+		if v, ok := full(xid); ok {
+			made[xid] = v
+			all = append(all, v)
+		}
+	}
 	for by := range asked {
 		if !by.group {
 			if v, ok := full(by.xid); ok {
@@ -319,8 +338,9 @@ func (s *side) takenBack(ctx context.Context, asked map[replaced]bool) error {
 			return err
 		}
 		var changed []int64
-		known := true
+		known, members := true, 0
 		for rows.Next() {
+			members++
 			var xid int64
 			var mode string
 			if err := rows.Scan(&xid, &mode); err != nil {
@@ -343,7 +363,7 @@ func (s *side) takenBack(ctx context.Context, asked map[replaced]bool) error {
 			return err
 		}
 		switch {
-		case !known:
+		case !known, members == 0:
 		case len(changed) == 0:
 			asked[by] = true
 		default:
@@ -363,6 +383,9 @@ func (s *side) takenBack(ctx context.Context, asked map[replaced]bool) error {
 	var is bool
 	if _, err := pgx.ForEachRow(rows, []any{&x, &is}, func() error { aborted[x] = is; return nil }); err != nil {
 		return err
+	}
+	for xid, v := range made {
+		makers[xid] = aborted[v]
 	}
 	for by, xids := range of {
 		asked[by] = !slices.ContainsFunc(xids, func(x int64) bool { return !aborted[x] })

@@ -63,13 +63,13 @@ start() {
   cat "$W/daemon.log"; die "the daemon is not ready"
 }
 stop() { kill "$PID"; wait "$PID" 2>/dev/null || true; PID=""; }
-post() { curl -s --fail-with-body "http://127.0.0.1:$API$1" -H "authorization: Bearer $(cat "$W/token")" -H "x-restricted-capability: $(cat "$W/capability")" -H 'content-type: application/json' -d "$2"; }
+post() { curl -s --max-time 180 --fail-with-body "http://127.0.0.1:$API$1" -H "authorization: Bearer $(cat "$W/token")" -H "x-restricted-capability: $(cat "$W/capability")" -H 'content-type: application/json' -d "$2"; }
 people() { # people <from> <to> [<retention class>]
   python3 -c "
 import json, sys
 s = ['customer:%06d' % i for i in range($1, $2)]
 print(json.dumps({'dataset': 'd', 'subjects': s, 'values': ['v'] * len(s), **({'retention_class': '${3:-}'} if '${3:-}' else {})}))" >"$W/body"
-  post /v1/encrypt "@$W/body" >"$W/people" || die "minting $1 to $2: $(tail -c 300 "$W/people")"; }
+  post /v1/encrypt "@$W/body" >"$W/people" || { [ $? != 28 ] || { kill -QUIT "$PID"; sleep 2; tail -n 400 "$W/daemon.log" >&2; }; die "minting $1 to $2: $(tail -c 300 "$W/people")"; }; }
 id() { printf 'customer:%06d' "$1"; }
 erase() { # erase <number>...: again for a while, as it is paused until a standby that came back has applied something
   local i n; for i in "$@"; do
@@ -240,11 +240,13 @@ left_in() { sed -n "s/.*\"round\":$1,.*\"$2\":\([0-9]*\).*/\1/p" "$W/primary.log
 
 # Somebody whose view is from before an erasure locks that row by hand, after the run took its numbers. What the run is for
 # is another erasure, from before that view, so that no other row is kept by it.
-by_hand() { # by_hand <number> [<the new key_id>]: begins the run too, and lets it go on once the row has its new group of transactions
-  local i; people "$1" $(($1 + 1)); people $(($1 + 9000)) $(($1 + 9001)); erase $(($1 + 9000)); remember subject "$(some "$1")"
+# A whole run comes first: with a view as old as that a page with little room cannot be tidied, and so not overwritten.
+by_hand() { # by_hand <number> [<the new key_id> [<number>]]: begins the run too, and lets it go on once the row has its new group
+  # of transactions. With a third argument it is one of the people from the first number up to that one: who is the last of a page.
+  local i; people "$1" "${3:-$(($1 + 1))}"; people $(($1 + 9000)) $(($1 + 9001)); people $(($1 + 13000)) $(($1 + 13001)); erase $(($1 + 13000)); cleans "before the lock by hand"; erase $(($1 + 9000)); WHO=$1; [ -z "${3:-}" ] || WHO=$(last_of "$1" "$3"); remember subject "$(some "$WHO")"
   psql_in >/dev/null 2>&1 <<Q & OLD=$!
-SELECT pg_sleep(1.5); BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM subject WHERE subject_id = '$(id "$1")';
-SELECT pg_advisory_lock_shared(4711); SELECT 1 FROM subject WHERE subject_id = '$(id "$1")' FOR KEY SHARE; SELECT pg_advisory_unlock_shared(4711);
+SELECT pg_sleep(1.5); BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM subject WHERE subject_id = '$(id "$WHO")';
+SELECT pg_advisory_lock_shared(4711); SELECT 1 FROM subject WHERE subject_id = '$(id "$WHO")' FOR KEY SHARE; SELECT pg_advisory_unlock_shared(4711);
 SELECT pg_advisory_lock_shared(4712); COMMIT;
 Q
   psql_in >/dev/null 2>&1 <<Q & HOLDER=$!
@@ -256,7 +258,7 @@ BEGIN; LOCK TABLE subject IN SHARE UPDATE EXCLUSIVE MODE; SELECT pg_advisory_loc
 Q
   for i in $(seq 100); do [ "$(q "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid IN (4711, 4712, 4713)")" -ge 4 ] && break; sleep 0.1; done
   # By a plain UPDATE, as by hand. An erasure of the vault locks the row FOR UPDATE first, and then Postgres refuses the other lock.
-  q "UPDATE subject SET dek_ct = NULL, dek_version = NULL, key_id = ${2:-NULL}, shredded_at = now() WHERE subject_id = '$(id "$1")'"; forget_notes; begin -pages-for 60s
+  q "UPDATE subject SET dek_ct = NULL, dek_version = NULL, key_id = ${2:-NULL}, shredded_at = now() WHERE subject_id = '$(id "$WHO")'"; q "DELETE FROM erased_note"; begin -pages-for 60s
   # VACUUM waits for the table now, so the run has its numbers. The lock is let through, and the VACUUM. The old view stays until old_ends.
   for i in $(seq 200); do [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'VACUUM%subject%' AND wait_event_type = 'Lock'")" -ge 1 ] && break; sleep 0.05; done; [ "$i" -lt 200 ] || die "no VACUUM waits: this shows nothing"
   q "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND objid = 4713" >/dev/null; wait $KEEPER 2>/dev/null || true; }
@@ -279,16 +281,17 @@ case_looks() {
 # The other rows of a page move up into the room of one that goes. So it is somebody whose row is the last one of its page,
 # and of that page which has the least room. The new version of the row is a long one, and so it goes to another page.
 LONG="(SELECT string_agg(md5(i::text), '') FROM generate_series(1, 45) i)"
-last_of() { people "$1" "$2"; docker exec "$PRIMARY" psql -U postgres -d "$DB" -qAtc "CREATE EXTENSION IF NOT EXISTS pageinspect" -c "SELECT split_part(subject_id, ':', 2)::int FROM (
-  SELECT DISTINCT ON (b) b, subject_id FROM (SELECT split_part(trim('()' from ctid::text), ',', 1)::int b, ctid at, subject_id FROM subject WHERE subject_id >= '$(id "$1")' AND subject_id < '$(id "$2")') s
-    ORDER BY b, (SELECT lp_off FROM heap_page_items(get_raw_page('subject', b)) WHERE t_ctid = s.at)) l
-  ORDER BY (SELECT upper - lower FROM page_header(get_raw_page('subject', b))) LIMIT 1" 2>"$W/last" || die "$(cat "$W/last")"; }
+last_of() { local n; n=$(docker exec "$PRIMARY" psql -U postgres -d "$DB" -qAtc "CREATE EXTENSION IF NOT EXISTS pageinspect" -c "SELECT split_part(subject_id, ':', 2)::int
+    FROM (SELECT split_part(trim('()' from ctid::text), ',', 1)::int b, split_part(trim('()' from ctid::text), ',', 2)::int line, subject_id FROM subject WHERE subject_id >= '$(id "$1")' AND subject_id < '$(id "$2")') s,
+      LATERAL page_header(get_raw_page('subject', b)) h
+   WHERE (SELECT lp_off FROM heap_page_items(get_raw_page('subject', b)) WHERE lp = line) = upper ORDER BY upper - lower LIMIT 1" 2>"$W/last") || die "$(cat "$W/last")"
+  [ -n "$n" ] || die "none of them is the last of its page: this shows nothing"; echo "$n"; }
 place_of() { q "SELECT ctid FROM subject WHERE subject_id = '$(id "$1")'"; }
 case_tidied() {
   say "the old row goes after the pass: the order of the two"
-  local rc=0 n w; n=$(last_of 283000 283400); without "order,wait"; w=$(place_of $n); by_hand "$n" "$LONG"; echo "   the old row was at $w, and the new one is at $(place_of $n)"; until_says '"second look"' || die "no second look: $(why)"; old_ends; ended || rc=$?; rounds
+  local rc=0 w; without "order,wait"; by_hand 283000 "$LONG" 283400; echo "   the new version of the row is at $(place_of "$WHO")"; until_says '"second look"' || die "no second look: $(why)"; old_ends; ended || rc=$?; rounds
   level; w=$(look "$PRIMARY"); echo "   with the order turned round: exit $rc, and on the primary: $w"; [ $rc = 0 ] || die "it was seen all the same: $(why)"; case $w in "0 in the files"*) die "the key is not in the file: this shows nothing" ;; esac
-  n=$(last_of 283500 283900); without wait; by_hand "$n" "$LONG"; until_says '"round":2' || die "no second round: $(why)"; old_ends; rc=0; ended || rc=$?; rounds; [ $rc = 0 ] || die "it does not settle: $(why)"
+  without wait; by_hand 283500 "$LONG" 283900; until_says '"round":2' || die "no second round: $(why)"; old_ends; rc=0; ended || rc=$?; rounds; [ $rc = 0 ] || die "it does not settle: $(why)"
   clear_of "in the order that it has"; gone "in the order that it has"; without ""; }
 
 # A run that ended early, and the next one: that begins where this look was through the last time, on each side for itself.
@@ -304,19 +307,32 @@ case_again() {
     n=$((n + 1)); done
   without ""; q "DELETE FROM clean_pass"; erase 18135; cleans "at the end"; clear_of "at the end"; gone "at the end"; }
 
-# On the disk, as nothing else does it: a page that is marked as visible to everybody, and has the old row of somebody erased.
+# On the disk, as nothing else does it: pages that are marked as visible to everybody. One has the old row of somebody
+# erased, and the other a form of a key that was rolled back.
 case_marked() {
   say "a page that is marked wrongly as visible to everybody"
   [ "$(q "SHOW data_checksums")" = off ] || { echo "   (this Postgres has checksums, and a page that was changed on the disk is refused: not tried)"; return; }
-  local file b n=9123; psql_in -c "VACUUM subject"; q "DELETE FROM clean_pass"; remember subject "$(some $n)"; b=$(q "SELECT split_part(trim('()' from ctid::text), ',', 1) FROM subject WHERE subject_id = '$(id $n)'")
-  old_view; erase $n; sees; file=$(q "SELECT pg_relation_filepath('subject')"); stop; docker stop "$PRIMARY" >/dev/null; wait $OLD 2>/dev/null || true
+  local file b was other m n four
+  # Two people on pages in the middle of the table, which VACUUM passes by, wherever the cases before have left everybody. On
+  # the second one's page four others are erased first, so that there is room for another version of the row.
+  read -r other n four m <<<"$(docker exec "$PRIMARY" psql -U postgres -d "$DB" -qAtF ' ' -c "WITH p AS (SELECT split_part(trim('()' from ctid::text), ',', 1)::int AS b, array_agg(split_part(subject_id, ':', 2)::int ORDER BY subject_id) AS who FROM subject
+      WHERE dek_ct IS NOT NULL AND shredded_at IS NULL AND subject_id ~ '^customer:[0-9]+\$' AND subject_id = canonical_id GROUP BY 1 HAVING count(*) > 8)
+    SELECT x.b, y.who[1], array_to_string(x.who[1:4], ','), x.who[5] FROM p x JOIN p y ON y.b = x.b + 35 WHERE x.b >= 40 AND y.b < pg_relation_size('subject') / 8192 - 40 ORDER BY x.b LIMIT 1")"
+  [ -n "${m:-}" ] || die "no two such pages in the middle: this shows nothing"
+  # shellcheck disable=SC2086 # four numbers
+  erase ${four//,/ }; psql_in -c "VACUUM subject"
+  q "DELETE FROM clean_pass"; remember subject "$(some $n)"; b=$(q "SELECT split_part(trim('()' from ctid::text), ',', 1) FROM subject WHERE subject_id = '$(id $n)'")
+  old_view; erase $n; file=$(q "SELECT pg_relation_filepath('subject')"); stop; openssl rand -hex 60 >>"$W/keys"
+  was=$other; other=$(q "BEGIN; UPDATE subject SET dek_ct = decode('$(tail -n 1 "$W/keys")', 'hex') WHERE subject_id = '$(id "$m")' RETURNING split_part(trim('()' from ctid::text), ',', 1); ROLLBACK" | grep '^[0-9]'); [ "$other" = "$was" ] || die "that row went to page $other and not to its own, $was: this shows nothing"; sees
+  docker stop "$PRIMARY" >/dev/null; wait $OLD 2>/dev/null || true
   docker run --rm --volumes-from "$PRIMARY" --user root --entrypoint sh "$IMAGE" -c "set -e; f=$DATA/$file
     set_bits() { v=\$(od -An -tu1 -j \$2 -N 1 \$1); printf \"\\\\\$(printf %03o \$((v | \$3)))\" | dd of=\$1 bs=1 seek=\$2 conv=notrunc 2>/dev/null; }
-    set_bits \$f $((b * 8192 + 10)) 4; printf '\\000\\000\\000\\000' | dd of=\$f bs=1 seek=$((b * 8192 + 20)) conv=notrunc 2>/dev/null
-    set_bits \${f}_vm $((8192 * (b / 32672) + 24 + b % 32672 / 4)) $((1 << (b % 4 * 2)))"
+    for p in $b $other; do
+    set_bits \$f \$((p * 8192 + 10)) 4; printf '\\000\\000\\000\\000' | dd of=\$f bs=1 seek=\$((p * 8192 + 20)) conv=notrunc 2>/dev/null
+    set_bits \${f}_vm \$((8192 * (p / 32672) + 24 + p % 32672 / 4)) \$((1 << (p % 4 * 2))); done"
   docker start "$PRIMARY" >/dev/null; docker exec -u root "$PRIMARY" sh -c 'mkdir -p /run/artio-keyring-clean && chown postgres /run/artio-keyring-clean'
   for _ in $(seq 60); do [ "$(q "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'" 2>/dev/null)" = 1 ] && break; sleep 0.5; done; start
-  clean || die "it does not settle: $(why)"; rounds; [ "$(left_in 1 left)" -gt 0 ] || die "the first round did not see it: this shows nothing"; clear_of "after"; gone "after"; }
+  clean || die "it does not settle: $(why)"; rounds; [ "$(left_in 1 left)" = 2 ] || die "the first round did not see both"; clear_of "after"; gone "after"; }
 
 # The standby is asked, and has not got that far.
 case_behind() {
@@ -812,8 +828,8 @@ case_failover() {
   say "a failover in the middle"
   # Rows that the standby has only from the log, on pages that everybody sees whole. Without the second look, which reads
   # them there and so marks them.
-  without second
-  people 40000 60000; q "CREATE EXTENSION IF NOT EXISTS pageinspect"; q "VACUUM subject"; level
+  at() { echo "   $(date -u +%H:%M:%S) $*"; }; at "building the program without the second look"; without second; at "built and copied"
+  people 40000 60000; at "20,000 people are in"; q "CREATE EXTENSION IF NOT EXISTS pageinspect"; q "VACUUM subject"; level
   remember subject "$(some 800)"; erase 800; begin; until_says '"msg":"searched"' || die "it ended before: $(why)"
   docker exec "$STANDBY" psql -U postgres -qAtc "SELECT pg_promote()" >/dev/null
   local rc=0; wait "$HERE" || rc=$?; wait "$THERE" && die "the standby's side did not notice"

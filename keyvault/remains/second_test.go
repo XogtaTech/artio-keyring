@@ -108,6 +108,9 @@ func TestARowIsJudgedByItsPlaceAndItsMaker(t *testing.T) {
 		void map[replaced]bool
 		good bool
 	}{
+		{"seen, with a note that it was never committed", rowHead{line: 3, xmin: 50, info: xminInvalid}, map[rowKey]uint32{{5, 3}: 50}, nil, false},
+		{"seen, by a maker who was taken back", rowHead{line: 3, xmin: 66}, map[rowKey]uint32{{5, 3}: 66}, nil, false},
+		{"seen, and frozen, which is both notes", rowHead{line: 3, xmin: 66, info: xminInvalid | xminCommitted}, map[rowKey]uint32{{5, 3}: 66}, nil, true},
 		{"seen", rowHead{line: 3, xmin: 50}, map[rowKey]uint32{{5, 3}: 50}, nil, true},
 		{"seen by nobody", rowHead{line: 3, xmin: 50}, nil, nil, false},
 		{"its place has another row by now", rowHead{line: 3, xmin: 50}, map[rowKey]uint32{{5, 3}: 91}, nil, false},
@@ -120,7 +123,7 @@ func TestARowIsJudgedByItsPlaceAndItsMaker(t *testing.T) {
 	} {
 		seen := map[rowKey]uint32{{6, 1}: 2}
 		maps.Copy(seen, c.seen)
-		bad := judge(map[rowKey]rowHead{{5, 3}: c.row, {6, 1}: {line: 1, xmin: 2}}, seen, c.void)
+		bad := judge(map[rowKey]rowHead{{5, 3}: c.row, {6, 1}: {line: 1, xmin: 2}}, seen, c.void, map[uint32]bool{66: true, 50: false})
 		if _, is := bad[5]; is == c.good || len(bad) > 1 {
 			t.Errorf("%s: %v", c.name, bad)
 		}
