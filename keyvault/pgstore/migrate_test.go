@@ -3,6 +3,8 @@ package pgstore
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -280,5 +282,37 @@ func upgradeBeside(t *testing.T, first, second string) {
 	}
 	if err := <-done; err != nil {
 		t.Errorf("the upgrade: %v", err)
+	}
+}
+
+// A clean-up tells a row that was changed since from one that VACUUM left by the number of its group of
+// transactions (keyvault/remains, run.go). With a lock FOR KEY SHARE, which a foreign key takes, an old
+// change would get a new number, and the clean-up would say too early that a key is gone.
+func TestNoForeignKeyLeadsToTheKeys(t *testing.T) {
+	_, pool := testStore(t)
+	var n int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND confrelid IN ('subject'::regclass, 'retained_copy'::regclass)`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d foreign keys lead to subject or retained_copy (%v)", n, err)
+	}
+	for _, dir := range []string{".", "../remains", "../api", "../../core/pgschema"} {
+		files, err := filepath.Glob(filepath.Join(dir, "*.*"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("%s: %v", dir, err)
+		}
+		for _, file := range files {
+			if strings.HasSuffix(file, "_test.go") {
+				continue
+			}
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, line := range strings.Split(string(raw), "\n") {
+				said := strings.TrimSpace(line)
+				if strings.Contains(said, "FOR KEY SHARE") && !strings.HasPrefix(said, "//") && !strings.HasPrefix(said, "--") {
+					t.Errorf("%s:%d locks FOR KEY SHARE", file, i+1)
+				}
+			}
+		}
 	}
 }

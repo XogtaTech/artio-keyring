@@ -216,8 +216,12 @@ func (r *run) tables(ctx context.Context) error {
 	if err := r.nobodySees(ctx); err != nil {
 		return err
 	}
-	// The checkpoint says which number is next. One that was given just before it counts as old, and the
-	// next VACUUM takes that row.
+	// A group that is made from now on has no transaction in it from before the run: whoever is in one is at
+	// work when it is made, and nobody from before is. There is one exception in Postgres, who locks
+	// FOR KEY SHARE, as a foreign key does: that keeps an updater from long ago in the new group.
+	// So these tables have no foreign key to them, and nothing here locks that way
+	// (TestNoForeignKeyLeadsToTheKeys). The checkpoint says which number is next. One that was given just
+	// before it counts as old, and the next VACUUM takes that row.
 	var groups int64
 	if err := r.level(ctx); err != nil {
 		return err
