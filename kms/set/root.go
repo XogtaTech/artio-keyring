@@ -46,7 +46,8 @@ func (s settings) MayNameAFile(credential fs.FileInfo) error {
 var asRoot = func() bool { return os.Geteuid() == 0 }
 
 // fixed is that nobody but root, or one of others, can change what a path leads to: neither the
-// directory itself nor one above it, on the way as it is written and as it is resolved.
+// directory itself nor one above it, on the way as it is written, as it is resolved, and by each link that is
+// on it, as one can lead to the next.
 func fixed(path string, others ...int) error {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -56,21 +57,37 @@ func fixed(path string, others ...int) error {
 	if err != nil {
 		return err
 	}
-	for _, way := range []string{abs, real} {
-		for dir := way; ; dir = filepath.Dir(dir) {
-			fi, err := os.Lstat(dir)
+	return errors.Join(fixedWay(abs, 0, others), fixedWay(real, 0, others))
+}
+
+func fixedWay(way string, links int, others []int) error {
+	if links > 255 {
+		return fmt.Errorf("too many links on the way to %s", way)
+	}
+	for dir := way; ; dir = filepath.Dir(dir) {
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if err := ofRoots(dir, fi, others...); err != nil {
+			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			to, err := os.Readlink(dir)
 			if err != nil {
 				return err
 			}
-			if err := ofRoots(dir, fi, others...); err != nil {
+			if !filepath.IsAbs(to) {
+				to = filepath.Join(filepath.Dir(dir), to)
+			}
+			if err := fixedWay(to, links+1, others); err != nil {
 				return err
 			}
-			if dir == filepath.Dir(dir) {
-				break
-			}
+		}
+		if dir == filepath.Dir(dir) {
+			return nil
 		}
 	}
-	return nil
 }
 
 func ofRoots(path string, fi fs.FileInfo, others ...int) error {
@@ -151,6 +168,9 @@ func notForRoot(base string, why error) error {
 func identityForRoot(dir string, group int) error {
 	if !asRoot() || dir == "" {
 		return nil
+	}
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+		return nil // whoever opens it says so
 	}
 	var others []int
 	if uid := sudoer(); uid > 0 {
@@ -242,8 +262,9 @@ func LookAsRoot(dir string) error {
 		side := filepath.Dir(dir)
 		return filepath.Dir(side), filepath.Base(side) == link || setName.MatchString(filepath.Base(side))
 	}
+	its := filepath.Join(dir, identityDir) // which vet does not know of when it is called neither current nor previous
 	if base, ok := of(dir); ok {
-		return vet(base)
+		return vet(base, its)
 	}
 	if err := fixed(dir); err != nil {
 		return notForRoot(dir, err)
@@ -252,7 +273,7 @@ func LookAsRoot(dir string) error {
 		return err
 	}
 	if base, ok := of(dir); ok {
-		return vet(base)
+		return vet(base, its)
 	}
 	if err := onlyRoots(dir); err != nil { // one that lies by itself
 		return notForRoot(dir, err)
@@ -261,11 +282,7 @@ func LookAsRoot(dir string) error {
 	if err != nil {
 		return err
 	}
-	identity := filepath.Join(dir, identityDir)
-	if _, err := os.Stat(identity); errors.Is(err, fs.ErrNotExist) {
-		return nil // whoever opens it says so
-	}
-	return identityForRoot(identity, ownerOf(fi).gid)
+	return identityForRoot(its, ownerOf(fi).gid)
 }
 
 // vet is all of that for one command.

@@ -427,7 +427,10 @@ func TestABuildThatWaitsForAnother(t *testing.T) {
 				t.Fatal(err)
 			}
 			exec(c, `SELECT pg_advisory_lock(hashtextextended('artio-keyringd -migrate ' || current_schema(), 0))`)
-			return func() { _ = c.Close(ctx) }
+			return func() {
+				exec(c, `SELECT pg_advisory_unlock_all()`) // a session that was closed can have it for a moment still
+				_ = c.Close(ctx)
+			}
 		}},
 		{"the other built it", "50 people are in it and 0 are not", func() func() {
 			exec(other, `SELECT pg_advisory_unlock_all()`)

@@ -173,7 +173,7 @@ func (r *run) writeAnew(ctx context.Context, db *pgx.Conn, name string, before u
 			return err
 		}
 		for at := 0; at+pageSize <= len(data); at += pageSize {
-			if leftover(data[at:at+pageSize], before) {
+			if leftover(data[at:at+pageSize], before, r.groups) {
 				return pending("a row of the statistics that was deleted came along into the new file %s, as an old snapshot could see it", file)
 			}
 		}

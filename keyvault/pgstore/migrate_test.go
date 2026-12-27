@@ -3,6 +3,8 @@ package pgstore
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -227,5 +229,90 @@ func TestANewVaultKeepsNoStatisticsOfWrappedKeys(t *testing.T) {
 	do(t, pool, `ANALYZE subject`)
 	if n := inStatistics(t, pool); n != 0 {
 		t.Errorf("%d wrapped keys are in the statistics", n)
+	}
+}
+
+// An upgrade beside a vault that serves waits for whoever is at work, and ends nobody's request. Each has
+// a lock already, and then asks for one that the schema would have by then.
+func TestAnUpgradeEndsNobodysRequest(t *testing.T) {
+	for name, c := range map[string][2]string{
+		// As a mint does it: the vault's state first (gate.go), and then the person.
+		"who mints": {`UPDATE vault_state SET only_row = only_row`, `INSERT INTO subject (subject_id, canonical_id) VALUES ('customer:new', 'customer:new')`},
+		// As the triggers of these tables do it.
+		"who records a dump":      {`LOCK TABLE vault_dump IN ROW EXCLUSIVE MODE`, `SELECT count(*) FROM erasure_event`},
+		"who has a word on dumps": {`LOCK TABLE dump_word IN ROW EXCLUSIVE MODE`, `LOCK TABLE vault_database IN ROW EXCLUSIVE MODE`},
+	} {
+		t.Run(name, func(t *testing.T) { upgradeBeside(t, c[0], c[1]) })
+	}
+}
+
+func upgradeBeside(t *testing.T, first, second string) {
+	tries := lockTries
+	defer func() { lockTries = tries }()
+	lockTries = 1 // or an upgrade that was ended as a deadlock would be through the next time
+	_, pool := testStore(t)
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- Migrate(ctx, pool, quietly) }()
+	for until := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var waits bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waits); err != nil {
+			t.Fatal(err)
+		}
+		if waits {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("the upgrade waits for nobody: this shows nothing")
+		}
+	}
+	if _, err := tx.Exec(ctx, second); err != nil {
+		t.Errorf("the request: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Errorf("the request: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("the upgrade: %v", err)
+	}
+}
+
+// A clean-up tells a row that was changed since from one that VACUUM left by the number of its group of
+// transactions (keyvault/remains, run.go). With a lock FOR KEY SHARE, which a foreign key takes, an old
+// change would get a new number, and the clean-up would say too early that a key is gone.
+func TestNoForeignKeyLeadsToTheKeys(t *testing.T) {
+	_, pool := testStore(t)
+	var n int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND confrelid IN ('subject'::regclass, 'retained_copy'::regclass)`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d foreign keys lead to subject or retained_copy (%v)", n, err)
+	}
+	for _, dir := range []string{".", "../remains", "../api", "../../core/pgschema"} {
+		files, err := filepath.Glob(filepath.Join(dir, "*.*"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("%s: %v", dir, err)
+		}
+		for _, file := range files {
+			if strings.HasSuffix(file, "_test.go") {
+				continue
+			}
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, line := range strings.Split(string(raw), "\n") {
+				said := strings.TrimSpace(line)
+				if strings.Contains(said, "FOR KEY SHARE") && !strings.HasPrefix(said, "//") && !strings.HasPrefix(said, "--") {
+					t.Errorf("%s:%d locks FOR KEY SHARE", file, i+1)
+				}
+			}
+		}
 	}
 }

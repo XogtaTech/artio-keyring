@@ -11,11 +11,11 @@ cd "$(dirname "$0")/../.."
 PRIMARY=${PRIMARY:-artio-keyring-pg-primary} STANDBY=${STANDBY:-artio-keyring-pg-standby} PORT=${PORT:-5456} API=${API:-18093}
 NET=${NET:-artio-keyring-dr} IMAGE=${IMAGE:-postgres:17-alpine} OTHER=${OTHER:-${PRIMARY%-primary}-other} PORT_STANDBY=${PORT_STANDBY:-5457}
 DATA=/var/lib/postgresql/data CONF=/run/artio-keyring-clean/postgresql.conf
-ALL="hold simple purge load late second slots pinned index early rolledback forged alone locked pending cuts unnoted beside kek answers hostile failover restored"
+ALL="hold simple purge load linked late second slots pinned index early rolledback forged alone locked pending cuts unnoted beside kek answers hostile failover restored"
 PRIMARY_FIRST=$PRIMARY STANDBY_FIRST=$STANDBY KEK_VERSION=1
 W=$(mktemp -d); PID="" FIRST=""
 local_commit() { docker exec -e PGOPTIONS="-c synchronous_commit=local" "$PRIMARY" "$@" >/dev/null 2>&1 || true; }
-trap 'kill ${PID:-} ${FIRST:-} 2>/dev/null || true; docker rm -fv "$OTHER" >/dev/null 2>&1 || true
+trap 'kill ${PID:-} ${FIRST:-} ${LINKS:-} 2>/dev/null || true; docker rm -fv "$OTHER" >/dev/null 2>&1 || true
   local_commit psql -U postgres -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '"'other'"' AND NOT active"
   local_commit dropdb -U postgres --if-exists --force "$DB"; local_commit dropuser -U postgres --if-exists "$DB"; local_commit dropuser -U postgres --if-exists "$VAULT"; rm -rf "$W"' EXIT
 say() { printf '\n== %s\n' "$*"; }
@@ -53,7 +53,7 @@ people() { # people <from> <to> [<retention class>]
 import json, sys
 s = ['customer:%06d' % i for i in range($1, $2)]
 print(json.dumps({'dataset': 'd', 'subjects': s, 'values': ['v'] * len(s), **({'retention_class': '${3:-}'} if '${3:-}' else {})}))" >"$W/body"
-  post /v1/encrypt "@$W/body" >/dev/null || die "minting"; }
+  post /v1/encrypt "@$W/body" >"$W/people" || die "minting $1 to $2: $(tail -c 300 "$W/people")"; }
 id() { printf 'customer:%06d' "$1"; }
 erase() { # erase <number>...: again for a while, as it is paused until a standby that came back has applied something
   local i n; for i in "$@"; do
@@ -173,6 +173,46 @@ X
   [ $rc = 0 ] || die "under load: $(why)"
   echo "   pages that changed during a search: $(grep -o '"changed_meanwhile":[0-9]*' "$W/primary.log" | cut -d: -f2 | tr '\n' ' ')"; clear_of "after"; gone "under load"
   q "DELETE FROM dataset_sighting WHERE subject_id BETWEEN 'customer:100000' AND 'customer:199999'"; q "DELETE FROM subject WHERE subject_id LIKE 'load:%' OR subject_id BETWEEN 'customer:100000' AND 'customer:199999'"; }
+
+LINKS=""
+links() { # people are linked all the while, some hundreds in a second
+  local at; for at in $(seq 300000 10000 390000); do people "$at" $((at + 10000)); done; rm -f "$W/enough" "$W"/linked-*
+  python3 - "$W" "http://127.0.0.1:$API" <<'PY' &
+import json, os, sys, threading, time, urllib.request
+w, url = sys.argv[1:3]
+h = {"authorization": "Bearer " + open(w + "/token").read().strip(), "x-restricted-capability": open(w + "/capability").read().strip(), "content-type": "application/json"}
+def go(n):
+    for k in range(12490): # all over the table, and not beside each other, or their old rows are gone again at once
+        i = 300016 + k * 1861 % 12490 * 8 + n
+        if os.path.exists(w + "/enough"): return
+        urllib.request.urlopen(urllib.request.Request(url + "/v1/link", json.dumps({"subject": f"customer:{i:06d}", "master": f"customer:{i + 4:06d}", "authority": "mdm", "reference": "test"}).encode(), h), timeout=30).read()
+        with open(f"{w}/linked-{n}", "a") as f: f.write("x")
+        time.sleep(0.01)
+ts = [threading.Thread(target=go, args=(n,)) for n in range(4)]
+[t.start() for t in ts]; [t.join() for t in ts]
+PY
+  LINKS=$!; sleep 0.5; }
+linking() { kill -0 "$LINKS" 2>/dev/null || die "the links ended before the run: this shows nothing"; }
+
+case_linked() {
+  say "people are linked all the while"
+  local rc=0 n who; links
+  # Each comes just before they are erased. Of somebody from before the links nothing may be left to look for:
+  # Postgres tidies the page when it is changed, and writes over a file of the log after 64 MB of others.
+  for who in 290000 290001 290002 290003; do # more than once, as one can get through by luck
+    people $who $((who + 1)); remember subject "$(some $who)"; erase $who; sees
+    clean || rc=$?; linking; [ $rc = 0 ] || die "with links beside it: $(why)"
+    clear_of "after"; gone "with links beside it"; done
+  # And the row of somebody who was erased, which VACUUM cannot take: that one is seen among all the young ones.
+  rc=0; for who in 290004 290005 290006 290007; do
+    people $who $((who + 1)); remember subject "$(some $who)"; pin $who; erase $who; forget_notes; sees; rc=0; clean -pages-for 8s || rc=$?; linking
+    if [ $rc = 0 ]; then unpin; clear_of "it got through"; gone "it got through"; continue; fi
+    echo "   pending: $(why | cut -c1-170)"; why | grep -q "VACUUM left" || die "pending for another reason: $(why)"; waits $who
+    level; n=$(look "$PRIMARY"); echo "   and it is there: $n"; case $n in "0 in the files"*) die "the key is not in the table's file: pending shows nothing" ;; esac
+    unpin; break; done
+  [ $rc = 3 ] || die "VACUUM took every one of them: this shows nothing"
+  cleans "without the readers"; linking; clear_of "without the readers"; gone "without the readers"
+  touch "$W/enough"; wait "$LINKS" || die "linking"; LINKS=""; echo "   $(cat "$W"/linked-* | wc -c | tr -d ' ') were linked meanwhile"; }
 
 case_late() {
   say "two erasures at once: the one with the lower note comes only during the run"
