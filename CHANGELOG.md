@@ -4,6 +4,27 @@ Earlier releases are described on the GitHub releases page.
 
 ## v1.8.0 (unreleased)
 
+When a person is erased, their key can leave the files of the vault's hosts too, and not only its tables. A run of
+`artio-keyringd clean` takes it out of Postgres's files and log and out of the index file, and from then on the vault says
+since when that is so. It also keeps a record of the dumps, and says since when a key is in none of them. That is
+said of files, and not of the free blocks of a disk. **Nothing calls `clean` by itself.** Artio's estate installer does
+so each night in the platform release that brings this one, once the inventory names places for the dumps. Without
+it, call it each night on both hosts (README, "Erased keys in Postgres's files").
+
+A daemon needs less memory at its start, and a service need no longer be able to change what it only reads.
+
+### Before you upgrade
+With Artio's estate installer, an install does 1, 2 for the file that it makes itself, and 4.
+1. Run `artio-keyringd -migrate`: there are new tables.
+2. Build each index file anew, or delete it with `-delete-index`. One from before that no daemon opens is known to
+   nobody, and has the wrapped keys of people who were erased since.
+3. Give the vault a Postgres server of its own. Another database on it keeps erasures waiting.
+4. Where root gives the `key-set` commands, give the key directory to root and the service's group (README,
+   "Whose the key directory is"). A credential file of Google's of the type `external_account` is root's then too.
+5. Encrypt the disks of the vault's hosts. An overwrite does not reach what an SSD keeps aside (ADR 0005).
+
+To go back to v1.7.1: a login of mode 0440 has to be the service's own again, of mode 0400.
+
 ### Added
 - **`artio-keyringd clean`: an erased key leaves Postgres's own files and log**, on both hosts of a
   vault, and the erasure's record says when that was proved (`erasure_event.live_store_gone_at`).
