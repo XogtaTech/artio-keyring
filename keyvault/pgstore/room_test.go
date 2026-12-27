@@ -239,8 +239,16 @@ func TestTheErasedAndTheLinkedNeedNoMemory(t *testing.T) {
 		if erased, stale := count(r); erased != c.erased || stale != c.stale {
 			t.Errorf("%s: %d erased and %d linked are held, want %d and %d", c.name, erased, stale, c.erased, c.stale)
 		}
+		// With room, the masters of the linked are held: the start before this one zeroed their records.
+		if p := r.IndexPeople(); p.File != 600 || p.Memory != map[bool]int{false: 100}[c.full] || p.Database != 0 {
+			t.Errorf("%s: %+v, and all were there when the file was built", c.name, p)
+		}
+		// The first look hears of all the links again. The file has nothing of them any more.
 		if at, n, err := r.resync(ctx, r.index.SyncedTo()); err != nil || n != 0 {
 			t.Errorf("%s: the first look says that %d erasures were missed (%v, %v)", c.name, n, at, err)
+		}
+		if erased, stale := count(r); erased != c.erased || stale != c.stale {
+			t.Errorf("%s: after the first look %d erased and %d linked are held, want %d and %d", c.name, erased, stale, c.erased, c.stale)
 		}
 		for i, id := range subs[:400] {
 			k, _, ok, _ := r.index.ResolveKey(id)

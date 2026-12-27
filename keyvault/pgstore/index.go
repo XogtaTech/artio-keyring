@@ -384,10 +384,8 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 			return false
 		}
 		seen++
-		if mapped != nil {
-			if e, ok := mapped.Lookup(id); ok && e.Canonical == canon {
-				return true
-			}
+		if inFile(mapped, id) {
+			return true // as it is there, or linked since and seen to below
 		}
 		know(id, canon)
 		return true
@@ -457,7 +455,7 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 				return false
 			}
 			if e, ok := mapped.Lookup(id); answers || ok && e.Canonical != canon {
-				sh.distrust(id)
+				sh.distrust(mapped, id)
 			}
 			return true
 		})
@@ -552,7 +550,20 @@ func mustDoubt(m *shardidx.Reader, id string) (answers bool, err error) {
 		}
 		return false, nil
 	}
-	return m.Has(id), nil
+	return answersFor(m, id), nil
+}
+
+// answersFor is whether the file has something of somebody that a lookup would believe. A record
+// that is just being written can.
+func answersFor(m *shardidx.Reader, id string) bool {
+	if m == nil {
+		return false
+	}
+	if _, ok := m.Lookup(id); ok {
+		return true
+	}
+	_, st := m.LookupKeyed(id)
+	return st != shardidx.KeyedErased && m.Has(id)
 }
 
 func datasetBit(m *shardidx.Reader, dataset string) int {
@@ -696,7 +707,7 @@ func (ix *Index) Note(subject, canonical string) {
 	sh, m := &ix.set.Load()[shardOf(subject)], ix.mapped.Load()
 	sh.mu.Lock()
 	more := sh.note(subject, canonical, room)
-	sh.distrust(subject)
+	sh.distrust(m, subject)
 	sh.mu.Unlock()
 	ix.moved(m, []string{subject}, []int{more})
 }
@@ -731,8 +742,11 @@ func inFile(m *shardidx.Reader, subject string) bool {
 	return m != nil && m.HasKeys() && m.Has(subject)
 }
 
-// distrust marks a subject's file record as not to be believed.
-func (sh *shard) distrust(subject string) {
+// distrust marks a subject's file record as not to be believed, where there is one.
+func (sh *shard) distrust(m *shardidx.Reader, subject string) {
+	if !answersFor(m, subject) {
+		return
+	}
 	if sh.stale == nil {
 		sh.stale = map[string]struct{}{}
 	}
@@ -876,7 +890,7 @@ func (ix *Index) forget(set *shardSet, m *shardidx.Reader, subjects []string) {
 		sh.mu.Lock()
 		for _, i := range g[n] {
 			less[i] = -sh.drop(subjects[i])
-			sh.distrust(subjects[i])
+			sh.distrust(m, subjects[i])
 		}
 		sh.mu.Unlock()
 	}
@@ -968,7 +982,7 @@ func (ix *Index) NoteKeys(entries []KeyEntry) {
 // The file's record is distrusted too, or the next request would be handed the
 // same ciphertext that just failed to open.
 func (ix *Index) DropKey(subject string) {
-	sh := &ix.set.Load()[shardOf(subject)]
+	sh, m := &ix.set.Load()[shardOf(subject)], ix.mapped.Load()
 	sh.mu.Lock()
 	if _, have := sh.keys[subject]; have {
 		delete(sh.keys, subject)
@@ -977,7 +991,7 @@ func (ix *Index) DropKey(subject string) {
 		}
 		sh.delta[subject] = subject // known still, and without a key
 	}
-	sh.distrust(subject)
+	sh.distrust(m, subject)
 	sh.mu.Unlock()
 }
 
@@ -1013,7 +1027,7 @@ func (ix *Index) RewrapKeys(subjects []string, cts [][]byte, version int) {
 					done, err = m.Rewrap(subjects[i], version, cts[i])
 				}
 				if !m.Writable() || err != nil || (!done && fileHolds(m, subjects[i])) {
-					sh.distrust(subjects[i])
+					sh.distrust(m, subjects[i])
 				}
 			}
 		}

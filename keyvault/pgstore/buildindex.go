@@ -185,7 +185,7 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 // The clock is read first, in a statement of its own. One that begins after that is younger than
 // the clock said, and one from before is seen, unless it has just begun and has not said so yet:
 // that is what the margin is for. A role that may not see when another role's transaction began
-// goes as far back as a resync does.
+// goes as far back as a resync does. An autovacuum, which has no role, writes nobody.
 func (s *Store) beforeAllOpen(ctx context.Context) (time.Time, error) {
 	var clock time.Time
 	if err := s.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&clock); err != nil {
@@ -197,7 +197,7 @@ func (s *Store) beforeAllOpen(ctx context.Context) (time.Time, error) {
 	var oldest *time.Time
 	var hidden bool
 	if err := s.pool.QueryRow(ctx, `SELECT min(xact_start), coalesce(bool_or(query = '<insufficient privilege>' OR state = 'disabled'), false)
-		FROM pg_stat_activity WHERE datname = current_database()`).Scan(&oldest, &hidden); err != nil {
+		FROM pg_stat_activity WHERE datname = current_database() AND usesysid IS NOT NULL`).Scan(&oldest, &hidden); err != nil {
 		return time.Time{}, fmt.Errorf("pgstore: reading which transactions are open: %w", err)
 	}
 	at := clock

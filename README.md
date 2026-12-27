@@ -327,6 +327,8 @@ Operational flags worth knowing:
   as that saves a query. Two kinds always are: those of the last ten minutes, and, where the daemon cannot
   write the file, whoever has a record in it. So let it write its file. What a daemon hears of while it
   runs, it remembers until its next start.
+- **Small machines:** with 128 MB for the daemon and 2.5 million people outside the file, it starts and serves. A
+  build needs more: 2.5 million people took between 256 and 512 MB.
 - **Build it each night, after the clean-up has ended:** `-build-index -when-it-pays -index <file>` on each host with
   the primary's DSN. It builds when a tenth of the people are not in the file, and otherwise ends at
   once, also while a clean-up is at work. A daemon that runs keeps the file it has until its next start.
