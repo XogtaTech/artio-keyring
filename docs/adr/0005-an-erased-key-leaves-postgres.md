@@ -24,7 +24,8 @@ A run is about the notes and erasures that it sees when it begins, each marked w
 in the commit that begins it. Numbers are given out before a commit, so "all up to the highest" would
 take in an erasure that commits later and was never searched for.
 
-**The search is the proof.** How the bytes are overwritten depends on how Postgres lays out a page.
+**The search is the proof** for the form of a key that was dropped; for older forms see "What no note is of".
+How the bytes are overwritten depends on how Postgres lays out a page.
 Should a later version do that differently, the search finds the key and nothing is claimed.
 
 ### The note
@@ -80,6 +81,44 @@ is on a page that the next pass looks at.
 On a page that people write to, something comes into the free space all the time. What counts is what
 was there at the first look: it stays in its place or is written over, so a byte that was ever another
 one is gone for good.
+
+**For these forms one check stands alone.** The form that a note is of is looked for twice: no row may be left that
+`VACUUM` should have taken, and the search finds it wherever it is. A form without a note is found by no search. It
+is gone when no such row is left and the free space was overwritten, so everything rests on the look at the
+rows. That is so for a form from before a rotation of the KEKs, for one that was written and rolled back, and for
+whoever was erased before the vault had notes.
+
+**What that look relies on.** A row says which transaction replaced it, and one from before the run is a row that is
+left. Where several transactions are at one row, as when a link locks it and then changes it, the row names a
+group of them (a MultiXact), and the look counts a group as younger than the run when its number was given out
+after the run had waited for all older transactions. That is right as long as an older change cannot get into a new
+group. Postgres does that in one case: somebody locks the row `FOR KEY SHARE`, with a view of the table from before
+the change. A foreign key does so, and there is none here, on purpose. Nothing in the vault locks that way, and a
+test keeps it so (`TestNoForeignKeyLeadsToTheKeys`). That test sees the schema and the code, and not a vault in use.
+What is left is somebody who works on the tables by hand, with `psql` or any program that has the login: a
+transaction whose view of the table is from before the change, that the run did not see as it asked for the open ones,
+and that locks that very row `FOR KEY SHARE` after the run took its number and before `VACUUM` gets there. Then the run
+would say that such a form is gone while it is there, and no later run looks at that page before it changes. **So do
+not lock rows of `subject` or `retained_copy` that way, and do not add a foreign key to them, by hand.** A table that is
+not the vault's keeps erasures waiting anyway, one with such a key too.
+
+A full pass after an upgrade or a rotation would not add a second check. The first run goes over every page
+anyway, and a rotation changes each row but those whose key does not open, so that the next pass looks at its page.
+Both rest on the same look.
+
+Notes of the older forms were considered. A rotation would write one for each person, some 100 bytes, which is 5 GB
+at 50 million people, for the few who are erased later; and what was rolled back leaves no note either.
+
+**Later:** a second look that needs neither a note nor the number of a transaction. On a page that has not changed since,
+every row that has a key must be one that Postgres shows to a new reader. Any other was left there. For whoever
+builds it:
+
+- A page that has changed counts as not looked at, and never as good. Beside steady work those are the ones that matter.
+- The file can be older than what a reader is shown. So: a checkpoint, read the page, ask, another checkpoint, and the
+  page's place in the log is still the same. Otherwise somebody who was erased just then looks like a row that was left.
+- Ask by the row's place (`ctid`) or by going through the table, and not through an index.
+- The answer comes with the rights of the tables' owner, and is that login's word. A page that is marked wrongly as
+  visible to everybody would be believed too.
 
 ### Where else a form can be
 
