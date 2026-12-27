@@ -178,14 +178,15 @@ LINKS=""
 links() { # people are linked all the while, some hundreds in a second
   local at; for at in $(seq 300000 10000 390000); do people "$at" $((at + 10000)); done; rm -f "$W/enough" "$W"/linked-*
   python3 - "$W" "http://127.0.0.1:$API" <<'PY' &
-import json, os, sys, threading, time, urllib.request
+import itertools, json, os, sys, threading, time, urllib.request
 w, url = sys.argv[1:3]
 h = {"authorization": "Bearer " + open(w + "/token").read().strip(), "x-restricted-capability": open(w + "/capability").read().strip(), "content-type": "application/json"}
 def go(n):
-    for k in range(12490): # all over the table, and not beside each other, or their old rows are gone again at once
+    for k in itertools.count(): # all over the table, and not beside each other, or their old rows are gone again at once
         i = 300016 + k * 1861 % 12490 * 8 + n
+        who = (i, i + 4) if k // 12490 % 2 == 0 else (i + 4, i) # once through, the other of the two becomes the master, and so on
         if os.path.exists(w + "/enough"): return
-        urllib.request.urlopen(urllib.request.Request(url + "/v1/link", json.dumps({"subject": f"customer:{i:06d}", "master": f"customer:{i + 4:06d}", "authority": "mdm", "reference": "test"}).encode(), h), timeout=30).read()
+        urllib.request.urlopen(urllib.request.Request(url + "/v1/link", json.dumps({"subject": f"customer:{who[0]:06d}", "master": f"customer:{who[1]:06d}", "authority": "mdm", "reference": "test"}).encode(), h), timeout=30).read()
         with open(f"{w}/linked-{n}", "a") as f: f.write("x")
         time.sleep(0.01)
 ts = [threading.Thread(target=go, args=(n,)) for n in range(4)]
