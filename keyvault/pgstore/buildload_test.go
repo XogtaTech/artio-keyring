@@ -7,14 +7,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/xogtatech/artio-keyring/core/shardidx"
+	"github.com/xogtatech/artio-keyring/keyvault/remains"
 )
 
 // A file is read in pieces while people come, are erased, linked and rotated, before the place where
@@ -371,9 +374,87 @@ func TestTheWatermarkIsBeforeEverythingOpen(t *testing.T) {
 	}
 }
 
+// A build that waits for another holds up no VACUUM. When it is its turn it looks again: a clean-up
+// can have begun, and the other can have built what was wanted.
+func TestABuildThatWaitsForAnother(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	if _, err := s.Keys(ctx, "orders", subjectsN(50)); err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.namedConn(ctx, "another build")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close(ctx) }()
+	exec := func(c *pgx.Conn, q string, args ...any) {
+		t.Helper()
+		if _, err := c.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "resolve.idx")
+	for _, c := range []struct {
+		name, why string
+		meanwhile func() (after func())
+	}{
+		{"a clean-up began", "the clean-up", func() func() {
+			c, err := s.namedConn(ctx, "a clean-up")
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec(c, `SELECT pg_advisory_lock(hashtextextended('artio-keyringd -migrate ' || current_schema(), 0))`)
+			return func() { _ = c.Close(ctx) }
+		}},
+		{"the other built it", "50 people are in it and 0 are not", func() func() {
+			exec(other, `SELECT pg_advisory_unlock_all()`)
+			if _, err := s.BuildIndex(ctx, path); err != nil {
+				t.Fatal(err)
+			}
+			return func() {}
+		}},
+	} {
+		exec(other, `SELECT pg_advisory_lock($1, 0)`, int32(remains.IndexBuildLock))
+		type result struct {
+			paid bool
+			why  string
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			_, paid, why, err := s.BuildIndexWhenItPays(ctx, path)
+			done <- result{paid, why, err}
+		}()
+		// It has been refused the lock, and waits.
+		for held, until := 0, time.Now().Add(20*time.Second); ; time.Sleep(5 * time.Millisecond) {
+			var waits, snapshot bool
+			if err := pool.QueryRow(ctx, `SELECT coalesce(bool_or(query LIKE '%advisory_lock%' AND state = 'idle'), false), coalesce(bool_or(query LIKE '%advisory_lock%' AND backend_xmin IS NOT NULL), false)
+				FROM pg_stat_activity WHERE application_name = 'artio-keyringd -build-index' AND datname = current_database()`).Scan(&waits, &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			if waits {
+				break
+			}
+			if snapshot {
+				held++
+			}
+			if held > 100 || time.Now().After(until) {
+				t.Fatalf("%s: the build that waits holds a snapshot (%v)", c.name, snapshot)
+			}
+		}
+		after := c.meanwhile()
+		exec(other, `SELECT pg_advisory_unlock_all()`)
+		got := <-done
+		after()
+		if got.err != nil || got.paid || !strings.Contains(got.why, c.why) {
+			t.Errorf("%s: built %v, %q (%v)", c.name, got.paid, got.why, got.err)
+		}
+	}
+}
+
 // A build each night does what is worth it, and nothing beside a clean-up.
 func TestWhenAnIndexPays(t *testing.T) {
-	s, _ := testStore(t)
+	s, pool := testStore(t)
 	ctx := context.Background()
 	subs := subjectsN(1100)
 	path := filepath.Join(t.TempDir(), "resolve.idx")
@@ -412,6 +493,24 @@ func TestWhenAnIndexPays(t *testing.T) {
 	}
 	pays(false, "the clean-up")
 	if err := c.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// The clean-up of a vault in another database of the same server is none of this one's.
+	name := fmt.Sprintf("other_vault_%d", time.Now().UnixNano())
+	do(t, pool, `CREATE DATABASE `+name)
+	defer do(t, pool, `DROP DATABASE `+name)
+	conf := pool.Config().ConnConfig.Copy()
+	conf.Database = name
+	o, err := pgx.ConnectConfig(ctx, conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended('artio-keyringd -migrate ' || $1, 0))`, pool.Config().ConnConfig.RuntimeParams["search_path"]); err != nil {
+		t.Fatal(err)
+	}
+	pays(true, "112 are not")
+	if err := o.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
 }

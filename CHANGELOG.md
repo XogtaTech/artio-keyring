@@ -38,7 +38,7 @@ Earlier releases are described on the GitHub releases page.
   cost half of that now, and the daemon holds as many as fit and asks the database for the others, which is
   slower. Whoever was erased, or linked since the file was built, needs no memory at a start. `/readyz`
   (`index_outside_percent`, `index_built_at`, a warning) and `artio_keyring_index_people` say how it stands.
-- **`-build-index -when-it-pays`** can be called each night: it builds when a tenth of the people are not in the file,
+- **`-build-index -when-it-pays`** can be called each night: it builds when a tenth of the people are not in the file or a tenth of its records are empty,
   and not while a clean-up is at work. A build reads the table in pieces, and holds no transaction
   open that a `VACUUM` or the clean-up would wait for.
 

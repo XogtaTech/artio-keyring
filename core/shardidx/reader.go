@@ -28,6 +28,9 @@ type Reader struct {
 	keyed *keyedView
 	// wmu serialises in-place writes. Reads take nothing.
 	wmu sync.Mutex
+	// zeroed is how many keyed records are, when that was counted at countedAt. Guarded by wmu.
+	zeroed    int
+	countedAt time.Time
 
 	count     int
 	blobOff   uint64

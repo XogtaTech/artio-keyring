@@ -8,8 +8,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // What a process may take is the least of all there is.
@@ -54,9 +56,11 @@ func TestHowMuchRoomThereIs(t *testing.T) {
 		"plenty":                       {memory{8 * gb, 6 * gb, gb}, false},
 		"a quarter is the index's":     {memory{8 * gb, 6 * gb, 2*gb + 1}, true},
 		"others took theirs":           {memory{8 * gb, 2*gb - 1, gb}, true},
-		"a small vault on a full host": {memory{8 * gb, 0, 100 << 20}, false},
+		"a small vault on a full host": {memory{8 * gb, 200 << 20, 100 << 20}, false},
+		"nothing at all is left":       {memory{8 * gb, 100 << 20, 50 << 20}, true},
 		"a quarter of little":          {memory{gb / 4, gb / 8, 65 << 20}, true},
-		"little, and all of it used":   {memory{gb / 4, 0, 60 << 20}, false},
+		"little, and much of it used":  {memory{gb / 4, 40 << 20, 60 << 20}, false},
+		"the index file took the rest": {memory{448 << 20, 50 << 20, 90 << 20}, true},
 	} {
 		r := room{memory: func() memory { return c.m }}
 		if r.has(5, true) == c.full {
@@ -150,7 +154,8 @@ func countOfTheOthers(t *testing.T, file int) {
 		ask(r, subs[3:4])
 		is("one of the file's, whose record is doubted", 201, all-200)
 		r.index.Forget(subs[3:4])
-		is("and is forgotten", 200, all-200)
+		file, all = file-1, all+1
+		is("and is forgotten, so their record is zeroed", 200, all-200)
 	}
 	r.index.DropKey(more[5])
 	is("a key was dropped", 200, all-200)
@@ -166,9 +171,12 @@ func countOfTheOthers(t *testing.T, file int) {
 		t.Fatal(err)
 	}
 	is("and one who was held", 197, all-199)
-	ask(r, append([]string{fmt.Sprintf("new:%d", file)}, more[6]))
+	ask(r, append([]string{"new:1"}, more[6]))
 	is("somebody new, and one again", 199, all-200)
 	ask(r, more[9:])
+	if len(more) < 1000 {
+		ask(r, subs[3:4])
+	}
 	is("everybody", all-1, 0)
 	// Whom another daemon minted was never counted here.
 	ask(s, []string{"other:1"})
@@ -215,12 +223,13 @@ func TestTheErasedAndTheLinkedNeedNoMemory(t *testing.T) {
 		mode          os.FileMode
 		full          bool
 		erased, stale int
+		people        People
 	}{
 		// First the file that cannot be written: in it are all of them still.
-		{"no room and a file that cannot be written", 0o400, true, 100, 200},
-		{"no room", 0o600, true, 10, 0},
-		{"room", 0o600, false, 100, 0},
-		{"no room, once more", 0o600, true, 10, 0},
+		{"no room and a file that cannot be written", 0o400, true, 100, 200, People{File: 600}},
+		{"no room", 0o600, true, 10, 0, People{File: 300, Database: 200, NoRoom: 200}},
+		{"room", 0o600, false, 100, 0, People{File: 300, Memory: 200}},
+		{"no room, once more", 0o600, true, 10, 0, People{File: 300, Database: 200, NoRoom: 200}},
 	} {
 		if c.mode == 0o400 && os.Geteuid() == 0 {
 			continue // root can write it
@@ -239,9 +248,10 @@ func TestTheErasedAndTheLinkedNeedNoMemory(t *testing.T) {
 		if erased, stale := count(r); erased != c.erased || stale != c.stale {
 			t.Errorf("%s: %d erased and %d linked are held, want %d and %d", c.name, erased, stale, c.erased, c.stale)
 		}
-		// With room, the masters of the linked are held: the start before this one zeroed their records.
-		if p := r.IndexPeople(); p.File != 600 || p.Memory != map[bool]int{false: 100}[c.full] || p.Database != 0 {
-			t.Errorf("%s: %+v, and all were there when the file was built", c.name, p)
+		// A zeroed record is nobody's: whoever was linked is held or asked for.
+		p := r.IndexPeople()
+		if p.Built = (time.Time{}); p != c.people {
+			t.Errorf("%s: %+v, want %+v", c.name, p, c.people)
 		}
 		// The first look hears of all the links again. The file has nothing of them any more.
 		if at, n, err := r.resync(ctx, r.index.SyncedTo()); err != nil || n != 0 {
@@ -327,6 +337,169 @@ func TestWhoChangesWhileAStartReads(t *testing.T) {
 	var was *ErrShredded
 	if _, err := r.Keys(ctx, "orders", later[2:]); !errors.As(err, &was) {
 		t.Errorf("later:3 is erased, and the answer is %v", err)
+	}
+}
+
+// A link is no want of memory: the people it is about are held once they are asked for, at a start too
+// and when the listener hears of it.
+func TestALinkIsNoShortage(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	subs := subjectsN(50)
+	if _, err := s.Keys(ctx, "orders", subs); err != nil {
+		t.Fatal(err)
+	}
+	r := secondStore(t, s)
+	if err := r.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	is := func(r *Store, what string, memory, database, noRoom int) {
+		t.Helper()
+		if p := r.IndexPeople(); p.Memory != memory || p.Database != database || p.NoRoom != noRoom || (p.Warning() != "") != (noRoom > 0) {
+			t.Errorf("%s: %+v, %q; want %d, %d and %d", what, p, p.Warning(), memory, database, noRoom)
+		}
+	}
+	if _, err := r.Link(ctx, subs[1], subs[2], "mdm", "ref"); err != nil {
+		t.Fatal(err)
+	}
+	is(r, "after a link", 48, 2, 0)
+	if _, err := r.Keys(ctx, "orders", subs[2:3]); err != nil {
+		t.Fatal(err)
+	}
+	is(r, "the master was asked for", 49, 1, 0)
+	if _, err := r.Keys(ctx, "orders", subs[1:2]); err != nil {
+		t.Fatal(err)
+	}
+	is(r, "and the other", 50, 0, 0)
+	// With no room, it is one.
+	r.index.room.memory = func() memory { return memory{8 << 30, 0, 1 << 30} }
+	r.index.room.looked.Store(0)
+	if _, err := r.Link(ctx, subs[3], subs[4], "mdm", "ref"); err != nil {
+		t.Fatal(err)
+	}
+	is(r, "no room, and a link", 48, 2, 2)
+
+	q := secondStore(t, s)
+	if err := q.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	is(q, "a start", 50, 0, 0)
+	if _, _, err := q.resync(ctx, q.index.SyncedTo()); err != nil {
+		t.Fatal(err)
+	}
+	is(q, "the first look of the listener", 46, 4, 0)
+}
+
+// Records that were zeroed are not people in the file, so that somebody sees it, and a new one is built.
+func TestAFileOfZeroedRecordsPays(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	subs := subjectsN(400)
+	if _, err := s.Keys(ctx, "orders", subs); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "resolve.idx")
+	pays := func(want bool, words string) {
+		t.Helper()
+		got, why, err := s.IndexPays(ctx, path)
+		if err != nil || got != want || !strings.Contains(why, words) {
+			t.Errorf("it pays: %v, %q (%v); want %v, %q", got, why, err, want, words)
+		}
+	}
+	build := func(want int) {
+		t.Helper()
+		n, paid, why, err := s.BuildIndexWhenItPays(ctx, path)
+		if err != nil || !paid || n != want {
+			t.Fatalf("%d built, %v, %q (%v); want %d", n, paid, why, err, want)
+		}
+	}
+	build(400)
+	pays(false, "400 people are in it and 0 are not, and 0 of its records are empty")
+
+	// Linked while no daemon runs: 40 are asked of the database, though their records are there.
+	for i := 0; i < 40; i += 2 {
+		if _, err := s.Link(ctx, subs[i], subs[i+1], "mdm", "ref"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pays(true, "360 people are in it and 40 are not, and 0 of its records are empty")
+	r := reload(t, s, path)
+	pays(true, "360 people are in it and 40 are not, and 40 of its records are empty")
+	if p := r.IndexPeople(); p.File != 360 || p.Memory+p.Database != 40 || p.OutsidePercent() != 10 || p.NoRoom != 0 {
+		t.Errorf("a start after the links: %+v", p)
+	}
+	margin := watermarkMargin
+	watermarkMargin = time.Microsecond
+	defer func() { watermarkMargin = margin }()
+	build(400)
+	pays(false, "400 people are in it and 0 are not")
+
+	// Erased by a daemon that serves from it: the records go at once.
+	r = reload(t, s, path)
+	for _, id := range subs[100:139] {
+		if _, err := r.Shred(ctx, id, "DSR"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pays(false, "361 people are in it and 0 are not, and 39 of its records are empty")
+	if _, err := r.Shred(ctx, subs[139], "DSR"); err != nil {
+		t.Fatal(err)
+	}
+	pays(true, "360 people are in it and 0 are not, and 40 of its records are empty")
+	if p := r.IndexPeople(); p.File != 360 || p.Memory+p.Database != 0 || p.Warning() != "" {
+		t.Errorf("after the erasures: %+v", p)
+	}
+	// And linked by it.
+	if _, err := r.Link(ctx, subs[200], subs[201], "mdm", "ref"); err != nil {
+		t.Fatal(err)
+	}
+	if p := r.IndexPeople(); p.File != 358 || p.Memory+p.Database != 2 {
+		t.Errorf("after a link: %+v", p)
+	}
+	build(360)
+	pays(false, "360 people are in it and 0 are not, and 0 of its records are empty")
+}
+
+// Of an erased person whom the file has under another's name, a lookup finds nothing but the erasure.
+func TestTheFileDoesNotKnowTheErasedByAnotherName(t *testing.T) {
+	s, pool := testStore(t)
+	ctx := context.Background()
+	subs := subjectsN(20)
+	if _, err := s.Keys(ctx, "orders", subs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Link(ctx, subs[1], subs[2], "mdm", "ref"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "resolve.idx")
+	if _, err := s.BuildIndex(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Shred(ctx, subs[2], "DSR"); err != nil {
+		t.Fatal(err)
+	}
+	do(t, pool, `UPDATE subject SET shredded_at = shredded_at - interval '1 hour' WHERE shredded_at IS NOT NULL`)
+	for _, full := range []bool{false, true} {
+		r := secondStore(t, s)
+		r.UseMappedIndex(path)
+		if full {
+			r.index.room.memory = func() memory { return memory{8 << 30, 0, 1 << 30} }
+		}
+		if err := r.LoadIndex(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if p := r.IndexPeople(); p.Memory != 0 || p.Database != 0 {
+			t.Errorf("no room %v: %+v, and nobody else is outside the file", full, p)
+		}
+		for _, id := range subs[1:3] {
+			if canon, _, found, _ := r.index.Lookup(id); found {
+				t.Errorf("no room %v: %s is erased, and is found as %s", full, id, canon)
+			}
+			var was *ErrShredded
+			if _, err := r.Keys(ctx, "orders", []string{id}); !errors.As(err, &was) {
+				t.Errorf("no room %v: %s is erased, and the answer is %v", full, id, err)
+			}
+		}
 	}
 }
 

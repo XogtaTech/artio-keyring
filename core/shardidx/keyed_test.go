@@ -222,6 +222,33 @@ func TestEraseZeroesTheRecordInPlace(t *testing.T) {
 	if ok, _ := r.Erase("cust:absent"); ok {
 		t.Error("erased something that is not there")
 	}
+	if r.Has(subjectFor(9)) || !r.Has(subjectFor(10)) || r.Has("cust:absent") {
+		t.Error("Has is wrong of the erased, of a live one or of nobody")
+	}
+	// Each is counted once, whoever zeroed it.
+	if n := r.Zeroed(); n != 1 {
+		t.Errorf("%d zeroed, want 1", n)
+	}
+	other, err := OpenRW(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	for _, i := range []int{9, 11, 11} {
+		if _, err := r.Erase(subjectFor(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := other.Erase(subjectFor(12)); err != nil {
+		t.Fatal(err)
+	}
+	if n, o := r.Zeroed(), other.Zeroed(); n != 2 || o != 3 {
+		t.Errorf("%d and %d zeroed, want 2 and 3", n, o)
+	}
+	r.countedAt = r.countedAt.Add(-countAgain - time.Second)
+	if n := r.Zeroed(); n != 3 {
+		t.Errorf("%d zeroed when it looked again, want 3", n)
+	}
 	r.Close()
 
 	// On disk: no ciphertext, no key id, no bitmap left.

@@ -118,7 +118,7 @@ func (s *side) answer(ctx context.Context) error {
 func (s *side) abandoned(ctx context.Context, primary *pgx.Conn) error {
 	var there bool
 	if err := primary.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks l, (SELECT hashtextextended('artio-keyringd -migrate ' || $1, 0)) k(k)
-		WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.classid::bigint = (k >> 32) & 4294967295 AND l.objid::bigint = k & 4294967295)`, s.schema).Scan(&there); err != nil {
+		WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.classid::bigint = (k >> 32) & 4294967295 AND l.objid::bigint = k & 4294967295 AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()))`, s.schema).Scan(&there); err != nil {
 		return fmt.Errorf("remains: the primary's database: %w", err)
 	}
 	if there || !s.conf.left() {

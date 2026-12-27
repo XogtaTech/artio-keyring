@@ -538,19 +538,18 @@ func main() {
 		if *indexPath == "" {
 			fatalf("-build-index needs -index to say where to write it")
 		}
+		started := time.Now()
+		var n int
+		var why string
 		if *whenItPays {
-			pays, why, err := store.IndexPays(ctx, *indexPath)
-			if err != nil {
-				fatalf("building index: %v", err)
-			}
-			if !pays {
+			var paid bool
+			if n, paid, why, err = store.BuildIndexWhenItPays(ctx, *indexPath); err == nil && !paid {
 				infof("no index is built: %s", why)
 				return
 			}
-			infof("an index is built: %s", why)
+		} else {
+			n, err = store.BuildIndex(ctx, *indexPath)
 		}
-		started := time.Now()
-		n, err := store.BuildIndex(ctx, *indexPath)
 		if err != nil {
 			fatalf("building index: %v", err)
 		}
@@ -558,6 +557,9 @@ func main() {
 		var size int64
 		if fi != nil {
 			size = fi.Size()
+		}
+		if why != "" {
+			infof("an index was built: %s", why)
 		}
 		infof("index built: %d subjects, %.1f MB, in %s",
 			n, float64(size)/(1<<20), time.Since(started).Round(time.Millisecond))

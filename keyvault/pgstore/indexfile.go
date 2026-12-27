@@ -78,7 +78,8 @@ func (s *Store) keepIndexClean(ctx context.Context, log *slog.Logger, path strin
 		err := c.QueryRow(ctx, `
 			SELECT r.id FROM clean_run r JOIN clean_ask a ON a.run = r.id AND a.what = 'index'
 			 WHERE r.ended_at IS NULL AND r.id = (SELECT max(id) FROM clean_run) AND r.id <> $1
-			   AND NOT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid::bigint = $2 AND objsubid = 2)`,
+			   AND NOT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid::bigint = $2 AND objsubid = 2
+			                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`,
 			done, int64(remains.IndexBuildLock)).Scan(&run)
 		switch {
 		case err == nil:

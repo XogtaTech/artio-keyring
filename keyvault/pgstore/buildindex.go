@@ -2,6 +2,7 @@ package pgstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -48,6 +49,31 @@ import (
 // record was never flushed. The previous one keeps a name of its own until it is overwritten: it
 // has the wrapped key of everybody who was there then, whoever is erased later included.
 func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err error) {
+	return s.buildIndex(ctx, path, func() error { return nil })
+}
+
+// BuildIndexWhenItPays builds one when IndexPays says so, and says why or why not. It is asked again
+// when no other index is being built, for which this may have waited: that one can have been the
+// same file's, and a clean-up can have begun.
+func (s *Store) BuildIndexWhenItPays(ctx context.Context, path string) (built int, paid bool, why string, err error) {
+	no := errors.New("it does not pay")
+	ask := func() error {
+		if paid, why, err = s.IndexPays(ctx, path); err == nil && !paid {
+			return no
+		}
+		return err
+	}
+	if err = ask(); err == nil {
+		built, err = s.buildIndex(ctx, path, ask)
+	}
+	if errors.Is(err, no) {
+		err = nil
+	}
+	return built, paid, why, err
+}
+
+// buildIndex asks whether it is still to, once it is the only one that builds.
+func (s *Store) buildIndex(ctx context.Context, path string, still func() error) (built int, err error) {
 	// The file has everybody's wrapped key, and a standby has no way to write down that it
 	// exists.
 	if s.Role() == RoleReadOnly {
@@ -64,8 +90,19 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 		return 0, fmt.Errorf("pgstore: connecting: %w", err)
 	}
 	defer func() { _ = lock.Close(context.WithoutCancel(ctx)) }()
-	if _, err := lock.Exec(ctx, `SELECT pg_advisory_lock($1, 0)`, int32(remains.IndexBuildLock)); err != nil {
-		return 0, fmt.Errorf("pgstore: asking whether another index is being built: %w", err)
+	// Asked again and again: a statement that waits holds a snapshot, and with it up every VACUUM.
+	for alone := false; !alone; {
+		if err := lock.QueryRow(ctx, `SELECT pg_try_advisory_lock($1, 0)`, int32(remains.IndexBuildLock)).Scan(&alone); err != nil {
+			return 0, fmt.Errorf("pgstore: asking whether another index is being built: %w", err)
+		}
+		if !alone {
+			if err := pause(ctx); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := still(); err != nil {
+		return 0, err
 	}
 	// Before there is anything of it: no run says of an erased key that it is gone until a
 	// daemon has looked into this file, or an operator says that it is deleted.
@@ -186,6 +223,7 @@ func (s *Store) BuildIndex(ctx context.Context, path string) (built int, err err
 // the clock said, and one from before is seen, unless it has just begun and has not said so yet:
 // that is what the margin is for. A role that may not see when another role's transaction began
 // goes as far back as a resync does. An autovacuum, which has no role, writes nobody.
+// A prepared transaction (PREPARE TRANSACTION) is not seen: nothing of Artio's makes one.
 func (s *Store) beforeAllOpen(ctx context.Context) (time.Time, error) {
 	var clock time.Time
 	if err := s.pool.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&clock); err != nil {
@@ -223,12 +261,13 @@ var buildPiece = 20_000
 var afterPiece func(last string)
 
 // IndexPays is whether a new index file is worth a build, and says why or why not: when there is none
-// or none that can be used, or when a tenth of the people are not in it. It never is while a run
+// or none that can be used, or when a tenth of the people are not in it or of its records are zeroed. It never is while a run
 // of the clean-up is at work, which would wait for it.
 func (s *Store) IndexPays(ctx context.Context, path string) (pays bool, why string, err error) {
 	var cleaning bool
 	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks l, (SELECT hashtextextended('artio-keyringd -migrate ' || current_schema(), 0)) k(k)
-		WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.classid::bigint = (k >> 32) & 4294967295 AND l.objid::bigint = k & 4294967295)`).Scan(&cleaning); err != nil {
+		WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.classid::bigint = (k >> 32) & 4294967295 AND l.objid::bigint = k & 4294967295
+			AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&cleaning); err != nil {
 		return false, "", fmt.Errorf("pgstore: asking whether a clean-up is at work: %w", err)
 	}
 	if cleaning {
@@ -246,16 +285,26 @@ func (s *Store) IndexPays(ctx context.Context, path string) (pays bool, why stri
 	if r.VaultID() != vaultMarker(vaultID) || !r.HasKeys() {
 		return true, "the one there is of another vault, or of an older form", nil
 	}
-	// The watermark is from before the build, so some who are younger are in the file.
-	p := People{File: r.Total()}
+	// The watermark is from before the build, so some who are younger are in the file. Whoever was linked
+	// since is not, or not as they are now, and is asked of the database.
+	zeroed := r.Zeroed()
+	p := People{File: r.Total() - zeroed}
 	var id string
-	if err := s.stream(ctx, `SELECT subject_id FROM subject WHERE shredded_at IS NULL AND created_at > $1`, time.Unix(0, r.Watermark()).UTC(), []any{&id}, func() bool {
-		if !r.Has(id) {
+	var linked bool
+	if err := s.stream(ctx, `SELECT subject_id, linked FROM (
+			SELECT subject_id, created_at, canonical_id IN (`+linkedGroups+`) AS linked FROM subject WHERE shredded_at IS NULL) s
+		WHERE linked OR created_at > $1`, []any{time.Unix(0, r.Watermark()).UTC()}, []any{&id, &linked}, func() bool {
+		in := r.Has(id)
+		if in && linked {
+			p.File--
+		}
+		if !in || linked {
 			p.Memory++
 		}
 		return true
 	}); err != nil {
 		return false, "", fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
 	}
-	return p.OutsidePercent() >= 10, fmt.Sprintf("%d people are in it and %d are not", p.File, p.Memory), nil
+	why = fmt.Sprintf("%d people are in it and %d are not, and %d of its records are empty", p.File, p.Memory, zeroed)
+	return p.OutsidePercent() >= 10 || zeroed*10 >= r.Total() && zeroed > 0, why, nil
 }

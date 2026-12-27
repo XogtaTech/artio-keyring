@@ -36,8 +36,9 @@ type memory struct {
 
 const (
 	lookEvery = time.Second
-	// roomForAny is what the process may always have, and no more than a quarter of the memory:
-	// enough for a small vault on a host that is short of it for other reasons.
+	// roomForAny is what the process may have though little is free, and no more than a quarter of the
+	// memory: enough for a small vault on a host that is short of it for other reasons. So much, or
+	// an eighth, has to be free all the same. The index file is locked too, and is counted as used.
 	roomForAny = 128 << 20
 )
 
@@ -61,7 +62,12 @@ func (r *room) has(people int, now bool) bool {
 // is on the host.
 func (r *room) isFull() bool {
 	m := r.read()
-	if m.total == 0 || m.heap < min(roomForAny, m.total/4) {
+	switch {
+	case m.total == 0:
+		return false
+	case m.free < min(roomForAny, m.total/8):
+		return true // the next bit can be the one too much, and what is held is not what took the rest
+	case m.heap < min(roomForAny, m.total/4):
 		return false
 	}
 	return m.heap > m.total/4 || m.free < m.total/4

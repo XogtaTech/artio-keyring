@@ -118,10 +118,11 @@ type Index struct {
 	// path is where the built file lives, empty when none is configured.
 	path string
 
-	// room is how many of the people outside the file may be held. held is how many are, and left how
-	// many are neither held nor in the file, as far as this process knows: each is asked of the database.
-	room       room
-	held, left atomic.Int64
+	// room is how many of the people outside the file may be held, and held how many are. The others are
+	// asked of the database, as far as this process knows of them: left are those for whom there
+	// was no room, and away those who are held when they are asked for, as they were linked.
+	room             room
+	held, left, away atomic.Int64
 
 	// Atomic rather than under mu: a resolve answered from memory should take
 	// a read lock once, not a write lock for its own accounting.
@@ -351,7 +352,7 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	err := s.stream(ctx, `
 		SELECT subject_id, key_id, dek_ct, dek_version FROM subject
 		 WHERE shredded_at IS NULL AND dek_ct IS NOT NULL AND canonical_id = subject_id
-		   AND created_at > $1`, keyWatermark, []any{&id, &keyID, &ct, &version}, func() bool {
+		   AND created_at > $1`, []any{keyWatermark}, []any{&id, &keyID, &ct, &version}, func() bool {
 		if !room() {
 			return false
 		}
@@ -379,7 +380,7 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	}
 	err = s.stream(ctx, `
 		SELECT subject_id, canonical_id FROM subject
-		 WHERE shredded_at IS NULL AND (dek_ct IS NULL OR canonical_id <> subject_id) AND created_at > $1`, watermark, []any{&id, &canon}, func() bool {
+		 WHERE shredded_at IS NULL AND (dek_ct IS NULL OR canonical_id <> subject_id) AND created_at > $1`, []any{watermark}, []any{&id, &canon}, func() bool {
 		if !room() {
 			return false
 		}
@@ -393,28 +394,8 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	if err != nil {
 		return fmt.Errorf("pgstore: loading delta: %w", err)
 	}
-	left := 0
-	switch {
-	case !short:
-	case keyWatermark.Unix() == 0:
-		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM subject WHERE shredded_at IS NULL
-			AND (created_at > $1 OR dek_ct IS NOT NULL AND canonical_id = subject_id)`, watermark).Scan(&left); err != nil {
-			return fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
-		}
-		left = max(0, left-seen)
-	default:
-		// Some who are younger than the watermark are in the file, and are no reason to warn.
-		if err := s.stream(ctx, `SELECT subject_id FROM subject WHERE shredded_at IS NULL AND created_at > $1`, watermark, []any{&id}, func() bool {
-			if sh := &set[shardOf(id)]; !sh.holds(id) && !mapped.Has(id) {
-				left++
-			}
-			return true
-		}); err != nil {
-			return fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
-		}
-	}
 	err = s.stream(ctx,
-		`SELECT subject_id, dataset FROM dataset_sighting WHERE first_seen > $1`, keyWatermark, []any{&id, &dataset}, func() bool {
+		`SELECT subject_id, dataset FROM dataset_sighting WHERE first_seen > $1`, []any{keyWatermark}, []any{&id, &dataset}, func() bool {
 			if !room() {
 				return false
 			}
@@ -438,6 +419,7 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	}
 
 	var unwritten error
+	left, away := 0, 0
 	// Groups linked since the file was built. The file holds each subject as its
 	// own canonical, which a link since then may have changed; the link
 	// listener only hears of links made while it was attached.
@@ -445,7 +427,8 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	// There can be millions of them, and of the erased, so nobody is remembered for whom the file or a
 	// key in memory would not answer. A record in the file is zeroed instead.
 	if mapped != nil && mapped.HasKeys() {
-		err := s.stream(ctx, `SELECT subject_id, canonical_id`+linkedSince, watermark, []any{&id, &canon}, func() bool {
+		var counted bool // below, or not to be
+		err := s.stream(ctx, `SELECT subject_id, canonical_id, shredded_at IS NOT NULL OR created_at > $1 AND $2`+linkedSince, []any{watermark, short}, []any{&id, &canon, &counted}, func() bool {
 			sh := &set[shardOf(id)]
 			if _, ok := sh.keys[id]; ok && canon != id { // linked while this was reading
 				know(id, canon)
@@ -454,13 +437,35 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 			if answers, unwritten = mustDoubt(mapped, id); unwritten != nil {
 				return false
 			}
-			if e, ok := mapped.Lookup(id); answers || ok && e.Canonical != canon {
+			if e, ok := mapped.Lookup(id); answers && (!ok || e.Canonical != canon || canon == id) {
 				sh.distrust(mapped, id)
+			}
+			if !counted && !sh.holds(id) && !inFile(mapped, id) {
+				away++
 			}
 			return true
 		})
 		if err = errors.Join(err, unwritten); err != nil {
 			return fmt.Errorf("pgstore: reading links since the build: %w", err)
+		}
+	}
+	switch {
+	case !short:
+	case keyWatermark.Unix() == 0:
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM subject WHERE shredded_at IS NULL
+			AND (created_at > $1 OR dek_ct IS NOT NULL AND canonical_id = subject_id)`, watermark).Scan(&left); err != nil {
+			return fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
+		}
+		left = max(0, left-seen)
+	default:
+		// Some who are younger than the watermark are in the file, and are no reason to warn.
+		if err := s.stream(ctx, `SELECT subject_id FROM subject WHERE shredded_at IS NULL AND created_at > $1`, []any{watermark}, []any{&id}, func() bool {
+			if sh := &set[shardOf(id)]; !sh.holds(id) && !inFile(mapped, id) {
+				left++
+			}
+			return true
+		}); err != nil {
+			return fmt.Errorf("pgstore: counting who is not in the index file: %w", err)
 		}
 	}
 
@@ -472,7 +477,7 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	//   - when it is so young that a request can be under way that read their row before it.
 	var gone time.Time
 	young := loadedAt.Add(-resyncOverlap)
-	err = s.stream(ctx, `SELECT subject_id, shredded_at FROM subject WHERE shredded_at IS NOT NULL AND $1`, true, []any{&id, &gone}, func() bool {
+	err = s.stream(ctx, `SELECT subject_id, shredded_at FROM subject WHERE shredded_at IS NOT NULL`, nil, []any{&id, &gone}, func() bool {
 		sh := &set[shardOf(id)]
 		held -= sh.drop(id)
 		var answers bool
@@ -501,6 +506,7 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 	ix.changes.Lock()
 	defer ix.changes.Unlock()
 	ix.left.Store(int64(left))
+	ix.away.Store(int64(away))
 	ix.held.Store(int64(held))
 	for _, apply := range ix.changes.since {
 		apply(set, mapped)
@@ -519,10 +525,10 @@ func (ix *Index) Load(ctx context.Context, s *Store) error {
 }
 
 // stream reads a query's rows one by one into the same places, until each says that it is enough.
-func (s *Store) stream(ctx context.Context, q string, arg any, into []any, each func() bool) error {
+func (s *Store) stream(ctx context.Context, q string, args, into []any, each func() bool) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	rows, err := s.pool.Query(ctx, q, arg)
+	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -539,7 +545,8 @@ func (s *Store) stream(ctx context.Context, q string, arg any, into []any, each 
 	return rows.Err()
 }
 
-// mustDoubt sees to it that the file has no key for somebody, and says whether it still can have one.
+// mustDoubt sees to it that the file has no key for somebody, and says whether it still answers for
+// them: with a key, where it cannot be written, or as a name of somebody else.
 func mustDoubt(m *shardidx.Reader, id string) (answers bool, err error) {
 	if m == nil {
 		return false, nil
@@ -548,23 +555,13 @@ func mustDoubt(m *shardidx.Reader, id string) (answers bool, err error) {
 		if _, err := m.Erase(id); err != nil {
 			return true, fmt.Errorf("pgstore: zeroing a record in the index file: %w", err)
 		}
-		return false, nil
 	}
 	return answersFor(m, id), nil
 }
 
 // answersFor is whether the file has something of somebody that a lookup would believe. A record
 // that is just being written can.
-func answersFor(m *shardidx.Reader, id string) bool {
-	if m == nil {
-		return false
-	}
-	if _, ok := m.Lookup(id); ok {
-		return true
-	}
-	_, st := m.LookupKeyed(id)
-	return st != shardidx.KeyedErased && m.Has(id)
-}
+func answersFor(m *shardidx.Reader, id string) bool { return m != nil && m.Has(id) }
 
 func datasetBit(m *shardidx.Reader, dataset string) int {
 	if m == nil {
@@ -576,10 +573,11 @@ func datasetBit(m *shardidx.Reader, dataset string) int {
 // linkedSinceSQL is every member of every group linked since a point in time.
 const linkedSinceSQL = `SELECT subject_id` + linkedSince
 
-const linkedSince = ` FROM subject
-	 WHERE canonical_id IN (SELECT m.canonical_id FROM identity_link l
+const linkedSince = ` FROM subject WHERE canonical_id IN (` + linkedGroups + `)`
+
+const linkedGroups = `SELECT m.canonical_id FROM identity_link l
 	                          JOIN subject m ON m.subject_id = l.master_id
-	                         WHERE l.linked_at > $1)`
+	                         WHERE l.linked_at > $1`
 
 // beforePublish, when a test sets it, runs once a load has read everything and
 // before anyone can see it: the moment at which a change is easiest to lose.
@@ -709,35 +707,52 @@ func (ix *Index) Note(subject, canonical string) {
 	more := sh.note(subject, canonical, room)
 	sh.distrust(m, subject)
 	sh.mu.Unlock()
-	ix.moved(m, []string{subject}, []int{more})
+	ix.moved(m, []string{subject}, []int{more}, room)
 }
 
 // moved counts people of whom this index knew and who came into memory (1) or left it (-1).
 // Whoever is not in the file is in memory or only in the database.
-func (ix *Index) moved(m *shardidx.Reader, subjects []string, by []int) {
-	held, left := 0, 0
+func (ix *Index) moved(m *shardidx.Reader, subjects []string, by []int, room bool) {
+	held, out := 0, 0
 	for i, n := range by {
 		held += n
 		if n != 0 && !inFile(m, subjects[i]) {
-			left -= n
+			out -= n
 		}
 	}
-	ix.count(held, left)
+	ix.count(held, out, room)
 }
 
-func (ix *Index) count(held, left int) {
+// count keeps the numbers: how many more are held, and how many more are in the database alone, for
+// want of room or not. Whoever comes back is taken from the first of these while there are any:
+// the warning is about them, and is to end.
+func (ix *Index) count(held, out int, room bool) {
 	if held != 0 {
 		ix.held.Add(int64(held))
 	}
-	// It is no less than nobody: somebody whom another daemon minted was never counted here.
-	for left != 0 {
-		was := ix.left.Load()
-		if ix.left.CompareAndSwap(was, max(0, was+int64(left))) {
-			return
+	switch {
+	case out > 0 && room:
+		ix.away.Add(int64(out))
+	case out > 0:
+		ix.left.Add(int64(out))
+	case out < 0:
+		take(&ix.away, take(&ix.left, int64(-out)))
+	}
+}
+
+// take takes n from a number, down to nothing, and says what is still to be taken. Somebody whom
+// another daemon minted was never counted here.
+func take(from *atomic.Int64, n int64) (rest int64) {
+	for {
+		was := from.Load()
+		less := min(was, n)
+		if from.CompareAndSwap(was, was-less) {
+			return n - less
 		}
 	}
 }
 
+// inFile is whether somebody counts as one of the file's: a zeroed record is nobody's.
 func inFile(m *shardidx.Reader, subject string) bool {
 	return m != nil && m.HasKeys() && m.Has(subject)
 }
@@ -806,7 +821,7 @@ func (ix *Index) NoteBatch(subjects, canonicals []string) {
 		}
 		sh.mu.Unlock()
 	}
-	ix.count(held, left)
+	ix.count(held, left, room)
 }
 
 // NoteErased tombstones every identifier in an erased group.
@@ -829,8 +844,8 @@ func (ix *Index) change(apply func(*shardSet, *shardidx.Reader)) {
 }
 
 func (ix *Index) noteErased(set *shardSet, mapped *shardidx.Reader, subjects []string, at time.Time) {
-	held, left := 0, 0
-	defer func() { ix.count(held, left) }()
+	held, out := 0, 0
+	defer func() { ix.count(held, out, true) }()
 	g := byShard(len(subjects), func(i int) string { return subjects[i] })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -847,8 +862,8 @@ func (ix *Index) noteErased(set *shardSet, mapped *shardidx.Reader, subjects []s
 			switch was := sh.drop(s); {
 			case was > 0:
 				held--
-			case !again && ix.left.Load() > 0 && !inFile(mapped, s):
-				left-- // they were in the database alone
+			case !again && !inFile(mapped, s):
+				out-- // they were in the database alone
 			}
 			for _, m := range sh.sightings {
 				delete(m, s)
@@ -879,8 +894,8 @@ func (ix *Index) Forget(subjects []string) {
 }
 
 func (ix *Index) forget(set *shardSet, m *shardidx.Reader, subjects []string) {
-	less := make([]int, len(subjects))
-	defer func() { ix.moved(m, subjects, less) }()
+	room := ix.room.has(int(ix.held.Load()), false)
+	held, out := 0, 0
 	g := byShard(len(subjects), func(i int) string { return subjects[i] })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -889,11 +904,21 @@ func (ix *Index) forget(set *shardSet, m *shardidx.Reader, subjects []string) {
 		sh := &set[n]
 		sh.mu.Lock()
 		for _, i := range g[n] {
-			less[i] = -sh.drop(subjects[i])
-			sh.distrust(m, subjects[i])
+			s := subjects[i]
+			known := sh.holds(s) || inFile(m, s)
+			held -= sh.drop(s)
+			// The file's record goes, as at a start: then nobody has to remember that it is wrong.
+			if m != nil && m.Writable() {
+				_, _ = m.Erase(s)
+			}
+			sh.distrust(m, s)
+			if known && !inFile(m, s) {
+				out++
+			}
 		}
 		sh.mu.Unlock()
 	}
+	ix.count(held, out, room)
 }
 
 // ResolveKey answers a resolve from memory when it can: the delta first, then
@@ -941,8 +966,8 @@ func (ix *Index) NoteKeys(entries []KeyEntry) {
 	}
 	set, m := ix.set.Load(), ix.mapped.Load()
 	room := ix.room.has(int(ix.held.Load()), false)
-	held, left, short := 0, 0, ix.left.Load() > 0
-	defer func() { ix.count(held, left) }()
+	held, out, short := 0, 0, ix.left.Load()+ix.away.Load() > 0
+	defer func() { ix.count(held, out, room) }()
 	g := byShard(len(entries), func(i int) string { return entries[i].Subject })
 	for n := range g {
 		if len(g[n]) == 0 {
@@ -968,7 +993,7 @@ func (ix *Index) NoteKeys(entries []KeyEntry) {
 				} else {
 					held++
 					if short && !inFile(m, e.Subject) {
-						left-- // they were in the database alone
+						out-- // they were in the database alone
 					}
 				}
 			}
@@ -1100,11 +1125,12 @@ func (ix *Index) NoteSightings(dataset string, subjects []string) {
 }
 
 // People says where the people of this vault are, as far as this process knows: in the file, held in
-// memory beside it, and neither, so that each is asked of the database. built is when the file
+// memory beside it, and neither, so that each is asked of the database. NoRoom are those of the last for
+// whom there was no memory; the others are held once they are asked for. Built is when the file
 // was, and zero where there is none.
 type People struct {
-	File, Memory, Database int
-	Built                  time.Time
+	File, Memory, Database, NoRoom int
+	Built                          time.Time
 }
 
 // OutsidePercent is how many of a hundred are not in the file, and at least one when anybody is not.
@@ -1123,9 +1149,9 @@ const worthABuild = 100_000
 // there is nothing to do.
 func (p People) Warning() string {
 	switch {
-	case p.Database > 0:
+	case p.NoRoom > 0:
 		return "there is no memory for all people who are not in the index file, so some are asked of the database, which is slower: build the file anew and start again (-build-index)"
-	case p.Memory >= worthABuild && p.OutsidePercent() >= 10:
+	case p.Memory+p.Database >= worthABuild && p.OutsidePercent() >= 10:
 		return "many people are not in the index file, and each start needs memory for them: build it anew (-build-index)"
 	}
 	return ""
@@ -1133,7 +1159,7 @@ func (p People) Warning() string {
 
 func (ix *Index) People() (p People) {
 	if m := ix.mapped.Load(); m != nil && m.HasKeys() {
-		p.File, p.Built = m.Total(), time.Unix(0, m.Watermark()).UTC()
+		p.File, p.Built = m.Total()-m.Zeroed(), time.Unix(0, m.Watermark()).UTC()
 	}
 	set := ix.set.Load()
 	for n := range set {
@@ -1141,7 +1167,8 @@ func (ix *Index) People() (p People) {
 		p.Memory += len(set[n].delta) + len(set[n].keys)
 		set[n].mu.RUnlock()
 	}
-	p.Database = int(ix.left.Load())
+	p.NoRoom = int(ix.left.Load())
+	p.Database = p.NoRoom + int(ix.away.Load())
 	return p
 }
 
@@ -1170,7 +1197,7 @@ func (ix *Index) Stats() (live, erased int, hits, misses uint64) {
 		set[n].mu.RUnlock()
 	}
 	if m := ix.mapped.Load(); m != nil {
-		live += m.Total()
+		live += m.Total() - m.Zeroed()
 	}
 	return live, erased, ix.hits.Load(), ix.misses.Load()
 }

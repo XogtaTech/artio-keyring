@@ -319,18 +319,21 @@ Operational flags worth knowing:
   is everybody who came since the last build. The daemon holds as many as fit: up to a quarter
   of the memory of the host or of its own limit, and only while a quarter is free
   (`-max-people-in-memory` sets a number). The others are asked of the database. That is
-  slower, and nobody gets another key. The log of a start and `/readyz` warn then, and
-  `artio_keyring_index_people{where="database"}` says how many. The number goes down as they are asked for
-  while there is room again. The cure is a build, and a start with it.
+  slower, and nobody gets another key. The log of a start and `/readyz` warn when there was no memory for
+  somebody. `artio_keyring_index_people{where="database"}` says how many are asked for there, for want of
+  memory or because they were linked. The number goes down as they are asked for while there is room
+  again. The cure is a build, and a start with it.
 - **Whoever was erased, or linked since the build,** needs no memory at a start: their record in the file is
   zeroed and the database answers. Erased people are remembered while there is room, at some 125 bytes each,
   as that saves a query. Two kinds always are: those of the last ten minutes, and, where the daemon cannot
   write the file, whoever has a record in it. So let it write its file. What a daemon hears of while it
   runs, it remembers until its next start.
-- **Small machines:** with 128 MB for the daemon and 2.5 million people outside the file, it starts and serves. A
-  build needs more: 2.5 million people took between 256 and 512 MB.
+- **How little memory a daemon can do with:** the index file is locked in memory too, so allow its size, some 100 MB for
+  each million people, and 150 MB more. Without a file 128 MB are enough for a start, whoever is asked of
+  the database. A build needs more: 2.5 million people took between 256 and 512 MB.
 - **Build it each night, after the clean-up has ended:** `-build-index -when-it-pays -index <file>` on each host with
-  the primary's DSN. It builds when a tenth of the people are not in the file, and otherwise ends at
+  the primary's DSN. It builds when a tenth of the people are not in the file or a tenth of its records are
+  empty, after erasures and links, and otherwise ends at
   once, also while a clean-up is at work. A daemon that runs keeps the file it has until its next start.
 - **KEK rotation:** `artio-keyring rotation` shows what is under each version of each KEK, and
   `artio-keyring rotate -from N -authorization approved.json` moves the subjects' keys off the
