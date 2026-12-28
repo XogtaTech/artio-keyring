@@ -74,6 +74,9 @@ func (s *Store) BuildIndexWhenItPays(ctx context.Context, path string) (built in
 	return built, paid, why, err
 }
 
+// enterTries is how often a build looks for a standby in sync, a second apart, before it refuses a new file.
+const enterTries = 15
+
 // buildIndex asks whether it is still to, once it is the only one that builds.
 func (s *Store) buildIndex(ctx context.Context, path string, still func() error) (built int, err error) {
 	// The file has everybody's wrapped key, and a standby has no way to write down that it
@@ -120,9 +123,19 @@ func (s *Store) buildIndex(ctx context.Context, path string, still func() error)
 	if err := sweepIndex(ctx, path, nil, nil); err != nil {
 		return 0, err
 	}
-	if known, err := s.enterIndex(ctx, name, path); err != nil {
-		return 0, err
-	} else if !known {
+	// A standby that has just connected takes a moment until it counts.
+	known := false
+	for try := 1; !known; try++ {
+		if known, err = s.enterIndex(ctx, name, path); err != nil {
+			return 0, err
+		} else if known || try == enterTries {
+			break
+		}
+		if err := pause(ctx); err != nil {
+			return 0, err
+		}
+	}
+	if !known {
 		return 0, fmt.Errorf("%w. The index file %s is a new one, and the vault writes that down before it makes it. Try again when the standby is there", ErrReplicationNotEnforced, path)
 	}
 
