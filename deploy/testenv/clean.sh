@@ -364,6 +364,7 @@ case_readers() {
   local rc n=286000; people $n $((n + 4)); level
   remember subject "$(some $n)"; reads_there 3s off; erase $n; q "DELETE FROM clean_pass"; cleans "the replay goes before the reader"; rounds; clear_of "the replay goes before the reader"; gone "the replay goes before the reader"; read_out
   n=$((n + 1)); remember subject "$(some $n)"; reads_there -1 off; erase $n; q "DELETE FROM clean_pass"; without "long wait"; rc=0; begin; until [ -n "$(why)" ] || ! kill -0 "$HERE" 2>/dev/null; do sleep 0.2; done; echo "   the reader goes before the replay: $(why | cut -c1-230)"
+  why | grep -q max_standby_streaming_delay || die "it does not say that somebody reads there: $(why)"
   read_out; ended || rc=$?; [ $rc = 3 ] || die "exit $rc"; waits $n; without ""; cleans "without the reader"; clear_of "without the reader"; gone "without the reader"
   n=$((n + 1)); remember subject "$(some $n)"; reads_there 3s on; erase $n; q "DELETE FROM clean_pass"; rc=0; clean -wait-readers 5s || rc=$?; echo "   and the primary keeps the rows for them: exit $rc, $(why | cut -c1-230)"; [ $rc = 3 ] || die "the row should be there"; waits $n
   read_out; there "ALTER SYSTEM RESET max_standby_streaming_delay"; there "ALTER SYSTEM RESET hot_standby_feedback"; there "SELECT pg_reload_conf()" >/dev/null; sleep 2; cleans "without them"; clear_of "without them"; gone "without them"; }

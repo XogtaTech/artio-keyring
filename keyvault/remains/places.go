@@ -131,11 +131,14 @@ func (r *run) stillThere(ctx context.Context) error {
 // atWork is that the program on the standby's host is connected, to answer. It stays so from
 // its beginning to its end, so there is no waiting for one that has gone.
 func (r *run) atWork(ctx context.Context) error {
-	var there bool
-	if err := r.super.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_replication_slots s ON s.slot_name = $2
+	var there, behind bool
+	if err := r.super.QueryRow(ctx, `SELECT coalesce((SELECT p.replay_lsn < p.flush_lsn FROM pg_stat_replication p JOIN pg_replication_slots s ON s.active_pid = p.pid AND s.slot_name = $2), false), EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_replication_slots s ON s.slot_name = $2
 		  JOIN pg_stat_replication p ON p.pid = s.active_pid
-		 WHERE a.application_name = $1 AND a.client_addr IS NOT DISTINCT FROM p.client_addr)`, answering, r.standby).Scan(&there); err != nil {
+		 WHERE a.application_name = $1 AND a.client_addr IS NOT DISTINCT FROM p.client_addr)`, answering, r.standby).Scan(&behind, &there); err != nil {
 		return err
+	}
+	if !there && behind { // it ends when its answer does not come back with the log
+		return pending("artio-keyringd clean is not at work on the host of the standby, and that one has log which it does not replay. Somebody who reads there can keep it from that, and then clean gives up there (pg_stat_activity on that host, max_standby_streaming_delay)")
 	}
 	if !there {
 		return pending("artio-keyringd clean is not at work on the host of the standby, which has to look for itself")
