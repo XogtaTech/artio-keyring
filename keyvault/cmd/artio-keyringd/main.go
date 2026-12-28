@@ -295,7 +295,7 @@ func main() {
 		if *indexPath == "" {
 			fatalf("-delete-index needs -index to say which")
 		}
-		name, err := pgstore.DeleteIndex(context.Background(), *indexPath)
+		name, err := pgstore.DeleteIndex(context.Background(), *indexPath, remains.HostNotes(*indexNotes))
 		if err != nil {
 			fatalf("the index file is not deleted: %v", err)
 		}
@@ -551,6 +551,7 @@ func main() {
 		if *indexPath == "" {
 			fatalf("-build-index needs -index to say where to write it")
 		}
+		store.UseIndexNotes(remains.HostNotes(*indexNotes))
 		started := time.Now()
 		var n int
 		var why string

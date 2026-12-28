@@ -406,11 +406,13 @@ Operational flags worth knowing:
   the file deleted, say so on the primary's host: `clean -owner-dsn-file ... -forget server:<name> -by <who>`, or `-forget index:<name>`; `why` has
   the names. The evidence says that it relied on that, and on whom.
   **An index file that the vault does not know of,** copied to where it is or from an image of a host: its daemon makes it
-  known at its start. While no standby is in sync it cannot, and leaves a note on its host, for which whoever installs the
-  host makes `/var/lib/artio-keyring-notes` (`-index-notes` for both): root's, with `daemon` in it, which is the daemon's
-  account's, and `clean`, which is Postgres's, all of mode 0755. `clean` gives no evidence while there is such a note.
+  known at its start. While no standby is in sync it cannot, nor when it serves a standby, and leaves a note on its host,
+  for which whoever installs the host makes `/var/lib/artio-keyring-notes` (`-index-notes` for both): root's, with
+  `daemon` in it, which is the daemon's account's, and `clean`, which is Postgres's, all of mode 0755. `clean` gives no
+  evidence while there is such a note and its daemon does not answer. `-delete-index` takes the note away with the file.
   Without that place, or with the database on another host, the daemon removes such a file and reads everything from the
-  database. **A file that no daemon has opened yet is known to nobody.**
+  database. **A file that no daemon has opened yet is known to nobody.** Nor does `clean` see
+  one on a disk that is not mounted: it looks as if it were gone, so mount the disk before the next run, or start its daemon.
   **When a host is cloned or put back from an image,** before anything of Artio runs on it: give it another name than the
   first one, and run `artio-keyringd -index <file> -delete-index` there and remove `<file>.name`. Then start its daemon, and
   build its index with `-build-index`. Two hosts with one name and the index file at one path are told apart only while both

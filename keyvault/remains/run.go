@@ -453,7 +453,7 @@ func (r *run) indexes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := r.notes(ctx); err != nil { // the standby's host has looked for itself
+	if here.Noted, err = r.notes(ctx, here.Clean); err != nil { // the standby's host has looked for itself
 		return err
 	}
 	clean, not := append([]string{}, append(here.Clean, there.Clean...)...), append(here.Not, there.Not...)
@@ -461,6 +461,29 @@ func (r *run) indexes(ctx context.Context) error {
 		if err := r.seen(ctx, "index", n, ""); err != nil {
 			return err
 		}
+	}
+	for _, side := range []Indexes{here, there.Indexes} { // with its place, and so the note is needed no more
+		for _, n := range side.Noted {
+			if !slices.Contains(side.Clean, n.Name) {
+				return pending("a side answered for an index file that did not answer it: %s", n.about())
+			}
+			// What the vault knows already is not for a note to change: another daemon would lose its file's name with that.
+			about, err := Where(ctx, r.db, "index", n.Name)
+			if err != nil {
+				return err
+			}
+			if about != "" && about != n.about() {
+				return pending("a note on a host is of an index file with a name that the vault knows from another place: %s, and in the vault %s. One is a copy with the other's name: "+
+					"delete that one there with artio-keyringd -index <file> -delete-index, remove <file>.name, and build it anew", n.about(), about)
+			}
+			if err := r.seen(ctx, "index", n.Name, n.about()); err != nil {
+				return err
+			}
+		}
+	}
+	if apart := append(here.Apart, there.Apart...); len(apart) > 0 {
+		return pending("two daemons answer for one index file from different addresses: %s. If they are on one host and share the file, let both reach the database in the same way, over the socket or at one address. "+
+			"If they are on two hosts, one is a copy with the other's name: delete that one there with artio-keyringd -index <file> -delete-index, remove <file>.name, and build it anew", some(apart))
 	}
 	// One of the same name on another side may say otherwise.
 	clean = slices.DeleteFunc(clean, func(n string) bool { return slices.Contains(not, n) })
@@ -573,6 +596,10 @@ func (r *run) evidence(ctx context.Context) error {
 		return err
 	}
 	if err := r.alone(ctx); err != nil {
+		return err
+	}
+	// Once more: a daemon can have come with a file of its own since this was asked.
+	if err := r.indexes(ctx); err != nil {
 		return err
 	}
 	var notes, gone int64

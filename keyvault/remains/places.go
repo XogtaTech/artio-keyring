@@ -185,6 +185,10 @@ func Seen(ctx context.Context, db interface {
 type Indexes struct {
 	Clean []string `json:"clean,omitempty"`
 	Not   []string `json:"not,omitempty"`
+	// Apart is the names that daemons with more than one address answer to.
+	Apart []string `json:"apart,omitempty"`
+	// Noted is what a note on that side's host is of, and is clean.
+	Noted []Note `json:"noted,omitempty"`
 }
 
 // The daemon's side of this is in pgstore, as a daemon that serves a standby can write nothing
@@ -210,9 +214,11 @@ func (s *side) indexFiles(ctx context.Context, run int64) (x Indexes, err error)
 			                  EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.granted AND l.classid::bigint = $2 AND l.objid::bigint = $3 AND l.objsubid = 2) AS clean
 			             FROM pg_stat_activity a WHERE a.datname = current_database() AND starts_with(a.application_name, $1)
 			              AND has_table_privilege(a.usesysid, $4, 'SELECT')),
-			     n AS (SELECT name, bool_and(clean) AND count(DISTINCT addr) = 1 AS clean FROM k GROUP BY name)
-			SELECT coalesce(array_agg(name) FILTER (WHERE clean), '{}'), coalesce(array_agg(name) FILTER (WHERE NOT clean), '{}') FROM n`,
-			IndexKeeper, int64(IndexCleanLock), run, s.table("subject")).Scan(&x.Clean, &x.Not); err != nil {
+			     n AS (SELECT name, bool_and(clean) AND count(DISTINCT addr) = 1 AS clean, count(DISTINCT addr) > 1 AS apart,
+			                  string_agg(DISTINCT coalesce(nullif(addr, ''), 'the socket'), ' and ') AS addrs FROM k GROUP BY name)
+			SELECT coalesce(array_agg(name) FILTER (WHERE clean), '{}'), coalesce(array_agg(name) FILTER (WHERE NOT clean), '{}'),
+			       coalesce(array_agg(format('%s (%s)', name, addrs)) FILTER (WHERE apart), '{}') FROM n`,
+			IndexKeeper, int64(IndexCleanLock), run, s.table("subject")).Scan(&x.Clean, &x.Not, &x.Apart); err != nil {
 			return x, fmt.Errorf("remains: asking the daemons about their index files: %w", err)
 		}
 		if len(x.Not) == 0 || i == 120 {

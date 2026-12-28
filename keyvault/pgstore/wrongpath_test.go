@@ -36,7 +36,7 @@ func TestAFileThatIsNoIndexStays(t *testing.T) {
 	commands := map[string]func(path string) error{
 		"-build-index":               func(p string) error { _, err := s.BuildIndex(ctx, p); return err },
 		"-build-index -when-it-pays": func(p string) error { _, _, _, err := s.BuildIndexWhenItPays(ctx, p); return err },
-		"-delete-index":              func(p string) error { _, err := DeleteIndex(ctx, p); return err },
+		"-delete-index":              func(p string) error { _, err := DeleteIndex(ctx, p, ""); return err },
 	}
 	for name, run := range commands {
 		for what, has := range map[string][]byte{
@@ -96,7 +96,7 @@ func TestAFileBesideTheIndexStays(t *testing.T) {
 	const ours = ".old-1766900000000000001"
 	commands := map[string]func(path string) error{
 		"-build-index":  func(p string) error { _, err := s.BuildIndex(ctx, p); return err },
-		"-delete-index": func(p string) error { _, err := DeleteIndex(ctx, p); return err },
+		"-delete-index": func(p string) error { _, err := DeleteIndex(ctx, p, ""); return err },
 		"the start of a daemon": func(p string) error { // it goes on to serve, and says in its log what it could not do
 			short, done := context.WithTimeout(ctx, 500*time.Millisecond)
 			defer done()
@@ -136,7 +136,7 @@ func TestARemovalThatWasCutOffIsFinished(t *testing.T) {
 			t.Fatal(err)
 		}
 		zeros := zeroed(t)
-		if _, err := DeleteIndex(ctx, path); err != nil {
+		if _, err := DeleteIndex(ctx, path, ""); err != nil {
 			t.Errorf("%s: %v", beside, err)
 		}
 		if _, err := os.Lstat(path + beside); !os.IsNotExist(err) || !zeros(path+beside) {
@@ -148,7 +148,7 @@ func TestARemovalThatWasCutOffIsFinished(t *testing.T) {
 	if err := os.WriteFile(path, half, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DeleteIndex(ctx, path); err == nil || !strings.Contains(err.Error(), "shred") {
+	if _, err := DeleteIndex(ctx, path, ""); err == nil || !strings.Contains(err.Error(), "shred") {
 		t.Errorf("a file that begins with zeros: %v", err)
 	}
 }

@@ -55,8 +55,9 @@ docker run --rm --network "$NET" -e PGPASSWORD=dev -v "$VOLUME":/data "$IMAGE" \
 docker run --rm -v "$VOLUME":/d "$IMAGE" \
   sh -c 'chown -R postgres:postgres /d && chmod 0700 /d'
 
+# A daemon of its own can run beside it, which locks its memory.
 say "standby on :$PORT_STANDBY"
-docker run -d --name "$STANDBY" --network "$NET" --user postgres -e PGDATA=/var/lib/postgresql/data \
+docker run -d --name "$STANDBY" --network "$NET" --user postgres --ulimit memlock=-1 -e PGDATA=/var/lib/postgresql/data \
   -v "$VOLUME":/var/lib/postgresql/data -p "127.0.0.1:$PORT_STANDBY":5432 "$IMAGE" >/dev/null
 printf "waiting for standby"
 for _ in $(seq 1 60); do

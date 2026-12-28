@@ -128,9 +128,21 @@ func (s *Store) buildIndex(ctx context.Context, path string, still func() error)
 		return 0, err
 	}
 	// A standby that has just connected takes a moment until it counts.
-	known := false
+	host, abs := whereIs(path)
+	known, err := remains.Known(ctx, s.pool, "index", name, abs+" on "+host)
+	if err != nil {
+		return 0, err
+	}
+	if known {
+		if err := s.noteUnlessKept(ctx, name, path); err != nil {
+			return 0, err
+		}
+	}
 	for try := 1; !known; try++ {
-		if known, err = s.enterIndex(ctx, name, path); err != nil {
+		if known, err = s.enterIndex(ctx, name, path); err == nil && known {
+			known, err = s.standbyHas(ctx) // or the vault could forget it again, in a failover
+		}
+		if err != nil {
 			return 0, err
 		} else if known || try == enterTries {
 			break

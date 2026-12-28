@@ -2,7 +2,6 @@ package remains
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -58,7 +58,7 @@ func own(dir string) error {
 		return err
 	}
 	st, ok := at.Sys().(*syscall.Stat_t)
-	if !ok || !at.IsDir() || int(st.Uid) != os.Geteuid() || at.Mode().Perm()&0o022 != 0 {
+	if !ok || !at.IsDir() || int(st.Uid) != os.Geteuid() && os.Geteuid() != 0 || at.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("%s has to be a directory of the account that this runs as, in which nobody else can write", dir)
 	}
 	return nil
@@ -78,7 +78,14 @@ func put(dir, name string, what any) error {
 		return err
 	}
 	defer func() { _ = os.Remove(f.Name()) }()
-	_, err = f.Write(append(b, '\n'))
+	if at, e := os.Lstat(dir); e == nil && os.Geteuid() == 0 { // the note is that account's, who takes it away
+		if st, ok := at.Sys().(*syscall.Stat_t); ok {
+			err = f.Chown(int(st.Uid), int(st.Gid))
+		}
+	}
+	if err == nil {
+		_, err = f.Write(append(b, '\n'))
+	}
 	if err = errors.Join(err, f.Chmod(0o644), f.Sync(), f.Close()); err != nil { // #nosec G302 -- the other account reads it, and it has no secret
 		return err
 	}
@@ -144,16 +151,74 @@ func (h HostNotes) Signed(system string) bool {
 	return h.get(h.cleans(), "sign", &s) == nil && s.System != "" && s.System == system
 }
 
-// Write is the daemon's, before it uses the file. Drop takes the note away, once the vault knows of the file.
-func (h HostNotes) Write(n Note) error { return put(h.daemons(), n.Name+".json", n) }
+// Write is the daemon's, before it uses the file, or root's, who builds one for it. Drop takes away whatever note there is of a
+// file: once the vault knows of it, or once it is removed. clean cannot always see for itself that it is gone, as the file's
+// directory can be closed to it. DropIfGone is for one that is not there: only its own name beside where it was, the one in
+// the note, says that this is the place, and not what is there while a disk is not mounted.
+func (h HostNotes) Write(n Note) error {
+	if !isName(n.Name) {
+		return fmt.Errorf("remains: %q is no name of an index file", n.Name)
+	}
+	return put(h.daemons(), n.Name+".json", n)
+}
 
-func (h HostNotes) Drop(name string) error {
-	if err := os.Remove(filepath.Join(h.daemons(), name+".json")); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
+func (h HostNotes) Drop(file string) error { return h.drop(file, "") }
+
+func (h HostNotes) DropIfGone(file string) error {
+	name, err := NameThere(file + ".name")
+	if err != nil || name == "" {
 		return err
 	}
+	return h.drop(file, name)
+}
+
+func (h HostNotes) drop(file, name string) error {
+	of, err := h.of(file)
+	if name != "" {
+		of = slices.DeleteFunc(of, func(n string) bool { return n != name+".json" })
+	}
+	if err != nil || len(of) == 0 {
+		return err
+	}
+	for _, name := range of {
+		if err := os.Remove(filepath.Join(h.daemons(), name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
 	return syncDir(h.daemons())
+}
+
+// Where is the notes of a file, by their paths, for whoever has to take them away by hand.
+func (h HostNotes) Where(file string) string {
+	of, _ := h.of(file)
+	for i, name := range of {
+		of[i] = filepath.Join(h.daemons(), name)
+	}
+	return strings.Join(of, " ")
+}
+
+// Has is whether there is a note of a file, or that cannot be seen.
+func (h HostNotes) Has(file string) bool {
+	of, err := h.of(file)
+	return err != nil || len(of) > 0
+}
+
+// of is the notes of a file, by their own names. The empty place has none.
+func (h HostNotes) of(file string) (names []string, err error) {
+	if h == "" {
+		return nil, nil
+	}
+	all, err := os.ReadDir(h.daemons())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	for _, e := range all {
+		var n Note
+		if h.get(h.daemons(), e.Name(), &n) == nil && n.File == file {
+			names = append(names, e.Name())
+		}
+	}
+	return names, err
 }
 
 // plain leaves of what another account wrote only what can be shown.
@@ -164,9 +229,9 @@ func plain(r rune) rune {
 	return r
 }
 
-// unknown is the index files on this host that a note is of and that the vault does not know of. An error is that it cannot
-// be said that there are none.
-func (s *side) unknown(ctx context.Context) (files []string, err error) {
+// unknown is the notes on this host of index files that the vault does not know of. An error is that it cannot be said that
+// there are none.
+func (s *side) unknown(ctx context.Context) (files []Note, err error) {
 	if _, err := os.Lstat(string(s.Notes)); errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -186,7 +251,7 @@ func (s *side) unknown(ctx context.Context) (files []string, err error) {
 		if err := s.Notes.get(s.Notes.daemons(), e.Name(), &n); err != nil {
 			return nil, err
 		}
-		if raw, err := hex.DecodeString(n.Name); err != nil || len(raw) != 8 || n.Name+".json" != e.Name() || !filepath.IsAbs(n.File) {
+		if !isName(n.Name) || n.Name+".json" != e.Name() || !filepath.IsAbs(n.File) {
 			return nil, fmt.Errorf("%s is no note of a daemon's", filepath.Join(s.Notes.daemons(), e.Name()))
 		}
 		if n.Vault != vault {
@@ -198,22 +263,35 @@ func (s *side) unknown(ctx context.Context) (files []string, err error) {
 		if known, err := Known(ctx, s.db, "index", n.Name, n.File+" on "+n.Host); err != nil {
 			return nil, err
 		} else if !known {
-			files = append(files, fmt.Sprintf("%s on this host, since %s", strings.Map(plain, n.File), n.Since.UTC().Format(time.DateTime)))
+			files = append(files, n)
 		}
 	}
 	return files, nil
 }
 
-// notes is unknown, as something to say.
-func (s *side) notes(ctx context.Context) error {
-	files, err := s.unknown(ctx)
+// about is the place in a note, as pgstore writes it down for a file that it can tell the vault of.
+func (n Note) about() string { return strings.Map(plain, n.File+" on "+n.Host) }
+
+// notes is what this host's notes say. A file whose daemon has just said in this run that it is clean is no reason to wait. The
+// vault does not know of it all the same, as a daemon that serves a standby can never tell it: so it is answered, for the
+// primary to write down.
+func (s *side) notes(ctx context.Context, clean []string) (answered []Note, err error) {
+	all, err := s.unknown(ctx)
+	var files []string
+	for _, n := range all {
+		if slices.Contains(clean, n.Name) {
+			answered = append(answered, n)
+		} else {
+			files = append(files, fmt.Sprintf("%s on this host, since %s", strings.Map(plain, n.File), n.Since.UTC().Format(time.DateTime)))
+		}
+	}
 	err = errors.Join(s.unsigned, err)
 	switch {
 	case err != nil:
-		return pending("the place where a daemon notes an index file that the vault does not know of cannot be read as it should be, %s: %v", s.Notes, err)
+		return nil, pending("the place where a daemon notes an index file that the vault does not know of cannot be read as it should be, %s: %v", s.Notes, err)
 	case len(files) > 0:
-		return pending("a daemon has used an index file that the vault does not know of, and that can still have an erased key: %s. It is made known when that daemon runs with a standby in sync: start it. "+
+		return nil, pending("a daemon has used an index file that the vault does not know of, and that can still have an erased key: %s. Start that daemon: the next run asks it, and the vault knows of the file from then on. "+
 			"If it is not to run any more: artio-keyringd -index <file> -delete-index", some(files))
 	}
-	return nil
+	return answered, nil
 }

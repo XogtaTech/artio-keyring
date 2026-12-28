@@ -71,3 +71,35 @@ func TestNothingThereIsTrusted(t *testing.T) {
 		t.Error("a note was written where anybody can change it")
 	}
 }
+
+// The name is from a file in the daemon's directory, and a build can run as root.
+func TestANameLeadsNowhereElse(t *testing.T) {
+	h := notesPlace(t)
+	for _, name := range []string{"../../elsewhere1", "../clean/sign000", "0011223344556 6a", "00112233445566AA", "00112233445566a", ""} {
+		file := filepath.Join(t.TempDir(), "resolve.idx.name")
+		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(name+" "+inode(at)+"\n"), 0o600); err != nil { // the same file, as its number says
+			t.Fatal(err)
+		}
+		if got, err := NameThere(file); err != nil || got != "" {
+			t.Errorf("%q was taken for a name: %q, %v", name, got, err)
+		}
+		if got, err := OwnName(file); err != nil || !isName(got) {
+			t.Errorf("in the place of %q: %q, %v", name, got, err)
+		}
+		if err := h.Write(Note{Name: name, Since: time.Now()}); err == nil {
+			t.Errorf("a note by the name %q", name)
+		}
+	}
+	for _, d := range []string{h.daemons(), h.cleans(), filepath.Dir(string(h))} {
+		if all, err := os.ReadDir(d); err != nil || len(all) > 1 || len(all) == 1 && all[0].Name() != filepath.Base(string(h)) {
+			t.Errorf("in %s: %v, %v", d, all, err)
+		}
+	}
+}

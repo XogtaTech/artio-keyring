@@ -13,11 +13,11 @@ cd "$(dirname "$0")/../.."
 PRIMARY=${PRIMARY:-artio-keyring-pg-primary} STANDBY=${STANDBY:-artio-keyring-pg-standby} PORT=${PORT:-5456} API=${API:-18093}
 NET=${NET:-artio-keyring-dr} IMAGE=${IMAGE:-postgres:17-alpine} OTHER=${OTHER:-${PRIMARY%-primary}-other} PORT_STANDBY=${PORT_STANDBY:-5457}
 DATA=/var/lib/postgresql/data CONF=/run/artio-keyring-clean/postgresql.conf
-ALL="hold simple purge load linked late second slots pinned index early rolledback forged alone locked pending cuts unnoted noted renamed mixed beside kek answers hostile failover restored"
+ALL="hold simple purge load linked late second slots pinned index early rolledback forged alone locked pending cuts unnoted noted onstandby renamed mixed beside kek answers hostile failover restored"
 # Those that change the pair for the ones after them, failover and restored, come last.
 GROUPS_OF_CASES="rows: hold simple purge load linked pinned early rolledback unnoted
 log: late second slots cuts beside
-index: index noted renamed mixed
+index: index noted onstandby renamed mixed
 servers: forged alone locked pending kek answers hostile failover restored"
 # Every case that is written here is in one group and in the whole, once. Or CI would leave it out, and nobody would see that.
 sorted() { tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort; }
@@ -465,7 +465,39 @@ case_noted() {
   docker exec -u root "$PRIMARY" chmod 777 $P/clean; pends "a place where anybody writes" "cannot be read as it should be"; docker exec -u root "$PRIMARY" chmod 755 $P/clean
   # Known now, or gone: then it is no reason any more.
   note "$PRIMARY" 00112233445566ac; docker exec -u root "$PRIMARY" rm /tmp/idx/a.idx; cleans "the file is gone"; gone "the file is gone"
+  # In a directory that is closed to clean, as the installer makes it, clean cannot see that. The one that deletes the file takes the note away.
+  erase 463; for c in "$PRIMARY" "$STANDBY"; do docker exec -u root "$c" sh -c "mkdir -p /srv/closed && : >/srv/closed/a.idx && chown -R nobody /srv/closed $P/daemon && chmod 700 /srv/closed"
+    docker exec -u root "$c" sh -c "echo '{\"name\":\"00112233445566ad\",\"file\":\"/srv/closed/a.idx\",\"host\":\"h\",\"vault\":\"$vault\",\"since\":\"2026-01-02T03:04:05Z\"}' >$P/daemon/00112233445566ad.json"
+    pends "a closed directory on ${c##*-}" "index file that the vault does not know of.*/srv/closed/a.idx.*-delete-index"; waits 463
+    docker exec -u nobody "$c" keyring-clean -index /srv/closed/a.idx -index-notes $P -delete-index >"$W/b.log" 2>&1 || die "deleting it: $(tail -n 1 "$W/b.log")"
+    docker exec "$c" test ! -e $P/daemon/00112233445566ad.json || die "the note is still there"; done
+  cleans "once it is deleted"; gone "once it is deleted"
   for c in "$PRIMARY" "$STANDBY"; do docker exec -u root "$c" rm -r $P; done; }
+
+# A daemon that serves a standby can never tell the vault of its file. It says that the file is clean, and the primary writes the rest down.
+case_onstandby() {
+  say "a daemon that serves a standby, with an index file that the vault does not know of"
+  local P=/var/lib/artio-keyring-notes S=/srv/reads f; mkdir -p "$W/ro/s"
+  "$W/artio-keyringd" -dev-allow-unprotected-memory -kek-version $KEK_VERSION -index "$W/ro/a.idx" -build-index >"$W/b.log" 2>&1 || die "$(tail -n 1 "$W/b.log")"; forget "$(place index ro/a.idx)"
+  cp "$W/ro/a.idx" "$W/kek" "$W/token" "$W/capability" "$W/ro/s/"; echo "postgres://$VAULT:vault@127.0.0.1:5432/$DB?sslmode=disable&pool_max_conns=4" >"$W/ro/s/dsn"
+  docker exec -u root "$STANDBY" sh -c "mkdir -p $P/clean $P/daemon && chown postgres $P/clean && chown nobody $P/daemon && chmod 755 $P $P/clean $P/daemon"; erase 464; cleans "so that clean has been there"
+  docker cp -q "$W/ro/s" "$STANDBY:$S"; docker cp -q "$W/clean" "$STANDBY:/usr/local/bin/reads"; docker exec -u root "$STANDBY" sh -c "chown -R nobody $S && chmod 755 /usr/local/bin/reads && chmod 700 $S && chmod 600 $S/*"
+  reads() { docker exec -d -u nobody -e ARTIO_KEYRING_DSN_FILE=$S/dsn -e ARTIO_KEYRING_KEK_FILE=$S/kek -e ARTIO_KEYRING_API_TOKEN_FILE=$S/token -e ARTIO_KEYRING_RESTRICTED_CAPABILITY_FILE=$S/capability "$STANDBY" \
+      sh -c "exec /usr/local/bin/reads -addr 127.0.0.1:18200 -dev-allow-plaintext -dev-allow-unprotected-memory -kek-version $KEK_VERSION -index $S/a.idx -index-notes $P >$S/log 2>&1"
+    for _ in $(seq 80); do docker exec "$STANDBY" wget -qO- http://127.0.0.1:18200/readyz >/dev/null 2>&1 && return; sleep 0.5; done; die "the daemon on the standby: $(docker exec -u root "$STANDBY" cat $S/log)"; }
+  noted() { docker exec "$STANDBY" sh -c "ls $P/daemon"; }; inside() { docker exec -u root "$STANDBY" looks "$S" /tmp/keys; }
+  reads; f=$(noted); [ -n "$f" ] || die "no note: $(docker exec -u root "$STANDBY" tail -n 3 $S/log)"; docker exec -u root "$STANDBY" pkill reads; sleep 1
+  remember subject "$(some 465)"; docker cp -q "$W/keys" "$STANDBY:/tmp/keys"; [ "$(inside)" != "$NONE" ] || die "the key is not in the file: this shows nothing"
+  erase 465; pends "that daemon is away" "index file that the vault does not know of.*$S/a.idx"; waits 465
+  reads; cleans "it is back"; gone "it is back"; [ "$(inside)" = "$NONE" ] || die "the key is in the file of the daemon on the standby: $(inside)"
+  q "SELECT about FROM clean_place WHERE kind = 'index' AND name = '${f%.json}'" | grep -q "^$S/a.idx on " || die "the vault does not know where the file is: $(q "SELECT name, about FROM clean_place WHERE kind = 'index'")"
+  for _ in $(seq 20); do [ -z "$(noted)" ] && break; sleep 0.5; done; [ -z "$(noted)" ] || die "the note is still there"
+  # With the name of that one a note cannot tell the vault another place.
+  docker exec -u root "$STANDBY" sh -c "touch /tmp/other.idx; echo '{\"name\":\"${f%.json}\",\"file\":\"/tmp/other.idx\",\"host\":\"h\",\"vault\":\"$(q "SELECT vault_id FROM vault_state")\",\"since\":\"2026-01-02T03:04:05Z\"}' >$P/daemon/$f"
+  erase 467; pends "a note with the name of another file" "/tmp/other.idx on h, and in the vault $S/a.idx on "; waits 467; docker exec -u root "$STANDBY" rm $P/daemon/$f; cleans "without that note"
+  docker exec -u root "$STANDBY" pkill reads; sleep 1; erase 466; pends "away again, and known" "index file of a daemon can still.*$S/a.idx"; waits 466
+  docker exec -u nobody "$STANDBY" reads -index $S/a.idx -index-notes $P -delete-index >"$W/b.log" 2>&1 || die "$(tail -n 1 "$W/b.log")"; forget "index:${f%.json}"; cleans "deleted"; gone "deleted"
+  docker exec -u root "$STANDBY" sh -c "rm -r $P $S /usr/local/bin/reads /tmp/keys"; rm -r "$W/ro"; }
 
 # The daemon's host gets another name. Its file is another one then, and somebody has to say that the old one is no more.
 case_renamed() {

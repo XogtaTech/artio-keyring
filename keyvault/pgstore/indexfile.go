@@ -70,19 +70,25 @@ func (s *Store) keepIndexClean(ctx context.Context, log *slog.Logger, path strin
 	// that serves a standby cannot write, and is known from such a run. One without a standby
 	// waits for it with that.
 	known, said := s.Role() == RoleReadOnly, false
+	_, abs := whereIs(path)
 	var done int64
 	for {
 		if !known {
 			if known, err = s.enterIndex(ctx, name, path); err != nil {
 				return err
 			}
-			if known { // and so no note is needed any more
-				if err := s.index.notes.Drop(name); err != nil {
-					log.Warn("the note of the index file could not be taken away; it counts for nothing any more", "error", err)
-				}
-			} else if !said {
+			if !known && !said {
 				log.Warn("no standby is in sync, so nothing is written that nobody asked for: that there is this index file is written down once one is", "file", path)
 				said = true
+			}
+		}
+		if known && s.index.notes.Has(abs) {
+			if needed, err := s.noteNeeded(ctx, name, path); err != nil {
+				return err
+			} else if !needed {
+				if err := s.index.notes.Drop(abs); err != nil {
+					log.Warn("the note of the index file could not be taken away; it counts for nothing any more", "error", err)
+				}
 			}
 		}
 		// The run at work, once it asks for this and nobody is building a file: one that is
@@ -422,10 +428,20 @@ func OldIndexFiles(path string) int {
 }
 
 // DeleteIndex overwrites and removes an index file and everything beside it, and returns the name
-// under which an operator then says that it is no more.
-func DeleteIndex(ctx context.Context, path string) (name string, err error) {
+// under which an operator then says that it is no more. A note of it goes with it.
+func DeleteIndex(ctx context.Context, path string, notes remains.HostNotes) (name string, err error) {
 	if err := plainIndex(path); err != nil {
 		return "", err
+	}
+	_, abs := whereIs(path)
+	drop := notes.Drop
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		if at, err := remains.NameThere(path + ".name"); err != nil {
+			return "", err
+		} else if at == "" && notes.Has(abs) {
+			return "", fmt.Errorf("pgstore: there is no index file %s, and nothing beside it says that it was there: is its disk mounted? A note of it stays, for which artio-keyringd clean waits. Only if the file is gone for good, remove that by hand: %s", path, notes.Where(abs))
+		}
+		drop = notes.DropIfGone
 	}
 	name = indexName(path)
 	release, err := takeIndexDir(ctx, path)
@@ -439,7 +455,13 @@ func DeleteIndex(ctx context.Context, path string) (name string, err error) {
 	if OldIndexFiles(path) > 0 {
 		return "", shardidx.ErrInUse
 	}
-	return name, whose(path, path, shardidx.Remove(path))
+	if err := shardidx.Remove(path); err != nil {
+		return name, whose(path, path, err)
+	}
+	if err := drop(abs); err != nil {
+		return name, fmt.Errorf("pgstore: the index file %s is gone, and the note of it in %s is not, for which artio-keyringd clean waits. Run this again as the daemon's account: %w", path, notes, err)
+	}
+	return name, nil
 }
 
 // indexName is an index file's own name, which is kept beside it: hosts and containers change
@@ -499,25 +521,22 @@ func (s *Store) KnowIndex(ctx context.Context, path string, notes remains.HostNo
 	if err := plainIndex(path); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
-		return nil // whoever builds one tells the vault first
+	host, abs := whereIs(path)
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) { // whoever builds one tells the vault first
+		if err := notes.DropIfGone(abs); err != nil || notes.Has(abs) {
+			log.Warn("there is no index file, and a note of it stays, for which artio-keyringd clean waits. Is its disk mounted? Only if the file is gone for good, remove the note by hand", "file", abs, "note", notes.Where(abs), "error", err)
+		}
+		return nil
 	}
 	name, err := s.nameOf(ctx, path, log)
 	if err != nil {
 		return err
 	}
-	host, abs := whereIs(path)
 	for try := 1; ; try++ { // a row that was just written comes to a standby in a moment
-		known := false
-		if s.Role() == RoleReadOnly {
-			known, err = remains.Known(ctx, s.pool, "index", name, abs+" on "+host)
-		} else {
-			known, err = s.enterIndex(ctx, name, path)
-		}
-		if err != nil {
+		if known, err := remains.Known(ctx, s.pool, "index", name, abs+" on "+host); err != nil {
 			return err
 		} else if known {
-			return s.index.notes.Drop(name)
+			return s.noteUnlessKept(ctx, name, path) // it goes once it is not needed (keepIndexClean)
 		} else if try == knownTries || s.Role() != RoleReadOnly {
 			break
 		}
@@ -525,32 +544,119 @@ func (s *Store) KnowIndex(ctx context.Context, path string, notes remains.HostNo
 			return err
 		}
 	}
-	var system, vault string
-	var addr *netip.Addr
-	if err := s.pool.QueryRow(ctx, `SELECT (SELECT system_identifier::text FROM pg_control_system()), (SELECT vault_id::text FROM vault_state), inet_server_addr()`).Scan(&system, &vault, &addr); err != nil {
-		return fmt.Errorf("pgstore: which database this is: %w", err)
+	// The note comes first. Told alone the vault can forget it again: the row waits for no standby, and in a failover just then
+	// the new primary does not have it.
+	noted, why, vault, err := s.note(ctx, name, path)
+	if err != nil {
+		return err
 	}
-	why := "artio-keyringd clean has not read the place for the notes on this host, " + string(notes)
-	if !here(addr) {
-		why = "the database is on another host, and so is artio-keyringd clean"
-	} else if notes.Signed(system) {
-		if err = notes.Write(remains.Note{Name: name, File: abs, Host: host, Vault: vault, Since: time.Now().UTC()}); err == nil {
-			log.Warn("the vault does not know of this index file and cannot be told now. That it is here is noted on this host, and no run of artio-keyringd clean gives evidence before the vault knows of it", "file", abs)
-			return nil
+	if s.Role() != RoleReadOnly {
+		known, err := s.enterIndex(ctx, name, path)
+		for try := 1; err == nil && known && try <= knownTries; try++ {
+			var has bool
+			if has, err = s.standbyHas(ctx); err == nil && has {
+				return nil // and keepIndexClean sees to the note
+			} else if err == nil {
+				err = pause(ctx)
+			}
 		}
-		why = "the note could not be written: " + err.Error()
+		if err != nil {
+			return err
+		}
+	}
+	if noted {
+		log.Warn("the vault does not know of this index file and cannot be told now. That it is here is noted on this host, and no run of artio-keyringd clean gives evidence before that is settled", "file", abs)
+		return nil
 	}
 	if err := s.ofThisVault(path, vault); err != nil {
 		return err
 	}
 	short, done := context.WithTimeout(ctx, 30*time.Second)
 	defer done()
-	if _, err := DeleteIndex(short, path); err != nil {
+	if _, err := DeleteIndex(short, path, notes); err != nil {
 		return fmt.Errorf("pgstore: the vault does not know of the index file %s and cannot be told now, no note of it would be read (%s), and it could not be removed: %w", path, why, err)
 	}
 	log.Warn("the vault did not know of the index file and could not be told, and no note of it would be read. So it was removed, and everything is read from the database: "+
 		"-build-index makes a new one once a standby is in sync", "file", abs, "why", why)
 	return nil
+}
+
+// UseIndexNotes is where a build notes a file (KnowIndex has it too).
+func (s *Store) UseIndexNotes(notes remains.HostNotes) { s.index.notes = notes }
+
+// note writes one of the index file, if clean reads that here, or says why not.
+func (s *Store) note(ctx context.Context, name, path string) (noted bool, why, vault string, err error) {
+	var system string
+	var addr *netip.Addr
+	if err := s.pool.QueryRow(ctx, `SELECT (SELECT system_identifier::text FROM pg_control_system()), (SELECT vault_id::text FROM vault_state), inet_server_addr()`).Scan(&system, &vault, &addr); err != nil {
+		return false, "", "", fmt.Errorf("pgstore: which database this is: %w", err)
+	}
+	host, abs := whereIs(path)
+	if !here(addr) {
+		return false, "the database is on another host, and so is artio-keyringd clean", vault, nil
+	} else if !s.index.notes.Signed(system) {
+		return false, "artio-keyringd clean has not read the place for the notes on this host, " + string(s.index.notes), vault, nil
+	}
+	if err := s.index.notes.Write(remains.Note{Name: name, File: abs, Host: host, Vault: vault, Since: time.Now().UTC()}); err != nil {
+		return false, "the note could not be written: " + err.Error(), vault, nil
+	}
+	return true, "", vault, nil
+}
+
+// noteUnlessKept notes a file that the vault knows of, when no standby shows now that it has that row too: without it the vault
+// could forget the file in a failover. Where no note can be written it is as it was before there were any.
+func (s *Store) noteUnlessKept(ctx context.Context, name, path string) error {
+	if s.Role() == RoleReadOnly {
+		return nil // the row came from the primary
+	}
+	if has, err := s.standbyHas(ctx); err != nil || has {
+		return err
+	}
+	_, _, _, err := s.note(ctx, name, path)
+	return err
+}
+
+// noteNeeded is whether a note of the index file still has to stay: the vault knows of the file, and would after a failover too.
+func (s *Store) noteNeeded(ctx context.Context, name, path string) (bool, error) {
+	host, abs := whereIs(path)
+	if known, err := remains.Known(ctx, s.pool, "index", name, abs+" on "+host); err != nil || !known {
+		return true, err
+	}
+	if s.Role() == RoleReadOnly { // the row is from the primary, and here it is
+		return false, nil
+	}
+	has, err := s.standbyHas(ctx)
+	return !has, err
+}
+
+// standbyHas is whether a standby in sync has the log on its disk as far as it goes now. A vault that never had one has no
+// other server that could take over without it.
+func (s *Store) standbyHas(ctx context.Context) (bool, error) {
+	if may, err := s.writesByItself(ctx); err != nil || !may {
+		return false, err
+	}
+	if enforced, _, err := s.gateState(ctx); err != nil || !enforced {
+		return err == nil, err
+	}
+	if s.skipReplicationGate {
+		return true, nil
+	}
+	var at string
+	if err := s.pool.QueryRow(ctx, `SELECT pg_current_wal_flush_lsn()::text`).Scan(&at); err != nil {
+		return false, fmt.Errorf("pgstore: where the log is: %w", err)
+	}
+	for try := 0; try < 20; try++ {
+		var has bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_replication WHERE sync_state IN ('sync', 'quorum') AND flush_lsn >= $1::text::pg_lsn)`, at).Scan(&has); err != nil || has {
+			return has, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return false, nil
 }
 
 // nameOf is the index file's name (indexName). If the vault knows that name of another place, this is a copy that has the
