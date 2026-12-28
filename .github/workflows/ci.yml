@@ -47,6 +47,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+# A transfer of git's that stands still for a minute is ended, and actions/checkout then tries again, up to three times in all.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+
 jobs:
   # Which files changed: code=false only when every changed file is one the
   # old workflow-level paths filter left out (Markdown), or a workflow that

@@ -56,10 +56,14 @@ type side struct {
 	unsigned error               // why the place for the notes has no sign of this run
 	had      map[int64][]remnant // in the pages last asked about, from the first time on
 	hadOf    string              // which pages
+	looks    map[string]*looking // the second look's, by table
 }
 
 // Run does this host's part: it leads on the primary's, and answers on a standby's.
 func Run(ctx context.Context, log *slog.Logger, o Options) error {
+	if without != "" {
+		log.Error("THIS PROGRAM WAS BUILT FOR A TEST AND LEAVES A CHECK OUT. What it says is no evidence", "without", without)
+	}
 	super, err := connectSuper(ctx, o.Local, "")
 	if err != nil {
 		return err
@@ -132,8 +136,13 @@ type run struct {
 	id       int64
 	timeline string
 	step     int
-	standby  string   // by its slot
-	servers  []string // both by their own names, sorted
+	standby  string            // by its slot
+	servers  []string          // both by their own names, sorted
+	own      string            // this one's
+	other    string            // and the standby's
+	stands   string            // where the standby's replay was last, if it had more to do
+	since    time.Time         // and since when it was there
+	looked   map[string]string // the files that the second look was at, by table
 	fillers  []*filler
 	place    string // in the log, before xid
 	xid      string // older transactions are over, once nobodySees has said so
@@ -268,6 +277,11 @@ func (r *run) tables(ctx context.Context) error {
 	if err := r.statistics(ctx); err != nil {
 		return err
 	}
+	if !leftOut("second") && !leftOut("order") {
+		if err := r.second(ctx); err != nil {
+			return err
+		}
+	}
 	deadline := time.Now().Add(r.Pages)
 	last := ""
 	for try := 1; ; try++ {
@@ -290,6 +304,9 @@ func (r *run) tables(ctx context.Context) error {
 			return pending("%s; before that: %s", p.Why, last)
 		}
 		last = again
+		if err == nil && again == "" && leftOut("order") {
+			return r.second(ctx)
+		}
 		if err != nil || again == "" {
 			return err
 		}
@@ -317,6 +334,9 @@ func (r *run) locked(ctx context.Context, deadline time.Time) (again string, err
 		f, err := r.newFiller(ctx, t)
 		if err != nil {
 			return "", err
+		}
+		if f.path != r.looked[t.name] && !leftOut("second") && !leftOut("order") {
+			return "", pending("%s was written anew after the second look at it", t.name)
 		}
 		r.fillers = append(r.fillers, f)
 	}
@@ -420,6 +440,9 @@ func some[T any](all []T) string {
 // could still see what was erased, and VACUUM leaves those rows whole; one that has written and
 // is not done can still leave a form of a key behind, by being rolled back.
 func (r *run) nobodySees(ctx context.Context) error {
+	if leftOut("wait") {
+		return nil
+	}
 	deadline := time.Now().Add(r.Readers)
 	for {
 		var who string
@@ -666,16 +689,19 @@ func until(ctx context.Context, ok func() (bool, error), or string) error {
 
 // Findings is what a side answers, whatever it was asked.
 type Findings struct {
-	Found []Found  `json:"found,omitempty"`
-	Marks int      `json:"marks,omitempty"`
-	Dirty []int64  `json:"dirty,omitempty"`
-	Log   LogState `json:"log,omitzero"`
+	Found []Found   `json:"found,omitempty"`
+	Marks int       `json:"marks,omitempty"`
+	Dirty []int64   `json:"dirty,omitempty"`
+	Log   LogState  `json:"log,omitzero"`
+	Look  LookState `json:"look,omitzero"`
 	Indexes
 	Files []string `json:"files,omitempty"` // that are still there
 	// Feeds are standbys of the standby.
 	Feeds []string `json:"feeds,omitempty"`
 	// Server is that side's own name.
 	Server string `json:"server,omitempty"`
+	// Looks is that this side knows the second look (second.go). A release before it does not.
+	Looks bool `json:"looks,omitempty"`
 	// Why is what keeps that side from an answer.
 	Why string `json:"why,omitempty"`
 }
@@ -698,6 +724,14 @@ func (r *run) ask(ctx context.Context, what string, arg any) (step int, err erro
 
 // both asks the standby's host, does the same here meanwhile, and returns its answer.
 func (r *run) both(ctx context.Context, what string, arg any, here func() error) (there Findings, err error) {
+	return r.bothWithin(ctx, 0, what, arg, here)
+}
+
+// errNoAnswer is that the standby's host did not answer in the time that it had.
+var errNoAnswer = errors.New("remains: no answer from the standby's host")
+
+// bothWithin gives the standby's host so long after this side has done its part, or all the time that it takes.
+func (r *run) bothWithin(ctx context.Context, limit time.Duration, what string, arg any, here func() error) (there Findings, err error) {
 	step, err := r.ask(ctx, what, arg)
 	if err != nil {
 		return there, err
@@ -706,7 +740,11 @@ func (r *run) both(ctx context.Context, what string, arg any, here func() error)
 		return there, err
 	}
 	var raw []byte
+	deadline := time.Now().Add(limit)
 	if err := until(ctx, func() (bool, error) {
+		if limit > 0 && time.Now().After(deadline) {
+			return false, errNoAnswer
+		}
 		err := r.db.QueryRow(ctx, `SELECT answer FROM clean_answer WHERE run = $1 AND step = $2`, r.id, step).Scan(&raw)
 		if errors.Is(err, pgx.ErrNoRows) {
 			if err := r.stillThere(ctx); err != nil {

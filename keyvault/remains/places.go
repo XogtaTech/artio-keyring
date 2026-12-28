@@ -46,6 +46,9 @@ func (r *run) gather(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if !there.Looks {
+		return pending("artio-keyringd on the host of the standby is of an earlier release, which does not know the second look at the rows. Bring both hosts to the same release: the next run gives the evidence")
+	}
 	if len(there.Feeds) > 0 {
 		return pending("the standby has standbys of its own, which cannot be asked from here: %s", some(there.Feeds))
 	}
@@ -55,6 +58,7 @@ func (r *run) gather(ctx context.Context) error {
 	if err := r.seen(ctx, "server", there.Server, "the standby of slot "+r.standby+" on timeline "+r.timeline); err != nil {
 		return err
 	}
+	r.own, r.other = own, there.Server
 	r.servers = []string{own, there.Server}
 	slices.Sort(r.servers)
 	missing, err := r.silent(ctx, "server", r.servers)
@@ -131,15 +135,60 @@ func (r *run) stillThere(ctx context.Context) error {
 // its beginning to its end, so there is no waiting for one that has gone.
 func (r *run) atWork(ctx context.Context) error {
 	var there bool
-	if err := r.super.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_replication_slots s ON s.slot_name = $2
-		  JOIN pg_stat_replication p ON p.pid = s.active_pid
-		 WHERE a.application_name = $1 AND a.client_addr IS NOT DISTINCT FROM p.client_addr)`, answering, r.standby).Scan(&there); err != nil {
+	look := func() (behind string, err error) {
+		if err := r.super.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_replication_slots s ON s.slot_name = $2
+			  JOIN pg_stat_replication p ON p.pid = s.active_pid
+			 WHERE a.application_name = $1 AND a.client_addr IS NOT DISTINCT FROM p.client_addr)`, answering, r.standby).Scan(&there); err != nil {
+			return "", err
+		}
+		return r.behind(ctx)
+	}
+	behind, err := look()
+	if err != nil {
 		return err
 	}
-	if !there {
-		return pending("artio-keyringd clean is not at work on the host of the standby, which has to look for itself")
+	if there {
+		return r.replays(behind)
 	}
-	return nil
+	// It ends too when its answer does not come back with the log. Beside steady work a standby is always a little behind, so
+	// only one that stands still is a sign of that.
+	if behind != "" {
+		if err := pause(ctx, time.Second); err != nil {
+			return err
+		}
+		still, err := look()
+		if err != nil || there {
+			return err
+		}
+		if still == behind {
+			return pending("artio-keyringd clean is not at work on the host of the standby, which has to look for itself. It was not started there, or it gave up because the standby does not replay its log: somebody who reads there can keep it from that (pg_stat_activity on that host, max_standby_streaming_delay)")
+		}
+	}
+	return pending("artio-keyringd clean is not at work on the host of the standby, which has to look for itself")
+}
+
+// behind is how far the standby has replayed, if there is more on its disk.
+func (r *run) behind(ctx context.Context) (at string, err error) {
+	err = r.super.QueryRow(ctx, `SELECT coalesce((SELECT p.replay_lsn::text FROM pg_stat_replication p JOIN pg_replication_slots s ON s.active_pid = p.pid AND s.slot_name = $1
+		 WHERE p.replay_lsn < p.flush_lsn), '')`, r.standby).Scan(&at)
+	return at, err
+}
+
+// replays is that the standby gets on with its log. The questions come with that, so a side whose replay stands still sees none
+// and waits, and without an end here both would, for as long as somebody reads there.
+func (r *run) replays(behind string) error {
+	if behind == "" || behind != r.stands {
+		r.stands, r.since = behind, time.Now()
+		return nil
+	}
+	limit := lookWait
+	if leftOut("long wait") {
+		limit = 5 * time.Second
+	}
+	if time.Since(r.since) < limit {
+		return nil
+	}
+	return pending("the standby has not gone on with its log for %s, and so does not see what it is asked. Somebody who reads there can keep it from that (pg_stat_activity on that host, max_standby_streaming_delay), or its replay is paused", limit)
 }
 
 func (r *run) seen(ctx context.Context, kind, name, about string) error {

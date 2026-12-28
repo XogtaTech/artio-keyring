@@ -39,7 +39,7 @@ func cleanCommand(args []string) error {
 	fs.IntVar(&o.Workers, "workers", max(runtime.NumCPU()/2, 1), "how many files are searched at once")
 	fs.DurationVar(&o.Readers, "wait-readers", 10*time.Minute, "how long to wait for a transaction that can still see what was erased")
 	fs.DurationVar(&o.Log, "log-for", 10*time.Minute, "how long to go through old files of the log; the next run goes on")
-	fs.DurationVar(&o.Pages, "pages-for", 2*time.Hour, "how long to go over the tables' pages; the next run goes on. The first run goes over all of them, later ones over those that changed")
+	fs.DurationVar(&o.Pages, "pages-for", 2*time.Hour, "how long to go over the tables' pages; the next run goes on. A page with a row that somebody holds is given up after a minute, or after this if it is less. The first run goes over all of them, later ones over those that changed")
 	fs.DurationVar(&o.Others, "wait-others", 5*time.Minute, "on the primary's host, how long to wait until this is at work on the standby's host")
 	fs.DurationVar(&o.Idle, "wait-run", 2*time.Hour, "on a standby's host, how long to wait for the run to begin")
 	forget := fs.String("forget", "", "say that a place that had a copy is no more, and end: server:<name> when that server is lost for good or was made anew, index:<name> when that index file is deleted. On the primary's host, with -by; the evidence that relies on it says so")

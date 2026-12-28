@@ -202,6 +202,7 @@ func (s *side) step(ctx context.Context, run int64, what string, arg []byte) (ou
 	case "hello":
 		err = s.super.QueryRow(ctx, `SELECT coalesce(array_agg(n), '{}') FROM (SELECT DISTINCT application_name FROM pg_stat_replication) x(n)`).Scan(&out.Feeds)
 		if err == nil {
+			out.Looks = true
 			out.Server, err = OwnName(filepath.Join(s.DataDir, serverName))
 		}
 	case "search":
@@ -226,6 +227,15 @@ func (s *side) step(ctx context.Context, run int64, what string, arg []byte) (ou
 			}
 		}
 		err = fmt.Errorf("remains: the primary's host asks about a table %q", a.Table)
+	case "look":
+		var a lookArg
+		if err := json.Unmarshal(arg, &a); err != nil {
+			return out, err
+		}
+		if _, err := s.super.Exec(ctx, `CHECKPOINT`); err != nil {
+			return out, err
+		}
+		out.Look, err = s.look(ctx, a)
 	case "files":
 		var files []string
 		if err := json.Unmarshal(arg, &files); err != nil {

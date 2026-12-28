@@ -62,6 +62,7 @@ func rowAt(page []byte, at int) (n int) {
 
 const (
 	xminCommitted = 0x0100
+	xminInvalid   = 0x0200 // with the other one it is frozen
 	xmaxLockOnly  = 0x0080
 	xmaxInvalid   = 0x0800
 	xmaxIsMulti   = 0x1000
