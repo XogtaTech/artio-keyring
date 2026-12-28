@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // tablePage is a page as Postgres writes one: aPage, with its version.
@@ -139,6 +140,7 @@ func TestARowThatStaysIsToldFromSteadyWork(t *testing.T) {
 		}
 		return judge(there, nil, nil, nil)
 	}
+	began := time.Now().Add(time.Second)
 	steady, held, broken := look(rowKey{100, 1})[5], look(rowKey{100, 1})[5], wholePage(notThere)
 	for round := uint32(2); round <= lookRounds; round++ {
 		next := look(rowKey{100 + round, 1}, rowKey{100, uint16(round)})[5] // #nosec G115 -- a few
@@ -151,15 +153,38 @@ func TestARowThatStaysIsToldFromSteadyWork(t *testing.T) {
 		again.after(broken)
 		broken = again
 	}
-	if n := steady.rounds(); n != 1 {
+	if n := steady.most().rounds; n != 1 {
 		t.Errorf("steady work: the same row in %d rounds", n)
 	}
-	if held.rounds() != lookRounds || broken.rounds() != lookRounds {
-		t.Errorf("held in %d rounds, not to be read in %d, want %d", held.rounds(), broken.rounds(), lookRounds)
+	if held.most().rounds != lookRounds || broken.most().rounds != lookRounds || held.most().first.After(began) {
+		t.Errorf("held in %d rounds, not to be read in %d, want %d", held.most().rounds, broken.most().rounds, lookRounds)
 	}
 	gone := look(rowKey{300, 1})[5]
 	gone.after(held)
-	if gone.rounds() != 1 {
+	if gone.most().rounds != 1 {
 		t.Error("the row went, and another one counts on from it")
+	}
+}
+
+func TestWhenTheRoundsEnd(t *testing.T) {
+	left, quick, held := LookState{Left: 2}, LookState{Left: 2, Held: 1, HeldFor: 6 * time.Second}, LookState{Left: 2, Held: 1, HeldFor: time.Minute}
+	for name, c := range map[string]struct {
+		round int
+		state [2]LookState
+		since time.Duration
+		end   bool
+	}{
+		"all good":                           {1, [2]LookState{}, 0, true},
+		"one side is not":                    {30, [2]LookState{{}, left}, 29 * time.Minute, false},
+		"steady work, and the time is over":  {30, [2]LookState{{}, left}, 31 * time.Minute, true},
+		"the same row in eight quick rounds": {8, [2]LookState{quick, {}}, 6 * time.Second, false},
+		"the same row, late in a long run":   {40, [2]LookState{quick, {}}, 20 * time.Minute, false},
+		"and for a minute":                   {12, [2]LookState{held, {}}, 61 * time.Second, true},
+		"on the standby":                     {12, [2]LookState{{}, held}, 61 * time.Second, true},
+		"for long, but in few rounds":        {5, [2]LookState{held, {}}, 20 * time.Minute, false},
+	} {
+		if end := lookedEnough(c.round, c.state, c.since, lookWait, heldFor); end != c.end {
+			t.Errorf("%s: %v", name, end)
+		}
 	}
 }

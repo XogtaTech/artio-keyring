@@ -303,10 +303,10 @@ case_again() {
   echo "   pages asked about: $all, and in the run after it: $(left_in 1 pages)"; [ "$(left_in 1 pages)" -lt $((all / 4)) ] || die "it looked at everything again"
   [ "$(q "SELECT count(*) FROM clean_pass WHERE of_table LIKE 'look at %'")" = 4 ] || die "not a record for each table and side: $(q "SELECT of_table FROM clean_pass")"
   for w in "first,place" "first"; do
-    remember subject "$(some $n)"; pin $n; erase $n; q "DELETE FROM erased_note"; without "$w"; rc=0; clean || rc=$?; [ $rc = 3 ] || { unpin; die "VACUUM got it at once: this shows nothing"; }
+    remember subject "$(some $n)"; pin $n; erase $n; q "DELETE FROM erased_note"; without "$w"; rc=0; clean -pages-for 8s || rc=$?; [ $rc = 3 ] || { unpin; die "VACUUM got it at once: this shows nothing"; }
     # Without the place it goes on where the run before began, whatever that one saw. With checksums a reader can still change the
     # page in that run, by noting there what became of a transaction. So the next one sees it once more, and one after that does not.
-    for t in 1 2 3 4 5; do rc=0; clean || rc=$?; [ $rc = 3 ] && [ "$w" != first ] || break; done
+    for t in 1 2 3 4 5; do rc=0; clean -pages-for 8s || rc=$?; [ $rc = 3 ] && [ "$w" != first ] || break; done
     unpin; level; echo "   without $w, run $t after one that ended early: exit $rc, and on the primary: $(look "$PRIMARY"); $(why | cut -c1-120)"; rounds | head -1
     if [ "$w" = first ]; then [ $rc = 3 ] || die "the page was passed over"; else [ $rc = 0 ] || die "it was seen all the same: this shows nothing"; fi
     n=$((n + 1)); done

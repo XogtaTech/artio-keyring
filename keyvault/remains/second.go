@@ -28,7 +28,7 @@ import (
 // page's free space, and the pass overwrites those.
 
 const (
-	lookRounds = 8    // after so many a row that is still the same one is held by somebody
+	lookRounds = 8    // after so many, and heldFor, a row that is still the same one is held by somebody
 	lookPages  = 1024 // that are asked about at once, one after the other in the table
 	lookPicked = 128  // and of those that are picked out
 )
@@ -38,6 +38,10 @@ const (
 // It is far below the two hours that Artio's installer waits for a run, which has a pass and the log to do as well. And it is
 // enough: only the first round looks at every page, which at 50 million people is some minutes on a slow disk.
 const lookWait = 30 * time.Minute
+
+// heldFor is how long a row has to be the same one besides: eight rounds can be over in some seconds, and so long an ordinary
+// transaction may take.
+const heldFor = time.Minute
 
 // lookArg is what the primary asks a side for in a round.
 type lookArg struct {
@@ -50,9 +54,10 @@ type lookArg struct {
 
 // LookState is what a side has after a round.
 type LookState struct {
-	Pages   int64             `json:"pages"`             // that were asked about
-	Left    int               `json:"left"`              // pages that were not good yet
-	Held    int               `json:"held,omitempty"`    // of these, the ones with a row that was the same in lookRounds rounds
+	Pages   int64             `json:"pages"`          // that were asked about
+	Left    int               `json:"left"`           // pages that were not good yet
+	Held    int               `json:"held,omitempty"` // of these, the ones with a row that was the same in the last lookRounds rounds, or in all that there were
+	HeldFor time.Duration     `json:"held_for,omitempty"`
 	Named   []string          `json:"named,omitempty"`   // some of them, and why
 	Path    map[string]string `json:"path,omitempty"`    // the file that each table is in
 	Readers string            `json:"readers,omitempty"` // who can keep rows there: open for longer than the round
@@ -71,7 +76,13 @@ type looking struct {
 // moment without any. A row that stays the same one is held, and more rounds do not help.
 type fault struct {
 	why  string
-	rows map[faulty]int // in how many rounds, one after the other
+	rows map[faulty]again
+}
+
+// again is in how many rounds a row was there, one after the other, and since when.
+type again struct {
+	rounds int
+	first  time.Time
 }
 
 // faulty is a row, or none where it is the whole page that cannot be read.
@@ -80,20 +91,25 @@ type faulty struct {
 	xmin uint32
 }
 
-func (f *fault) rounds() (n int) {
+// most is that of the row that was there most often.
+func (f *fault) most() (m again) {
 	for _, r := range f.rows {
-		n = max(n, r)
+		if r.rounds > m.rounds {
+			m = r
+		}
 	}
-	return n
+	return m
 }
 
-func wholePage(why string) *fault { return &fault{why, map[faulty]int{{}: 1}} }
+func wholePage(why string) *fault { return &fault{why, map[faulty]again{{}: {1, time.Now()}}} }
 
 // after counts on from the round before.
 func (f *fault) after(before *fault) {
 	if before != nil {
 		for r := range f.rows {
-			f.rows[r] += before.rows[r]
+			if was := before.rows[r]; was.rounds > 0 {
+				f.rows[r] = again{was.rounds + 1, was.first}
+			}
 		}
 	}
 }
@@ -138,11 +154,12 @@ func (s *side) look(ctx context.Context, arg lookArg) (out LookState, err error)
 		out.Path[t.name] = path
 		out.Left += len(l.left)
 		pages := slices.SortedFunc(maps.Keys(l.left), func(a, b int64) int { // the ones that are held first
-			return cmp.Or(cmp.Compare(l.left[b].rounds(), l.left[a].rounds()), cmp.Compare(a, b))
+			return cmp.Or(cmp.Compare(l.left[b].most().rounds, l.left[a].most().rounds), cmp.Compare(a, b))
 		})
 		for _, b := range pages {
-			if l.left[b].rounds() >= lookRounds {
+			if m := l.left[b].most(); m.rounds >= min(lookRounds, arg.Round) {
 				out.Held++
+				out.HeldFor = max(out.HeldFor, time.Since(m.first))
 			}
 			if len(out.Named) < 6 {
 				out.Named = append(out.Named, fmt.Sprintf("%s, block %d: %s", t.name, b, l.left[b].why))
@@ -332,6 +349,7 @@ func (s *side) lookOnce(ctx context.Context, f *filler, table string, since uint
 // note of that, or by a maker that never knows to be taken back.
 func judge(there map[rowKey]rowHead, seen map[rowKey]uint32, void map[replaced]bool, never map[uint32]bool) map[int64]*fault {
 	bad := map[int64]*fault{}
+	now := time.Now()
 	for k, h := range there {
 		by, is := h.replaced()
 		why := ""
@@ -347,10 +365,10 @@ func judge(there map[rowKey]rowHead, seen map[rowKey]uint32, void map[replaced]b
 		}
 		f := bad[int64(k.block)]
 		if f == nil {
-			f = &fault{"row " + strconv.Itoa(int(k.line)) + " " + why, map[faulty]int{}}
+			f = &fault{"row " + strconv.Itoa(int(k.line)) + " " + why, map[faulty]again{}}
 			bad[int64(k.block)] = f
 		}
-		f.rows[faulty{k.line, h.xmin}] = 1
+		f.rows[faulty{k.line, h.xmin}] = again{1, now}
 	}
 	return bad
 }
@@ -610,14 +628,15 @@ func (r *run) second(ctx context.Context) error {
 		state[1] = there.Look
 		r.log.Info("second look", "run", r.id, "round", round, "pages", state[0].Pages, "left", state[0].Left, "pages_on_standby", state[1].Pages, "left_on_standby", state[1].Left)
 		// How many pages are being changed just when they are looked at is for the work beside it to say, and each round has a
-		// chance of its own. So the time decides. No more than half of it goes to this: there is a VACUUM in each round.
+		// chance of its own. So the time decides. There is a VACUUM in each round: with the pause no more than half of the time
+		// goes to this, as long as a round takes no more than a minute.
 		if round == 1 {
 			began = time.Now()
 		}
-		if state[0].Left+state[1].Left == 0 || state[0].Held+state[1].Held > 0 || time.Since(began) > limit {
+		if lookedEnough(round, state, time.Since(began), limit, min(heldFor, r.Pages)) {
 			break
 		}
-		if err := pause(ctx, min(max(time.Duration(round)*200*time.Millisecond, time.Since(last)), 10*time.Second)); err != nil {
+		if err := pause(ctx, min(max(time.Duration(round)*200*time.Millisecond, time.Since(last)), time.Minute)); err != nil {
 			return err
 		}
 	}
@@ -627,8 +646,8 @@ func (r *run) second(ctx context.Context) error {
 		where := []string{"on the primary", "on the standby"}[i]
 		if st.Left > 0 {
 			w := fmt.Sprintf("%d pages %s have rows that nobody sees any more, or could not be read: %s", st.Left, where, strings.Join(st.Named, "; "))
-			if st.Held > 0 {
-				w += fmt.Sprintf(". %d of them had the same one in %d looks, so somebody keeps it, or VACUUM does not get at the page", st.Held, lookRounds)
+			if st.Held > 0 && round > 1 {
+				w += fmt.Sprintf(". %d of them had the same one in %d looks, for %s, so somebody keeps it, or VACUUM does not get at the page", st.Held, min(lookRounds, round), st.HeldFor.Round(time.Second))
 			} else {
 				w += fmt.Sprintf(". They were being changed at each of %d looks, in %s: if this comes each night, run it at a quieter hour", round, time.Since(began).Round(time.Second))
 			}
@@ -658,6 +677,11 @@ func (r *run) second(ctx context.Context) error {
 	r.looked = paths
 	r.log.Info("each row of the vault's tables is one that people see, on every side", "run", r.id)
 	return nil
+}
+
+// lookedEnough is whether there are no more rounds: every page was good, or the time is over, or somebody holds a row.
+func lookedEnough(round int, state [2]LookState, since, limit, held time.Duration) bool {
+	return state[0].Left+state[1].Left == 0 || since > limit || round >= lookRounds && state[0].Held+state[1].Held > 0 && max(state[0].HeldFor, state[1].HeldFor) >= held
 }
 
 func lookKey(table, server string) string { return "look at " + table + " on " + server }
