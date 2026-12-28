@@ -77,6 +77,10 @@ fi
 echo "== each module by itself, with GOWORK=off"
 sh ci/standalone.sh
 
+echo "== whether a merge is proved"
+out=$(bash ci/proved-test.sh) || { echo "$out" >&2; exit 1; }
+echo "$out" | tail -n 1
+
 echo "== shared proxy rule vectors"
 # testdata/proxy-conformance.json is a copy of artio-ingest's
 # docs/proxy-conformance.json, the test vectors of the estate's one outbound
