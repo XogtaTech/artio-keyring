@@ -2,6 +2,12 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## Unreleased
+
+### Changed
+- `-build-index` and `-delete-index` take an index file alone. They refuse any other file, name it, and leave it as it is.
+  Beside it they and the daemon remove only what a build has made.
+
 ## v1.8.1
 
 **For every vault whose KEKs are in a KMS (`key-set`), of v1.7.0 to v1.8.0.** A vault with hex KEK files is not affected.
