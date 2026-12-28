@@ -64,14 +64,20 @@ func (s *Store) keepIndexClean(ctx context.Context, log *slog.Logger, path strin
 	}
 	defer func() { _ = c.Close(context.WithoutCancel(ctx)) }()
 	// Known from now on, and not from the first run that this daemon happens to be up for. One
-	// that serves a standby cannot write, and is known from such a run.
-	if s.Role() != RoleReadOnly {
-		if err := s.enterIndex(ctx, name, path); err != nil {
-			return err
-		}
-	}
+	// that serves a standby cannot write, and is known from such a run. One without a standby
+	// waits for it with that.
+	known, said := s.Role() == RoleReadOnly, false
 	var done int64
 	for {
+		if !known {
+			if known, err = s.enterIndex(ctx, name, path); err != nil {
+				return err
+			}
+			if !known && !said {
+				log.Warn("no standby is in sync, so nothing is written that nobody asked for: that there is this index file is written down once one is", "file", path)
+				said = true
+			}
+		}
 		// The run at work, once it asks for this and nobody is building a file: one that is
 		// built from now on begins after the erasures that the run is about.
 		var run int64
@@ -405,16 +411,43 @@ func whereIs(path string) (host, abs string) {
 	return host, abs
 }
 
-// enterIndex writes down that there is an index file. It waits for no standby: the evidence
-// comes later in the log, and whoever has that has this.
-func (s *Store) enterIndex(ctx context.Context, name, path string) error {
+// enterIndex writes down that there is an index file, if that is not there already. The commit
+// waits for no standby: the evidence comes later in the log, and whoever has that has this. But
+// without one that counts nothing is written, and known is false (writesByItself).
+func (s *Store) enterIndex(ctx context.Context, name, path string) (known bool, err error) {
 	host, abs := whereIs(path)
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	if known, err = remains.Known(ctx, s.pool, "index", name, abs+" on "+host); err != nil || known {
+		return known, err
+	}
+	if may, err := s.writesByItself(ctx); err != nil || !may {
+		return false, err
+	}
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SET LOCAL synchronous_commit = local`); err != nil {
 			return err
 		}
 		return remains.Seen(ctx, tx, "index", name, abs+" on "+host)
 	})
+	return err == nil, err
+}
+
+// writesByItself is whether the daemon may write what nobody has asked it for.
+//
+// A primary that lost its place to its standby and comes back does not know that, and has no
+// standby. One commit on it is enough that it is ahead of the new primary, and cannot follow it
+// again without being made anew. So it is the gate that minting has. A vault that never had a
+// standby has none to lose its place to.
+func (s *Store) writesByItself(ctx context.Context) (bool, error) {
+	enforced, _, err := s.gateState(ctx)
+	if err != nil || !enforced {
+		return err == nil, err
+	}
+	s.awaitStandbys(ctx)
+	_, _, err = s.checkReplication(ctx, s.pool)
+	if errors.Is(err, ErrReplicationNotEnforced) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // namedConn is a connection beside the pool's, to the database that the pool is on now.

@@ -68,6 +68,8 @@ func (s *Store) BuildIndexWhenItPays(ctx context.Context, path string) (built in
 	}
 	if errors.Is(err, no) {
 		err = nil
+	} else if errors.Is(err, ErrReplicationNotEnforced) { // each night again, so this is no fault
+		built, paid, why, err = 0, false, err.Error(), nil
 	}
 	return built, paid, why, err
 }
@@ -118,8 +120,10 @@ func (s *Store) buildIndex(ctx context.Context, path string, still func() error)
 	if err := sweepIndex(ctx, path, nil, nil); err != nil {
 		return 0, err
 	}
-	if err := s.enterIndex(ctx, name, path); err != nil {
+	if known, err := s.enterIndex(ctx, name, path); err != nil {
 		return 0, err
+	} else if !known {
+		return 0, fmt.Errorf("%w. The index file %s is a new one, and the vault writes that down before it makes it. Try again when the standby is there", ErrReplicationNotEnforced, path)
 	}
 
 	var vaultID string

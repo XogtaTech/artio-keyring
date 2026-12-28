@@ -146,6 +146,9 @@ func (s *side) lead(ctx context.Context, hold *pgx.Conn) (err error) {
 		}
 	}
 	r := &run{side: s, hold: hold, everyPage: map[string]bool{}}
+	if done, err := r.withoutStandby(ctx); done || err != nil {
+		return err
+	}
 	// In one commit, or a standby's side sees no run at work in between and goes home. What it
 	// is about is what it sees now, by name: something with a lower number can be on its way.
 	if err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
@@ -193,6 +196,31 @@ func (s *side) lead(ctx context.Context, hold *pgx.Conn) (err error) {
 		}
 	}
 	return nil
+}
+
+// withoutStandby is for a primary that has no standby in sync: it writes nothing, not even that a run was there. It may be
+// one that lost its place to its standby and came back, and one commit puts it ahead of the new primary. There could be no
+// evidence anyway.
+func (r *run) withoutStandby(ctx context.Context) (done bool, err error) {
+	var synchronous, waits bool
+	if err := r.super.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_replication WHERE state = 'streaming' AND sync_state IN ('sync', 'quorum'))`).Scan(&synchronous); err != nil || synchronous {
+		return false, err
+	}
+	if err := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM erased_note) OR EXISTS (SELECT 1 FROM erasure_event WHERE live_store_gone_at IS NULL)`).Scan(&waits); err != nil {
+		return false, err
+	}
+	if !waits {
+		r.log.Info("nothing was erased since the last run. No standby is in sync, so this is written nowhere else")
+		return true, nil
+	}
+	if _, err = r.present(ctx); err == nil { // it came at this moment
+		return false, nil
+	}
+	var p *Pending
+	if errors.As(err, &p) {
+		r.log.Warn("run ended", "outcome", "pending", "why", p.Why)
+	}
+	return true, err
 }
 
 // nothing is that no erasure, purge or replacement waits for a run.

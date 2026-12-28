@@ -381,7 +381,7 @@ Operational flags worth knowing:
         -primary-dsn-file /etc/keyring/clean-dsn
 
   It runs as the account that Postgres runs as. It exits 0 when nothing waits, and 3 when something does;
-  `clean_run.why` and its log say what. It needs:
+  its log says what, and `clean_run.why`, but for a run while no standby is in sync: that one writes nothing at all. It needs:
   - in `postgresql.conf` on each host, behind every other line that sets `wal_keep_size` or
     `wal_recycle`: `include_if_exists = '/run/artio-keyring-clean/postgresql.conf'`, and that
     directory, writable for that account. Neither setting may be made with `ALTER SYSTEM`.

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -139,6 +140,18 @@ func (r *run) atWork(ctx context.Context) error {
 
 func (r *run) seen(ctx context.Context, kind, name, about string) error {
 	return Seen(ctx, r.db, kind, name, about)
+}
+
+// Known is whether that is written down already, just so. For a daemon that says it at each start: a commit that says
+// nothing new is one too many on a primary that lost its place, as that one is then ahead of the new one.
+func Known(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, kind, name, about string) (known bool, err error) {
+	if err := db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM clean_place WHERE kind = $1 AND name = $2 AND about = $3 AND system_id = (SELECT system_identifier::text FROM pg_control_system()))`,
+		kind, name, about).Scan(&known); err != nil {
+		return false, fmt.Errorf("remains: reading which places have a copy: %w", err)
+	}
+	return known, nil
 }
 
 // Seen writes down that a place has a copy, or may have.

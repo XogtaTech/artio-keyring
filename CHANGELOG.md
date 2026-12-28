@@ -30,8 +30,18 @@ vault's login needs `CREATE` on its database, which the database's owner has.
   views, functions, tables, extensions, and an index or a column that would keep the keys of erased people. In the vault's
   own schema it names what any other login made. All that can run with the vault's rights, and outlives an install and a new
   password. The message says how to look at each thing, how it goes, and where it can live instead.
+- **A primary that lost its place to its standby and comes back stays able to follow the new one.** `artio-keyringd` wrote at
+  each start where its index file lies, and `clean` that a run was there, also without a standby. One such commit puts the
+  old primary ahead of the new one, and then it has to be made anew. A vault that has had a standby writes nothing any more
+  that nobody asked for while none is in sync. The daemon says so in its log. `clean` says why it is pending and does not
+  record that run, and `-build-index` refuses a file that the vault does not know of yet.
 - The functions in the vault's database have a `search_path` of their own. Until now they took the caller's, in which something
   of the same name as a table of the vault or a function of Postgres could come first.
+
+### Known
+- A reveal under a grant is charged in the vault's database also while no standby is in sync. If somebody still asks an old
+  primary for one after it came back, that is such a commit, and the grant's ceiling counts on both servers by itself. Keep
+  an old primary from its callers until it follows the new one. Artio's installer cuts it off when it rejoins.
 
 ## v1.8.0
 
