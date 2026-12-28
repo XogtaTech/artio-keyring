@@ -80,7 +80,7 @@ func (r *run) silent(ctx context.Context, kind string, answered []string) (missi
 // and while anything else takes the log: that is a copy too, and nobody could ask it.
 func (r *run) present(ctx context.Context) (string, error) {
 	var there, away, others, slotless, second []string
-	var synchronous bool
+	var synchronous, copying bool
 	if err := r.super.QueryRow(ctx, `
 		WITH s AS (SELECT slot_name::text AS name, CASE WHEN slot_type <> 'physical' OR p.pid IS NOT NULL AND p.replay_lsn IS NULL THEN 'other'
 		                                                WHEN p.state = 'streaming' THEN 'there' ELSE 'away' END AS what, p.sync_state IN ('sync', 'quorum') AS sync
@@ -90,10 +90,13 @@ func (r *run) present(ctx context.Context) (string, error) {
 		       coalesce((SELECT array_agg(format('%s from %s', application_name, coalesce(host(client_addr), 'this host'))) FROM pg_stat_replication p
 		                  WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots s WHERE s.active_pid = p.pid AND NOT s.temporary)), '{}'),
 		       coalesce((SELECT array_agg(name ORDER BY name) FROM s WHERE what = 'there' AND NOT sync), '{}'),
-		       coalesce((SELECT bool_or(sync) FROM s WHERE what = 'there'), false)`).Scan(&there, &away, &others, &slotless, &second, &synchronous); err != nil {
+		       coalesce((SELECT bool_or(sync) FROM s WHERE what = 'there'), false),
+		       EXISTS (SELECT 1 FROM pg_stat_replication WHERE state = 'backup' OR application_name = 'pg_basebackup')`).Scan(&there, &away, &others, &slotless, &second, &synchronous, &copying); err != nil {
 		return "", fmt.Errorf("remains: looking for the standby: %w", err)
 	}
 	switch {
+	case copying: // with a slot that is the new standby's
+		return "", pending("the primary is being copied (pg_basebackup), as when a standby is made or made anew. There is nothing to do here: the next run looks again")
 	case len(others) > 0:
 		return "", pending("a replication slot belongs to no standby that is at work, and what the log brings there still has what was erased: %s. It can be that of a standby that is just being made, or is awaited: then leave it, as that one needs it, and the next run looks again. pg_stat_replication says who uses it, pg_replication_slots what it keeps back. Only one that nobody needs has to go", some(others))
 	case len(there)+len(away) > 1:
