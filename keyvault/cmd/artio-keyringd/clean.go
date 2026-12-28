@@ -31,6 +31,9 @@ func cleanCommand(args []string) error {
 	fs.StringVar(&o.Local, "local", "", "this host's database over its socket, as Postgres's own superuser: \"host=/var/run/postgresql port=5432 dbname=keyring\"")
 	owner := fs.String("owner-dsn-file", "", "a file with the DSN of this host's database for the login that owns the vault's tables, which is the daemon's: every table is read and written with its rights, and none with the superuser's")
 	primary := fs.String("primary-dsn-file", "", "a file with the DSN of the primary's database, for the login that may answer; read on the standby's host only")
+	o.Notes = remains.NotesDir
+	fs.StringVar((*string)(&o.Notes), "index-notes", string(o.Notes),
+		"the place on this host where a daemon notes an index file that the vault does not know of. The daemon's -index-notes has to be the same")
 	fs.StringVar(&o.Settings, "settings", "/run/artio-keyring-clean/postgresql.conf",
 		"the file through which the log is let go while this runs: Postgres's configuration has to have include_if_exists with it. Under /run, so that a restart of the host takes it away")
 	fs.IntVar(&o.Workers, "workers", max(runtime.NumCPU()/2, 1), "how many files are searched at once")

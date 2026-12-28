@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
+	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -73,7 +76,11 @@ func (s *Store) keepIndexClean(ctx context.Context, log *slog.Logger, path strin
 			if known, err = s.enterIndex(ctx, name, path); err != nil {
 				return err
 			}
-			if !known && !said {
+			if known { // and so no note is needed any more
+				if err := s.index.notes.Drop(name); err != nil {
+					log.Warn("the note of the index file could not be taken away; it counts for nothing any more", "error", err)
+				}
+			} else if !said {
 				log.Warn("no standby is in sync, so nothing is written that nobody asked for: that there is this index file is written down once one is", "file", path)
 				said = true
 			}
@@ -477,6 +484,126 @@ func (s *Store) enterIndex(ctx context.Context, name, path string) (known bool, 
 	return err == nil, err
 }
 
+// knownTries is how often a daemon that serves a standby looks for the row of its index file, a second apart.
+const knownTries = 15
+
+// KnowIndex sees to it, before the index file is used, that a run of clean hears of it: the vault knows of the file already,
+// or is told now. Where it cannot be told, as no standby is in sync or this is a standby, a note on this host does it, if
+// clean reads that here (remains.HostNotes). Where nobody would hear of it the file is not used but removed: it has nothing
+// that is not in the database, and it can have a key that is erased later.
+func (s *Store) KnowIndex(ctx context.Context, path string, notes remains.HostNotes, log *slog.Logger) error {
+	s.index.notes = notes
+	if path == "" {
+		return nil
+	}
+	if err := plainIndex(path); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil // whoever builds one tells the vault first
+	}
+	name, err := s.nameOf(ctx, path, log)
+	if err != nil {
+		return err
+	}
+	host, abs := whereIs(path)
+	for try := 1; ; try++ { // a row that was just written comes to a standby in a moment
+		known := false
+		if s.Role() == RoleReadOnly {
+			known, err = remains.Known(ctx, s.pool, "index", name, abs+" on "+host)
+		} else {
+			known, err = s.enterIndex(ctx, name, path)
+		}
+		if err != nil {
+			return err
+		} else if known {
+			return s.index.notes.Drop(name)
+		} else if try == knownTries || s.Role() != RoleReadOnly {
+			break
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
+	}
+	var system, vault string
+	var addr *netip.Addr
+	if err := s.pool.QueryRow(ctx, `SELECT (SELECT system_identifier::text FROM pg_control_system()), (SELECT vault_id::text FROM vault_state), inet_server_addr()`).Scan(&system, &vault, &addr); err != nil {
+		return fmt.Errorf("pgstore: which database this is: %w", err)
+	}
+	why := "artio-keyringd clean has not read the place for the notes on this host, " + string(notes)
+	if !here(addr) {
+		why = "the database is on another host, and so is artio-keyringd clean"
+	} else if notes.Signed(system) {
+		if err = notes.Write(remains.Note{Name: name, File: abs, Host: host, Vault: vault, Since: time.Now().UTC()}); err == nil {
+			log.Warn("the vault does not know of this index file and cannot be told now. That it is here is noted on this host, and no run of artio-keyringd clean gives evidence before the vault knows of it", "file", abs)
+			return nil
+		}
+		why = "the note could not be written: " + err.Error()
+	}
+	if err := s.ofThisVault(path, vault); err != nil {
+		return err
+	}
+	short, done := context.WithTimeout(ctx, 30*time.Second)
+	defer done()
+	if _, err := DeleteIndex(short, path); err != nil {
+		return fmt.Errorf("pgstore: the vault does not know of the index file %s and cannot be told now, no note of it would be read (%s), and it could not be removed: %w", path, why, err)
+	}
+	log.Warn("the vault did not know of the index file and could not be told, and no note of it would be read. So it was removed, and everything is read from the database: "+
+		"-build-index makes a new one once a standby is in sync", "file", abs, "why", why)
+	return nil
+}
+
+// nameOf is the index file's name (indexName). If the vault knows that name of another place, this is a copy that has the
+// name too, as an image of a disk has, or the host was given another name. Which of the two nobody can say from here. So this
+// one gets a name of its own, and the vault goes on asking for the other.
+func (s *Store) nameOf(ctx context.Context, path string, log *slog.Logger) (string, error) {
+	name := indexName(path)
+	about, err := remains.Where(ctx, s.pool, "index", name)
+	if err != nil {
+		return "", err
+	}
+	host, abs := whereIs(path)
+	if about == "" || about == abs+" on "+host {
+		return name, nil
+	}
+	if err := os.Remove(path + ".name"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("pgstore: the index file has the name of another one, %s, and gets none of its own: %w", about, err)
+	}
+	log.Warn("the vault knows of an index file with this one's name at another place. If there is none any more, say so on the primary's host: artio-keyringd clean -forget index:"+name+" -by <who>", "there", about, "here", abs+" on "+host)
+	return indexName(path), nil
+}
+
+// hostAddrs is for the tests, whose server can be in a container.
+var hostAddrs func() bool
+
+// here is whether a server's address is one of this host's. None is a socket's.
+func here(addr *netip.Addr) bool {
+	if hostAddrs != nil {
+		return hostAddrs()
+	}
+	if addr == nil || addr.IsLoopback() {
+		return true
+	}
+	all, err := net.InterfaceAddrs()
+	return err == nil && slices.ContainsFunc(all, func(a net.Addr) bool {
+		p, err := netip.ParsePrefix(a.String())
+		return err == nil && p.Addr().Unmap() == addr.Unmap()
+	})
+}
+
+// ofThisVault is that a file is this vault's to remove, or no whole index file at all.
+func (s *Store) ofThisVault(path, vault string) error {
+	r, err := shardidx.Open(path)
+	if err != nil {
+		return nil // LoadIndex could not use it either
+	}
+	defer r.Close()
+	if r.VaultID() != vaultMarker(vault) {
+		return fmt.Errorf("pgstore: %s is the index file of another vault. It is neither used nor removed: name another one with -index", path)
+	}
+	return nil
+}
+
 // writesByItself is whether the daemon may write what nobody has asked it for.
 //
 // A primary that lost its place to its standby and comes back does not know that, and has no
@@ -490,7 +617,7 @@ func (s *Store) writesByItself(ctx context.Context) (bool, error) {
 	}
 	s.awaitStandbys(ctx)
 	_, _, err = s.checkReplication(ctx, s.pool)
-	if errors.Is(err, ErrReplicationNotEnforced) {
+	if errors.Is(err, ErrReplicationNotEnforced) || errors.Is(err, ErrSkipExpired) {
 		return false, nil
 	}
 	return err == nil, err

@@ -25,6 +25,7 @@ type Options struct {
 	// Primary is the DSN of the primary's database, to answer. Only a standby's side asks.
 	Primary  func() (string, error)
 	Settings string // the file that this side's server includes if it is there
+	Notes    HostNotes
 	Workers  int
 	// How long a run waits for the other host's program, and for a transaction that still sees
 	// what was erased; and spends on files of the log, and on pages. The next run goes on.
@@ -52,6 +53,7 @@ type side struct {
 	system   string
 	database uint32
 	logSize  uint64
+	unsigned error               // why the place for the notes has no sign of this run
 	had      map[int64][]remnant // in the pages last asked about, from the first time on
 	hadOf    string              // which pages
 }
@@ -82,6 +84,11 @@ func Run(ctx context.Context, log *slog.Logger, o Options) error {
 	}
 	if blockSize != "8192" || segment != "1GB" {
 		return fmt.Errorf("remains: this Postgres was built with pages of %s and files of %s; this reads the ones of 8192 bytes and 1GB, which it has unless somebody chose others", blockSize, segment)
+	}
+	if there, err := o.Notes.Sign(s.system); err != nil {
+		s.unsigned = err
+	} else if !there {
+		log.Info("no place for the daemons' notes on this host, so a daemon here uses no index file that the vault does not know of", "place", o.Notes)
 	}
 	// One program for each server, and none beside a -migrate: before anything else, as
 	// what follows is another one's to do while that is at work.
@@ -446,6 +453,9 @@ func (r *run) indexes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := r.notes(ctx); err != nil { // the standby's host has looked for itself
+		return err
+	}
 	clean, not := append([]string{}, append(here.Clean, there.Clean...)...), append(here.Not, there.Not...)
 	for _, n := range append(slices.Clone(clean), not...) {
 		if err := r.seen(ctx, "index", n, ""); err != nil {
@@ -459,10 +469,28 @@ func (r *run) indexes(ctx context.Context) error {
 		return err
 	}
 	if len(missing) > 0 {
-		return pending("the index file of a daemon can still have an erased key: %s. Its daemon says so when it is clean: if that is only stopped, start it. Where there is none any more, run on that host: artio-keyringd -index <file> -delete-index, and then: artio-keyringd clean -forget index:<name> -by <who>", some(missing))
+		name, twin, err := r.sameFile(ctx, clean)
+		if err != nil {
+			return err
+		}
+		if twin != "" {
+			return pending("the index file of a daemon can still have an erased key: %s. The same file answers as %s, so that host may have been given another name. Only if no host, disk or image is left that has it under the old one, say so on the primary's host: artio-keyringd clean -forget index:%s -by <who>", some(missing), twin, name)
+		}
+		return pending("the index file of a daemon can still have an erased key: %s. Its daemon says so when it is clean: if that is only stopped, start it. Where there is none any more, run on that host: artio-keyringd -index <file> -delete-index, and then on the primary's: artio-keyringd clean -forget index:%s -by <who>", some(missing), name)
 	}
 	r.log.Info("every index file is clean", "run", r.id, "files", len(clean))
 	return nil
+}
+
+// sameFile is the first index file that did not answer, and where one with the same path did, if any: a host that was given
+// another name has both.
+func (r *run) sameFile(ctx context.Context, clean []string) (name, twin string, err error) {
+	if err := r.db.QueryRow(ctx, `SELECT m.name, coalesce((SELECT c.about FROM clean_place c WHERE c.kind = 'index' AND c.name = ANY ($1) AND c.about <> m.about
+			AND regexp_replace(c.about, ' on [^ ]*$', '') = regexp_replace(m.about, ' on [^ ]*$', '') ORDER BY c.last_seen DESC LIMIT 1), '')
+		FROM clean_place m WHERE m.kind = 'index' AND m.name <> ALL ($1) ORDER BY m.last_seen LIMIT 1`, clean).Scan(&name, &twin); err != nil {
+		return "", "", fmt.Errorf("remains: which index file did not answer: %w", err)
+	}
+	return name, twin, nil
 }
 
 // logs lets the log go on every side, up to a place after the last page was overwritten.

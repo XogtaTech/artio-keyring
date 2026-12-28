@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xogtatech/artio-keyring/core/shardidx"
+	"github.com/xogtatech/artio-keyring/keyvault/remains"
 )
 
 // Index answers "does this subject already hold a key" without going to the
@@ -117,6 +118,8 @@ type Index struct {
 
 	// path is where the built file lives, empty when none is configured.
 	path string
+	// notes is where a file that the vault does not know of is noted (KnowIndex).
+	notes remains.HostNotes
 
 	// room is how many of the people outside the file may be held, and held how many are. The others are
 	// asked of the database, as far as this process knows of them: left are those for whom there

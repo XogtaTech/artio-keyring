@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -111,7 +112,10 @@ func (s *Store) buildIndex(ctx context.Context, path string, still func() error)
 	}
 	// Before there is anything of it: no run says of an erased key that it is gone until a
 	// daemon has looked into this file, or an operator says that it is deleted.
-	name, err := remains.OwnName(path + ".name")
+	if _, err := remains.OwnName(path + ".name"); err != nil {
+		return 0, err
+	}
+	name, err := s.nameOf(ctx, path, slog.Default())
 	if err != nil {
 		return 0, err
 	}

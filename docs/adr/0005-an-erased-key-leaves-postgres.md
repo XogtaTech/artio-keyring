@@ -109,6 +109,14 @@ Both rest on the same look.
 Notes of the older forms were considered. A rotation would write one for each person, some 100 bytes, which is 5 GB
 at 50 million people, for the few who are erased later; and what was rolled back leaves no note either.
 
+**An index file that the vault does not know of.** A daemon can meet one, copied there or from an image, while no standby is
+in sync; then it may write nothing (one commit would put an old primary ahead of the new one). So it leaves a note on its
+host first, which `clean` reads (`remains/hostnote.go`). It relies on that only where `clean` of its own cluster has left a
+sign there, and removes the file otherwise. The index file's name counts together with its place, so a copy with the same name
+gets one of its own and the vault asks for both. **Not told apart:** two hosts with one name and one path, of which one
+daemon is on each server. A release before this one leaves no sign, so while the two hosts are of two releases the daemon
+beside the older one relies on no note. Who goes back to such a release while a note is there has to look at it by hand.
+
 **Later:** a second look that needs neither a note nor the number of a transaction. On a page that has not changed since,
 every row that has a key must be one that Postgres shows to a new reader. Any other was left there. For whoever
 builds it:

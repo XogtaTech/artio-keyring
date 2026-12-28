@@ -204,6 +204,8 @@ func main() {
 	whenItPays := flag.Bool("when-it-pays", false,
 		"with -build-index: build only when there is no usable file yet or a tenth of the people are not in it, and never while artio-keyringd clean is at work. "+
 			"Exits 0 either way, so it can be called each night")
+	indexNotes := flag.String("index-notes", string(remains.NotesDir),
+		"the place on this host where the daemon notes an index file that the vault does not know of, while it cannot be told. That of artio-keyringd clean has to be the same")
 	deleteIndex := flag.Bool("delete-index", false,
 		"overwrite and remove the file that -index names, and what is beside it, and exit. No daemon may be serving from it")
 	devUnprotected := flag.Bool("dev-allow-unprotected-memory", false,
@@ -580,6 +582,9 @@ func main() {
 		return
 	}
 
+	if err := store.KnowIndex(ctx, *indexPath, remains.HostNotes(*indexNotes), logger); err != nil {
+		fatalf("%v", err)
+	}
 	store.UseMappedIndex(*indexPath)
 	store.LimitIndexMemory(*maxInMemory)
 	if err := store.LoadIndex(ctx); err != nil {
