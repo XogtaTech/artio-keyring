@@ -46,6 +46,9 @@ done
 echo "== the program, from the released modules"
 go -C keyvault build -o "$w/artio-keyringd" ./cmd/artio-keyringd
 if [ -n "${ARTIO_KEYRING_TEST_DSN:-}" ]; then
+	# The program locks its memory, as it must with keys in it, and refuses to start where it may not. A runner's limit is low.
+	# Where this cannot be raised, the test says so and fails.
+	[ "$(uname)" != Linux ] || sudo -n prlimit --pid $$ --memlock=unlimited:unlimited 2>/dev/null || true
 	GOWORK="" ARTIO_KEYRING_PROGRAM="$w/artio-keyringd" go -C keyvault test ./cmd/artio-keyringd -count=1 -v -run '^TestTheProgramMakesAVaultAndErases$' >"$w/out" 2>&1 || { cat "$w/out" >&2; exit 1; }
 	grep -- '^--- PASS: TestTheProgramMakesAVaultAndErases' "$w/out" || { cat "$w/out" >&2; echo "it did not run" >&2; exit 1; }
 else

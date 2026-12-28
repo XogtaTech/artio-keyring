@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ func TestTheProgramMakesAVaultAndErases(t *testing.T) {
 	if program == "" || dsn == "" {
 		t.Skip("ARTIO_KEYRING_PROGRAM and ARTIO_KEYRING_TEST_DSN name a program and a throwaway Postgres; ci/standalone.sh sets both")
 	}
+	mayLock(t)
 	ctx, done := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer done()
 	admin, err := pgx.Connect(ctx, dsn)
@@ -78,10 +80,8 @@ func TestTheProgramMakesAVaultAndErases(t *testing.T) {
 	}
 	addr := l.Addr().String()
 	_ = l.Close()
-	args := []string{"-addr", addr, "-dev-allow-plaintext", "-skip-replication-gate", "a test with one server"}
-	if runtime.GOOS != "linux" || os.Getenv("ARTIO_KEYRING_MEMLOCK") == "" {
-		args = append(args, "-dev-allow-unprotected-memory")
-	}
+	// The last is for a Mac, which has no such protection. On Linux it lets nothing off.
+	args := []string{"-addr", addr, "-dev-allow-plaintext", "-skip-replication-gate", "a test with one server", "-dev-allow-unprotected-memory"}
 	var said bytes.Buffer
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- test only: the program under test, which ci/standalone.sh names
 	daemon := exec.CommandContext(ctx, program, args...) // #nosec G204 -- the program under test, which ci/standalone.sh names
@@ -160,4 +160,16 @@ func TestTheProgramMakesAVaultAndErases(t *testing.T) {
 			t.Errorf("the program was built with an older schema: %v", err)
 		}
 	}
+}
+
+// mayLock is whether the program may lock its memory here, as it does with keys in it: on Linux a user's limit is low. ci/standalone.sh
+// raises it first.
+func mayLock(t *testing.T) {
+	t.Helper()
+	const memlock = 8 // RLIMIT_MEMLOCK
+	var l syscall.Rlimit
+	if runtime.GOOS != "linux" || os.Geteuid() == 0 || syscall.Getrlimit(memlock, &l) != nil || l.Cur > 1<<40 {
+		return
+	}
+	t.Fatalf("the program locks its memory, and here only %d kB may be locked: sudo prlimit --pid $$ --memlock=unlimited:unlimited", l.Cur/1024)
 }
