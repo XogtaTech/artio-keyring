@@ -371,6 +371,7 @@ case_readers() {
 # The clean-up fills a page with a change that it takes back. The standby may never hear that it was taken back.
 case_standbynote() {
   say "a row on the standby that names a transaction that was taken back"
+  [ "$(q "SHOW data_checksums")" = off ] || { echo "   (this Postgres has checksums: then the log brings the standby what became of it too, and no such row comes about: not tried)"; return; }
   q "CREATE EXTENSION IF NOT EXISTS pageinspect" 2>/dev/null || docker exec "$PRIMARY" psql -U postgres -d "$DB" -qc "CREATE EXTENSION IF NOT EXISTS pageinspect"
   local at b state found=""; people 281000 281400; psql_in -c "VACUUM subject"; level
   local i; for i in $(seq 281000 9 281399); do # on a full page, or VACUUM has a row to take from it, and with that goes the whole page, and the note
@@ -380,12 +381,12 @@ case_standbynote() {
     state=$(docker exec "$STANDBY" psql -U postgres -d "$DB" -qAtXc "SELECT (SELECT flags & 4 FROM page_header(get_raw_page('subject', $b))) || ' ' || t_xmax || ' ' || (t_infomask & 2048) FROM heap_page_items(get_raw_page('subject', $b)) WHERE t_ctid IS NOT NULL AND lp = split_part(trim('()' from '$at'), ',', 2)::int")
     case $state in "4 0 "*) ;; "4 "*" 0") found="$state"; break ;; esac; done
   echo "   on the standby, page $b: marked for everybody, the row's transaction, and whether it is noted as void: ${state:-none}"
-  if [ -z "$found" ]; then [ "$(q "SHOW data_checksums")" = on ] || die "no such row came about: this shows nothing"; echo "   (with checksums the log brings the note too: no such row in 45 tries)"; fi
+  [ -n "$found" ] || die "no such row came about: this shows nothing"
   # Somebody on another page: a change of that one would bring the standby a whole image of it, with the note.
   erase 18123; q "DELETE FROM clean_pass"
-  if [ -n "$found" ]; then without "taken back"; rc=0; clean || rc=$?; echo "   without the question what became of it: exit $rc, $(why | cut -c1-200)"; rounds
+  without "taken back"; rc=0; clean || rc=$?; echo "   without the question what became of it: exit $rc, $(why | cut -c1-200)"; rounds
     state=$(docker exec "$STANDBY" psql -U postgres -d "$DB" -qAtXc "SELECT (SELECT flags & 4 FROM page_header(get_raw_page('subject', $b))) || ' ' || t_xmax || ' ' || (t_infomask & 2048) FROM heap_page_items(get_raw_page('subject', $b)) WHERE lp = split_part(trim('()' from '$at'), ',', 2)::int"); echo "   and the row there now: $state"
-    [ "$(left_in 1 left_on_standby)" -gt 0 ] || die "it was no suspect, so the case shows nothing"; without ""; erase 18124; q "DELETE FROM clean_pass"; fi
+    [ "$(left_in 1 left_on_standby)" -gt 0 ] || die "it was no suspect, so the case shows nothing"; without ""; erase 18124; q "DELETE FROM clean_pass"
   cleans "with it"; rounds; gone "with it"; }
 
 old_view() { # until somebody ends it

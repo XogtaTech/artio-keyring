@@ -37,9 +37,11 @@ COPY . .
 
 # CGO off is what allows a scratch image at all. The flags strip the symbol
 # table and the build path: a stack trace from a process that has held a DEK
-# should not carry the developer's directory layout.
+# should not carry the developer's directory layout. Nor is it a program that was built
+# with the tag leaveout, which is for tests alone and leaves checks of clean out.
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/artio-keyringd ./keyvault/cmd/artio-keyringd
+    go build -trimpath -ldflags="-s -w" -o /out/artio-keyringd ./keyvault/cmd/artio-keyringd && \
+    go version -m /out/artio-keyringd >/tmp/built && ! grep leaveout /tmp/built
 
 # A CA bundle for Postgres TLS. Copied from the builder rather than installed at
 # runtime, because the runtime has no package manager.

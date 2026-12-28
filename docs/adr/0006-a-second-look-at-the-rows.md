@@ -98,7 +98,7 @@ never good.
   and is made again.
 - With somebody who reads there for long, the replay waits, for ever if that setting is -1. With
   `hot_standby_feedback` on, the old rows stay on the primary as well. Then pages do not get good, or no answer comes.
-  The wait has an end, and what is said names who reads.
+  The wait has an end, one for all the rounds of a run together, and what is said names who reads.
 
 ### Whose word it is
 
@@ -155,8 +155,8 @@ every other program there is nothing that a flag, a variable or the linker could
 | Somebody who reads on the standby (`readers`) | clean if the replay goes first; otherwise pending until they are done | not tried |
 | Links all the while (`linked`) | it gets through, four times of four | not needed |
 
-`standbynote` and `marked` need a Postgres without checksums. With them no such row came about in 45
-tries, as the log then brings the note too, and a page that was changed on the disk is refused.
+`standbynote` and `marked` need a Postgres without checksums. With them (the default from Postgres 18)
+no such row came about in 45 tries, as the log then brings the note too, and a page that was changed on the disk is refused.
 
 Without a database: a file that is missing or too short, a page with a broken header, a line pointer that leads out of
 the page, and a place that was used again between reading and asking.

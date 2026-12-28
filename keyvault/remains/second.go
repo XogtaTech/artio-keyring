@@ -33,7 +33,7 @@ const (
 	lookPicked = 128  // and of those that are picked out
 )
 
-// lookWait is how much longer than the primary the standby may take for a round.
+// lookWait is how much longer than the primary the standby may take, for all the rounds of a run together.
 const lookWait = 30 * time.Minute
 
 // lookArg is what the primary asks a side for in a round.
@@ -519,6 +519,11 @@ func (r *run) second(ctx context.Context) error {
 		}
 	}
 	var state [2]LookState
+	limit := lookWait
+	if leftOut("long wait") {
+		limit = 5 * time.Second
+	}
+	left := limit
 	for round := 1; ; round++ {
 		for _, t := range tables {
 			how := ``
@@ -533,13 +538,15 @@ func (r *run) second(ctx context.Context) error {
 			return err
 		}
 		args[0].Round, args[1].Round = round, round
-		wait := lookWait
-		if leftOut("long wait") {
-			wait = 5 * time.Second
-		}
-		there, err := r.bothWithin(ctx, wait, "look", args[1], func() (err error) { state[0], err = r.look(ctx, args[0]); return err })
+		var own time.Time // when this side had looked
+		there, err := r.bothWithin(ctx, max(left, time.Millisecond), "look", args[1], func() (err error) {
+			state[0], err = r.look(ctx, args[0])
+			own = time.Now()
+			return err
+		})
+		left -= time.Since(own)
 		if errors.Is(err, errNoAnswer) {
-			return pending("the standby has not looked at its tables within %s after the primary had. Its replay may wait for somebody who reads there (pg_stat_activity on that host, max_standby_streaming_delay)", wait)
+			return pending("the standby has not looked at its tables within %s after the primary had, in %d rounds together. Its replay may wait for somebody who reads there (pg_stat_activity on that host, max_standby_streaming_delay)", limit, round)
 		} else if err != nil {
 			return err
 		}
@@ -557,7 +564,7 @@ func (r *run) second(ctx context.Context) error {
 	for i, st := range state {
 		where := []string{"on the primary", "on the standby"}[i]
 		if st.Left > 0 {
-			w := fmt.Sprintf("%d pages %s have rows that nobody sees any more, or could not be read: %s", st.Left, where, strings.Join(st.Named, "; "))
+			w := fmt.Sprintf("%d pages %s have rows that nobody sees any more, or could not be read: %s. If this comes each night, run it at a quieter hour", st.Left, where, strings.Join(st.Named, "; "))
 			if st.Readers != "" {
 				w += ". Open there for a while, and so perhaps what keeps them: " + st.Readers
 			}
