@@ -31,7 +31,7 @@ func (r *run) alone(ctx context.Context) error {
 		return fmt.Errorf("remains: looking for other databases: %w", err)
 	}
 	if len(databases) > 0 {
-		return pending("the server has another database, whose files can have what was erased: %s. Drop it", some(databases))
+		return pending("the server has another database, whose files can have what was erased: %s. After a restore it can be the vault as it was before, set aside, and the only good copy. It has to go, but only once the vault is right and nobody needs that one any more", some(databases))
 	}
 	own := []string{}
 	for _, m := range ownTable.FindAllStringSubmatch(pgschema.SQL, -1) {
@@ -56,7 +56,7 @@ func (r *run) alone(ctx context.Context) error {
 		if _, err := r.db.Exec(ctx, `UPDATE clean_pass SET origin = '' WHERE of_table = 'pg_statistic'`); err != nil {
 			return err
 		}
-		return pending("a table that is not the vault's can have what was erased: %s. Drop it; for large objects, unlink them and VACUUM FULL pg_largeobject", some(strangers))
+		return pending("a table that is not the vault's can have what was erased: %s. It has to go once somebody has seen whose it is and that nobody needs it. For large objects: unlink them, and then VACUUM FULL pg_largeobject", some(strangers))
 	}
 	return nil
 }

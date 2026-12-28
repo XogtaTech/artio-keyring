@@ -62,7 +62,7 @@ func (r *run) gather(ctx context.Context) error {
 		return err
 	}
 	if len(missing) > 0 {
-		return pending("a server that was here before is away, and its disk may still have what was erased: %s. If that is lost for good, or was made anew: artio-keyringd clean -forget server:<name> -by <who>", some(missing))
+		return pending("a server that was here before is away, and its disk may still have what was erased: %s. If it is being repaired or taken back, wait: it answers then. Only if it is lost for good, or was made anew with nothing left of its old directory: artio-keyringd clean -forget server:<name> -by <who>", some(missing))
 	}
 	return nil
 }
@@ -95,7 +95,7 @@ func (r *run) present(ctx context.Context) (string, error) {
 	}
 	switch {
 	case len(others) > 0:
-		return "", pending("a replication slot belongs to no standby, and what the log brings there still has what was erased: %s. Drop it", some(others))
+		return "", pending("a replication slot belongs to no standby that is at work, and what the log brings there still has what was erased: %s. It can be that of a standby that is just being made, or is awaited: then leave it, as that one needs it, and the next run looks again. pg_stat_replication says who uses it, pg_replication_slots what it keeps back. Only one that nobody needs has to go", some(others))
 	case len(there)+len(away) > 1:
 		// It has a copy for all that, and is asked for until somebody says what became of it.
 		for _, slot := range second {

@@ -393,7 +393,8 @@ Operational flags worth knowing:
     `pg_ident.conf`;
   - one synchronous standby with a replication slot, and no other slot;
   - a server that is the vault's alone: another database, or a table of anybody else's in it or in
-    `postgres`, keeps every erasure waiting until it is dropped. After a restore that is the database set aside;
+    `postgres`, keeps every erasure waiting until it is dropped. After a restore that is the database set aside,
+    which can be the only good copy: drop it only once the vault is right and nobody needs that one any more;
   - on the standby's host, a DSN of the primary for a login that may do one thing, over the
     address that the replication comes from:
     `GRANT EXECUTE ON FUNCTION clean_answered(bigint, int, text, text, pg_lsn, jsonb) TO <login>`,
