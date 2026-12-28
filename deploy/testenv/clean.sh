@@ -387,11 +387,13 @@ case_standbynote() {
     case $state in "4 0 "*) ;; "4 "*" 0") found="$state"; break ;; esac; done
   echo "   on the standby, page $b: marked for everybody, the row's transaction, and whether it is noted as void: ${state:-none}"
   [ -n "$found" ] || die "no such row came about: this shows nothing"
-  # Somebody on another page: a change of that one would bring the standby a whole image of it, with the note.
-  erase 18123; q "DELETE FROM clean_pass"
+  # Somebody on another page, wherever the cases before have left everybody: a change of that one would bring the standby a whole
+  # image of it, with the note.
+  far() { q "SELECT ltrim(split_part(subject_id, ':', 2), '0') FROM subject WHERE subject_id BETWEEN '$(id 1000)' AND '$(id 18999)' AND dek_ct IS NOT NULL ORDER BY abs(split_part(trim('()' from ctid::text), ',', 1)::int - $b) DESC, subject_id LIMIT 1"; }
+  erase "$(far)"; q "DELETE FROM clean_pass"
   without "taken back"; rc=0; clean || rc=$?; echo "   without the question what became of it: exit $rc, $(why | cut -c1-200)"; rounds
     state=$(docker exec "$STANDBY" psql -U postgres -d "$DB" -qAtXc "SELECT (SELECT flags & 4 FROM page_header(get_raw_page('subject', $b))) || ' ' || t_xmax || ' ' || (t_infomask & 2048) FROM heap_page_items(get_raw_page('subject', $b)) WHERE lp = split_part(trim('()' from '$at'), ',', 2)::int"); echo "   and the row there now: $state"
-    [ "$(left_in 1 left_on_standby)" -gt 0 ] || die "it was no suspect, so the case shows nothing"; without ""; erase 18124; q "DELETE FROM clean_pass"
+    [ "$(left_in 1 left_on_standby)" -gt 0 ] || die "it was no suspect, so the case shows nothing"; without ""; erase "$(far)"; q "DELETE FROM clean_pass"
   cleans "with it"; rounds; gone "with it"; }
 
 old_view() { # until somebody ends it
@@ -469,12 +471,18 @@ case_slots() {
   [ "$(q "SELECT relied_on IS NOT NULL FROM clean_run ORDER BY id DESC LIMIT 1")" = t ] || die "the run does not say what it relied on"
   erase 313; grep -q '"operators_word":\[{.*server:slot-other' "$W/erased" || die "the answer to an erasure does not say what an operator said: $(cat "$W/erased")"; cleans "the next"; }
 
-pin() { # pin <container's file name>: readers that keep the page of a person in use
+pin() { # pin <number>: readers that keep the page of a person in use
+  # Each in one session, which reads anew all the while: no transaction of theirs is older than a moment. With a session for each
+  # reading there were gaps, and in one that all had at once Postgres took the row.
   local blk; blk=$(q "SELECT split_part(trim('()' from ctid::text), ',', 1) FROM subject WHERE subject_id = '$(id "$1")'")
-  cat >"$W/pin.sh" <<P
-while [ ! -e /tmp/pinstop ]; do psql -U postgres -d $DB -qAt -c "BEGIN; DECLARE c CURSOR FOR SELECT subject_id FROM subject WHERE ctid >= '($blk,0)' AND ctid < '($((blk+1)),0)'; FETCH 1 FROM c; SELECT pg_sleep(0.6)" >/dev/null 2>&1; done
-P
-  docker exec "$PRIMARY" rm -f /tmp/pinstop; docker cp -q "$W/pin.sh" "$PRIMARY:/tmp/pin.sh"; for _ in 1 2 3 4 5; do docker exec -d "$PRIMARY" sh /tmp/pin.sh; done; sleep 1; }
+  cat >"$W/pin.sql" <<Q
+DO \$\$ DECLARE c refcursor; who text; BEGIN WHILE (SELECT size FROM pg_stat_file('/tmp/pinstop', true)) IS NULL LOOP
+  OPEN c FOR SELECT subject_id FROM subject WHERE ctid >= '($blk,0)' AND ctid < '($((blk+1)),0)'; FETCH c INTO who; PERFORM pg_sleep(0.5 + random() / 5); CLOSE c; COMMIT;
+END LOOP; END \$\$
+Q
+  docker exec "$PRIMARY" rm -f /tmp/pinstop; docker cp -q "$W/pin.sql" "$PRIMARY:/tmp/pin.sql"; docker exec -u root "$PRIMARY" chmod 644 /tmp/pin.sql
+  for _ in 1 2 3 4 5; do docker exec -d -e PGAPPNAME=pins "$PRIMARY" psql -U postgres -d "$DB" -q -f /tmp/pin.sql; done; sleep 1
+  [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'pins'")" = 5 ] || die "nobody keeps the page in use: this shows nothing"; }
 unpin() { docker exec "$PRIMARY" touch /tmp/pinstop; sleep 1; }
 forget_notes() { q "DELETE FROM erased_note"; q "DELETE FROM clean_pass"; }
 
