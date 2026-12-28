@@ -28,12 +28,13 @@ import (
 // page's free space, and the pass overwrites those.
 
 const (
-	lookRounds = 8
+	lookRounds = 8    // after so many a row that is still the same one is held by somebody
 	lookPages  = 1024 // that are asked about at once, one after the other in the table
 	lookPicked = 128  // and of those that are picked out
 )
 
-// lookWait is how much longer than the primary the standby may take, for all the rounds of a run together.
+// lookWait is for how long there are rounds after the first one, and how much longer than the primary the standby may take, for
+// all of them together.
 // It is far below the two hours that Artio's installer waits for a run, which has a pass and the log to do as well. And it is
 // enough: only the first round looks at every page, which at 50 million people is some minutes on a slow disk.
 const lookWait = 30 * time.Minute
@@ -51,6 +52,7 @@ type lookArg struct {
 type LookState struct {
 	Pages   int64             `json:"pages"`             // that were asked about
 	Left    int               `json:"left"`              // pages that were not good yet
+	Held    int               `json:"held,omitempty"`    // of these, the ones with a row that was the same in lookRounds rounds
 	Named   []string          `json:"named,omitempty"`   // some of them, and why
 	Path    map[string]string `json:"path,omitempty"`    // the file that each table is in
 	Readers string            `json:"readers,omitempty"` // who can keep rows there: open for longer than the round
@@ -61,8 +63,39 @@ type looking struct {
 	path  string
 	since uint64
 	all   bool             // every page is to be looked at yet
-	left  map[int64]string // the ones that were not good, and why
+	left  map[int64]*fault // the ones that were not good
 	pages int64            // that were asked about in this round
+}
+
+// fault is why a page is not good, and because of which rows. Beside steady work those are others each time, and once there is a
+// moment without any. A row that stays the same one is held, and more rounds do not help.
+type fault struct {
+	why  string
+	rows map[faulty]int // in how many rounds, one after the other
+}
+
+// faulty is a row, or none where it is the whole page that cannot be read.
+type faulty struct {
+	line uint16
+	xmin uint32
+}
+
+func (f *fault) rounds() (n int) {
+	for _, r := range f.rows {
+		n = max(n, r)
+	}
+	return n
+}
+
+func wholePage(why string) *fault { return &fault{why, map[faulty]int{{}: 1}} }
+
+// after counts on from the round before.
+func (f *fault) after(before *fault) {
+	if before != nil {
+		for r := range f.rows {
+			f.rows[r] += before.rows[r]
+		}
+	}
 }
 
 // look is this side's part in a round. The caller has made a checkpoint, and a standby has replayed the primary's.
@@ -101,14 +134,19 @@ func (s *side) look(ctx context.Context, arg lookArg) (out LookState, err error)
 			out.Named = append(out.Named, t.name+" was written anew meanwhile")
 			continue
 		}
-		maps.DeleteFunc(l.left, func(b int64, why string) bool { return why == notThere && b >= size })
+		maps.DeleteFunc(l.left, func(b int64, f *fault) bool { return f.why == notThere && b >= size })
 		out.Path[t.name] = path
 		out.Left += len(l.left)
-		for _, b := range slices.Sorted(maps.Keys(l.left)) {
-			if len(out.Named) == 6 {
-				break
+		pages := slices.SortedFunc(maps.Keys(l.left), func(a, b int64) int { // the ones that are held first
+			return cmp.Or(cmp.Compare(l.left[b].rounds(), l.left[a].rounds()), cmp.Compare(a, b))
+		})
+		for _, b := range pages {
+			if l.left[b].rounds() >= lookRounds {
+				out.Held++
 			}
-			out.Named = append(out.Named, fmt.Sprintf("%s, block %d: %s", t.name, b, l.left[b]))
+			if len(out.Named) < 6 {
+				out.Named = append(out.Named, fmt.Sprintf("%s, block %d: %s", t.name, b, l.left[b].why))
+			}
 		}
 	}
 	if out.Left > 0 {
@@ -137,7 +175,7 @@ const notThere = "it is not in the file"
 // lookAt looks at a table's pages that are still to be looked at, and leaves in l those that are not good.
 func (s *side) lookAt(ctx context.Context, table string, l *looking, blocks int64) error {
 	f := &filler{dir: s.DataDir, path: l.path}
-	left := map[int64]string{}
+	left := map[int64]*fault{}
 	if l.all {
 		for from := int64(0); from < blocks; {
 			n := min(lookPages, blocks-from, filePages-from%filePages)
@@ -154,13 +192,16 @@ func (s *side) lookAt(ctx context.Context, table string, l *looking, blocks int6
 			}
 		}
 	}
+	for b, f := range left {
+		f.after(l.left[b])
+	}
 	l.all, l.left = false, left
 	return nil
 }
 
 // lookOver is for a few pages: read, ask, compare. On a standby the question can be cancelled for the sake of the
 // replay, and is then put again, from the reading on.
-func (s *side) lookOver(ctx context.Context, f *filler, table string, l *looking, from, n int64, picked []int64, left map[int64]string) error {
+func (s *side) lookOver(ctx context.Context, f *filler, table string, l *looking, from, n int64, picked []int64, left map[int64]*fault) error {
 	for try := 1; ; try++ {
 		bad, asked, err := s.lookOnce(ctx, f, table, l.since, from, n, picked)
 		var pg *pgconn.PgError
@@ -186,14 +227,14 @@ type rowKey struct {
 	line  uint16
 }
 
-func (s *side) lookOnce(ctx context.Context, f *filler, table string, since uint64, from, n int64, picked []int64) (bad map[int64]string, asked int64, err error) {
-	bad = map[int64]string{}
+func (s *side) lookOnce(ctx context.Context, f *filler, table string, since uint64, from, n int64, picked []int64) (bad map[int64]*fault, asked int64, err error) {
+	bad = map[int64]*fault{}
 	there := map[rowKey]rowHead{}
 	take := func(b int64, page []byte) {
 		heads, why := understand(page)
 		switch {
 		case why != "":
-			bad[b] = why
+			bad[b] = wholePage(why)
 		case picked == nil && since != 0 && lsnOf(page) <= since: // good when it was looked at last, and as it was then
 		default:
 			asked++
@@ -210,7 +251,7 @@ func (s *side) lookOnce(ctx context.Context, f *filler, table string, since uint
 		}
 		for i := range n {
 			if page := data[i]; page == nil {
-				bad[b+i] = notThere
+				bad[b+i] = wholePage(notThere)
 			} else {
 				take(b+i, page)
 			}
@@ -289,17 +330,27 @@ func (s *side) lookOnce(ctx context.Context, f *filler, table string, since uint
 // One that is seen can still say that it was replaced: by a transaction that was taken back, which void knows, or on a
 // page that is marked wrongly as visible to everybody. Such a page also shows a row that was never committed: one with a
 // note of that, or by a maker that never knows to be taken back.
-func judge(there map[rowKey]rowHead, seen map[rowKey]uint32, void map[replaced]bool, never map[uint32]bool) map[int64]string {
-	bad := map[int64]string{}
+func judge(there map[rowKey]rowHead, seen map[rowKey]uint32, void map[replaced]bool, never map[uint32]bool) map[int64]*fault {
+	bad := map[int64]*fault{}
 	for k, h := range there {
 		by, is := h.replaced()
+		why := ""
 		if xmin, ok := seen[k]; !ok || xmin != h.xmin {
-			bad[int64(k.block)] = "row " + strconv.Itoa(int(k.line)) + " is seen by nobody"
+			why = "is seen by nobody"
 		} else if is && !void[by] {
-			bad[int64(k.block)] = "row " + strconv.Itoa(int(k.line)) + " says that it was replaced, and is seen"
+			why = "says that it was replaced, and is seen"
 		} else if note := h.info & (xminCommitted | xminInvalid); note == xminInvalid || note == 0 && never[h.xmin] {
-			bad[int64(k.block)] = "row " + strconv.Itoa(int(k.line)) + " was never committed, and is seen"
+			why = "was never committed, and is seen"
 		}
+		if why == "" {
+			continue
+		}
+		f := bad[int64(k.block)]
+		if f == nil {
+			f = &fault{"row " + strconv.Itoa(int(k.line)) + " " + why, map[faulty]int{}}
+			bad[int64(k.block)] = f
+		}
+		f.rows[faulty{k.line, h.xmin}] = 1
 	}
 	return bad
 }
@@ -526,7 +577,11 @@ func (r *run) second(ctx context.Context) error {
 		limit = 5 * time.Second
 	}
 	left := limit
-	for round := 1; ; round++ {
+	var began, last time.Time // of all the rounds, and of this one
+	round := 0
+	for {
+		round++
+		last = time.Now()
 		for _, t := range tables {
 			how := ``
 			if round == lookRounds/2 { // once to every page, also to those of which it is said that everybody sees them
@@ -554,10 +609,15 @@ func (r *run) second(ctx context.Context) error {
 		}
 		state[1] = there.Look
 		r.log.Info("second look", "run", r.id, "round", round, "pages", state[0].Pages, "left", state[0].Left, "pages_on_standby", state[1].Pages, "left_on_standby", state[1].Left)
-		if state[0].Left == 0 && state[1].Left == 0 || round == lookRounds {
+		// How many pages are being changed just when they are looked at is for the work beside it to say, and each round has a
+		// chance of its own. So the time decides. No more than half of it goes to this: there is a VACUUM in each round.
+		if round == 1 {
+			began = time.Now()
+		}
+		if state[0].Left+state[1].Left == 0 || state[0].Held+state[1].Held > 0 || time.Since(began) > limit {
 			break
 		}
-		if err := pause(ctx, time.Duration(round)*200*time.Millisecond); err != nil {
+		if err := pause(ctx, min(max(time.Duration(round)*200*time.Millisecond, time.Since(last)), 10*time.Second)); err != nil {
 			return err
 		}
 	}
@@ -566,7 +626,12 @@ func (r *run) second(ctx context.Context) error {
 	for i, st := range state {
 		where := []string{"on the primary", "on the standby"}[i]
 		if st.Left > 0 {
-			w := fmt.Sprintf("%d pages %s have rows that nobody sees any more, or could not be read: %s. If this comes each night, run it at a quieter hour", st.Left, where, strings.Join(st.Named, "; "))
+			w := fmt.Sprintf("%d pages %s have rows that nobody sees any more, or could not be read: %s", st.Left, where, strings.Join(st.Named, "; "))
+			if st.Held > 0 {
+				w += fmt.Sprintf(". %d of them had the same one in %d looks, so somebody keeps it, or VACUUM does not get at the page", st.Held, lookRounds)
+			} else {
+				w += fmt.Sprintf(". They were being changed at each of %d looks, in %s: if this comes each night, run it at a quieter hour", round, time.Since(began).Round(time.Second))
+			}
 			if st.Readers != "" {
 				w += ". Open there for a while, and so perhaps what keeps them: " + st.Readers
 			}

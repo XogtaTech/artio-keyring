@@ -7,6 +7,7 @@
 #   make dr-up test-clean            IMAGE=postgres:18-alpine for the other version
 #   CASES="late second" make ...     some of the cases alone, in this order
 #   GROUP=log make ...               the cases of one group; CI gives each group a pair of its own
+#   LOADERS=24 make ...              how many change people at once in the case load, 8 without it
 #   deploy/testenv/clean.sh groups   the names of the groups
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -184,9 +185,10 @@ X
   # Something in the free space of most pages, some without any row, and little room in many.
   people 100000 150000; people 150000 200000; q "UPDATE subject SET dek_version = dek_version"; q "VACUUM subject"; q "UPDATE subject SET dek_version = dek_version WHERE hashtext(subject_id) % 7 = 0"
   docker cp -q "$W/load.sql" "$PRIMARY:/tmp/load.sql"; docker cp -q "$W/add.sql" "$PRIMARY:/tmp/add.sql"; remember subject "$(some 300 301 14000)"; erase 300 301 14000; sees
-  docker exec "$PRIMARY" pgbench -U postgres -n -f /tmp/load.sql@99 -f /tmp/add.sql@1 -c 8 -j 4 -T 600 "$DB" >/dev/null 2>&1 & local load=$! rc=0
+  docker exec "$PRIMARY" pgbench -U postgres -n -f /tmp/load.sql@99 -f /tmp/add.sql@1 -c "${LOADERS:-8}" -j 4 -T 600 "$DB" >/dev/null 2>&1 & local load=$! rc=0
   sleep 1; clean || rc=$?; docker exec "$PRIMARY" pkill pgbench || true; wait $load 2>/dev/null || true
   [ $rc = 0 ] || die "under load: $(why)"
+  echo "   rounds of the second look: $(grep '"second look"' "$W/primary.log" | sed 's/.*"left":\([0-9]*\),.*"left_on_standby":\([0-9]*\).*/\1+\2/' | tr '\n' ' ')"
   echo "   pages that changed during a search: $(grep -o '"changed_meanwhile":[0-9]*' "$W/primary.log" | cut -d: -f2 | tr '\n' ' ')"; clear_of "after"; gone "under load"
   q "DELETE FROM dataset_sighting WHERE subject_id BETWEEN 'customer:100000' AND 'customer:199999'"; q "DELETE FROM subject WHERE subject_id LIKE 'load:%' OR subject_id BETWEEN 'customer:100000' AND 'customer:199999'"; }
 

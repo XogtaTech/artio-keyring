@@ -129,3 +129,37 @@ func TestARowIsJudgedByItsPlaceAndItsMaker(t *testing.T) {
 		}
 	}
 }
+
+// A page beside steady work has another such row each time. One that has the same row each time is held.
+func TestARowThatStaysIsToldFromSteadyWork(t *testing.T) {
+	look := func(rows ...rowKey) map[int64]*fault { // the second number is who made it
+		there := map[rowKey]rowHead{}
+		for _, r := range rows {
+			there[rowKey{5, r.line}] = rowHead{line: r.line, xmin: r.block}
+		}
+		return judge(there, nil, nil, nil)
+	}
+	steady, held, broken := look(rowKey{100, 1})[5], look(rowKey{100, 1})[5], wholePage(notThere)
+	for round := uint32(2); round <= lookRounds; round++ {
+		next := look(rowKey{100 + round, 1}, rowKey{100, uint16(round)})[5] // #nosec G115 -- a few
+		next.after(steady)
+		steady = next
+		next = look(rowKey{100 + round, 2}, rowKey{100, 1})[5]
+		next.after(held)
+		held = next
+		again := wholePage(notThere)
+		again.after(broken)
+		broken = again
+	}
+	if n := steady.rounds(); n != 1 {
+		t.Errorf("steady work: the same row in %d rounds", n)
+	}
+	if held.rounds() != lookRounds || broken.rounds() != lookRounds {
+		t.Errorf("held in %d rounds, not to be read in %d, want %d", held.rounds(), broken.rounds(), lookRounds)
+	}
+	gone := look(rowKey{300, 1})[5]
+	gone.after(held)
+	if gone.rounds() != 1 {
+		t.Error("the row went, and another one counts on from it")
+	}
+}

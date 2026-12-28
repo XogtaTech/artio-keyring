@@ -9,7 +9,8 @@ no evidence and says so. Nothing is lost by that: the next run with this release
 
 ### Added
 - **`clean` looks at the rows a second time, in another way** (ADR 0006). It asks Postgres which rows people see, on both servers,
-  and does not go by the numbers of transactions alone. A run can wait up to 30 minutes for the standby with that. Somebody who
+  and does not go by the numbers of transactions alone. Beside steady work it looks again for up to 30 minutes at the pages that
+  are being changed, and a run can wait as long for the standby. Somebody who
   reads on the standby for a long time can hold it up: then the run is pending and says so.
 - An index file that the vault does not know of is noted on its host before a daemon uses it, and `clean` reads that
   (`-index-notes`, ADR 0005).

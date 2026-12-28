@@ -46,8 +46,20 @@ the pass begins.
 ### The rounds
 
 Beside steady work there are always suspects: rows that were changed a moment ago. So there are rounds. The primary
-has a `VACUUM` and a checkpoint, and both sides look at the pages that are not good yet. After eight rounds the run is
-pending and names what is left.
+has a `VACUUM` and a checkpoint, and both sides look at the pages that are not good yet.
+
+How many are changed just between the `VACUUM` and the look is for the work beside it to say. Measured, with some thousand
+people out of 100,000 changed in each second: up to half of the pages stay over from one round to the next, on 17 and on 18.
+Each round has its own chance, and a longer pause before it changes nothing in that. So no number of rounds is enough for
+every vault. The time decides,
+30 minutes after the first round, and what is left is named then. There is a pause as long as the round was, up to 10 s, so
+that no more than half of the time goes to this.
+
+**A row that is the same one in eight rounds is another matter.** Steady work leaves another row each time. This one is held, by
+an open transaction or a reader on its page, and the run is pending at once. Tried in thought and not built: a lock on the
+rows of the last page, for the time of a `VACUUM`. It writes a lock into each of them, which is what can deceive the first
+look, and holds up whoever changes these people. In the vault no page is changed all the time: a new person goes to the last page
+until that is full, and a rotation comes by once.
 
 **A page has to be good only once in a run.** What a run is about is older than the run. If the page has none of it
 left at one moment, it gets none later: no new version of a row has an old form of a key, and rows do not go from one
