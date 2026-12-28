@@ -98,7 +98,8 @@ never good.
   and is made again.
 - With somebody who reads there for long, the replay waits, for ever if that setting is -1. With
   `hot_standby_feedback` on, the old rows stay on the primary as well. Then pages do not get good, or no answer comes.
-  The wait has an end, one for all the rounds of a run together, and what is said names who reads.
+  The wait has an end: 30 minutes for all the rounds of a run together, as Artio's installer waits two
+  hours at most for the whole run. And what is said names who reads.
 
 ### Whose word it is
 

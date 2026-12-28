@@ -34,6 +34,8 @@ const (
 )
 
 // lookWait is how much longer than the primary the standby may take, for all the rounds of a run together.
+// It is far below the two hours that Artio's installer waits for a run, which has a pass and the log to do as well. And it is
+// enough: only the first round looks at every page, which at 50 million people is some minutes on a slow disk.
 const lookWait = 30 * time.Minute
 
 // lookArg is what the primary asks a side for in a round.
