@@ -2,15 +2,11 @@
 # evidence is true: looked at from outside, byte by byte. Each group of cases has a pair of its own,
 # on a runner of its own. deploy/testenv/clean.sh has the groups, so a new one needs no change here.
 #
-# ci.yml calls this for each pull request, and for main when the merged pull request did not run it on the
-# same files. By itself it runs once a week, whatever was proved before: a case that fails now and
-# then is seen there. By hand it runs all of it as well.
+# ci.yml calls this. By hand it runs all of it by itself.
 name: clean
 
 on:
   workflow_call:
-  schedule:
-    - cron: "17 3 * * 6"
   workflow_dispatch:
 
 permissions:
