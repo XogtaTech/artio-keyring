@@ -74,6 +74,9 @@ if [ "$(uname)" = Linux ] && { [ "$(id -u)" = 0 ] || [ "${CI:-}" = true ]; }; th
 	roots=ran
 fi
 
+echo "== each module by itself, with GOWORK=off"
+sh ci/standalone.sh
+
 echo "== shared proxy rule vectors"
 # testdata/proxy-conformance.json is a copy of artio-ingest's
 # docs/proxy-conformance.json, the test vectors of the estate's one outbound
