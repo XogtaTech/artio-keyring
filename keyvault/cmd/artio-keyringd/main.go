@@ -351,6 +351,11 @@ func main() {
 
 	if *migrate {
 		if err := pgstore.Migrate(ctx, pool, func(m string) { infof("%s", m) }); err != nil {
+			var not *pgstore.NotOurs
+			if errors.As(err, &not) { // for a person, who takes statements from it: as text, and not in one line of the log
+				fmt.Fprintf(os.Stderr, "\nartio-keyringd -migrate stops: %v\n\n", not)
+				fatalf("%v: %d of them are named above", pgstore.ErrNotOurs, not.Things())
+			}
 			fatalf("%v", err)
 		}
 		infof("schema applied")

@@ -38,6 +38,10 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, say func(string)) error {
 	if _, err := c.Exec(ctx, `SET synchronous_commit = local`); err != nil {
 		return fmt.Errorf("pgstore: setting up the connection: %w", err)
 	}
+	l, err := strangers(ctx, c, say)
+	if err != nil {
+		return err
+	}
 	if err := alone(ctx, c, say); err != nil {
 		return err
 	}
@@ -63,7 +67,14 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, say func(string)) error {
 		// way round, and Postgres would end one of the two as a deadlock: a request, mostly.
 		apply = []string{`LOCK TABLE ` + first + ` IN SHARE ROW EXCLUSIVE MODE`, pgschema.SQL}
 	}
-	if err := change(ctx, c, apply...); err != nil {
+	if err := changeBy(ctx, c, func(tx pgx.Tx) error {
+		for _, q := range apply {
+			if _, err := tx.Exec(ctx, q); err != nil {
+				return err
+			}
+		}
+		return l.sameAsFresh(ctx, tx)
+	}); err != nil {
 		return fmt.Errorf("pgstore: applying the schema: %w", err)
 	}
 	if err := withoutKeyStatistics(ctx, c, say); err != nil {
@@ -202,14 +213,23 @@ var lockTries = 30
 // everybody who comes after it waits as well, so it gives up soon and tries again. Two
 // seconds, as an autovacuum gives way after one (deadlock_timeout).
 func change(ctx context.Context, c *pgx.Conn, statements ...string) error {
+	return changeBy(ctx, c, func(tx pgx.Tx) error {
+		for _, q := range statements {
+			if _, err := tx.Exec(ctx, q); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func changeBy(ctx context.Context, c *pgx.Conn, do func(pgx.Tx) error) error {
 	for try := 1; ; try++ {
 		err := pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
-			for _, q := range append([]string{`SET LOCAL lock_timeout = '2s'`}, statements...) {
-				if _, err := tx.Exec(ctx, q); err != nil {
-					return err
-				}
+			if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
+				return err
 			}
-			return nil
+			return do(tx)
 		})
 		var pg *pgconn.PgError
 		if err == nil || !errors.As(err, &pg) || pg.Code != "55P03" && pg.Code != "40P01" { // lock_not_available, deadlock_detected

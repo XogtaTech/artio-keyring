@@ -13,6 +13,10 @@ Until each vault has this version: activate a set right after it was prepared, a
 directory until the vault has restarted on the new set and `key-set check` opens every key. Give `key-set tidy` only then.
 To see that a vault is well now, run `key-set check`, and `artio-keyringd -check-keks` against the rows.
 
+**An upgrade stops if somebody added something of their own with the vault's login**, a view for a report for example. Take
+it away before, or give it to another login, in a schema of that login's. The vault that is running goes on meanwhile. The
+vault's login needs `CREATE` on its database, which the database's owner has.
+
 ### Fixed
 - **A key set goes live only when it opens to the vault's keys, and an earlier one is deleted only when the set in use
   has the same keys.** `key-set activate` compared names. A prepared set that was damaged on the disk before it was
@@ -21,6 +25,11 @@ To see that a vault is well now, run `key-set check`, and `artio-keyringd -check
   previous KMS answers. `activate` also sees to it that a move keeps its way back.
 - A KMS that does not answer: `activate` changes nothing and `tidy` keeps what it cannot compare. If the KMS is lost for
   good, state that with `-kms-lost` and the name of the set. `back` works without it, as before.
+- **`artio-keyringd -migrate` stops at what is not the vault's in its database**, before it changes or runs anything. It
+  compares the vault's tables with this release's own schema, and names what the vault's login made beside it: triggers,
+  views, functions, tables, extensions, and an index or a column that would keep the keys of erased people. In the vault's
+  own schema it names what any other login made. All that can run with the vault's rights, and outlives an install and a new
+  password. The message says how to look at each thing, how it goes, and where it can live instead.
 - The functions in the vault's database have a `search_path` of their own. Until now they took the caller's, in which something
   of the same name as a table of the vault or a function of Postgres could come first.
 
