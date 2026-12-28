@@ -1,0 +1,60 @@
+# make test-clean: what is left of erased keys goes from the files and the log of a pair, and the
+# evidence is true: looked at from outside, byte by byte. Each group of cases has a pair of its own,
+# on a runner of its own. deploy/testenv/clean.sh has the groups, so a new one needs no change here.
+#
+# ci.yml calls this for each pull request, and for main when the merged pull request did not run it on the
+# same files. By itself it runs once a week, whatever was proved before: a case that fails now and
+# then is seen there. By hand it runs all of it as well.
+name: clean
+
+on:
+  workflow_call:
+  schedule:
+    - cron: "17 3 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  groups:
+    name: groups
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      groups: ${{ steps.groups.outputs.groups }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: groups
+        run: |
+          set -euo pipefail
+          groups=$(deploy/testenv/clean.sh groups | jq -Rnc '[inputs]')
+          echo "groups=$groups" | tee -a "$GITHUB_OUTPUT"
+
+  clean:
+    needs: groups
+    name: Erased keys leave Postgres ${{ matrix.postgres }}, ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["17", "18"]
+        group: ${{ fromJSON(needs.groups.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+      # The daemon locks its keys in memory and refuses to start where it cannot.
+      - run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          make dr-up test-clean
+        env:
+          IMAGE: postgres:${{ matrix.postgres }}-alpine
+          GROUP: ${{ matrix.group }}

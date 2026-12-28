@@ -23,11 +23,14 @@ name: ci
 # it, the six security-scan checks of security.yml (semgrep; gosec,
 # govulncheck; bandit, pip-audit; trivy, osv-scanner; checkov, hadolint,
 # shellcheck, actionlint; gitleaks). A branch is checked by its pull request,
-# so a push runs CI only on main.
+# so a push runs CI only on main, and there not the
+# long clean test when the merged pull request ran it on the same files. For a draft that test does not
+# run either, and ci-required fails: it runs once the draft is marked ready, and on each push from then on.
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -224,30 +227,40 @@ jobs:
           docker logs --tail 80 artio-keyring-pg-primary || true
           docker logs --tail 80 artio-keyring-pg-standby || true
 
-  # What is left of erased keys goes from the files and the log of a pair, and the evidence is
-  # true: looked at from outside, byte by byte. It promotes the standby at the end.
-  clean:
+  # After a merge: whether the pull request already ran the test below on the same files (ci/proved.sh). It
+  # only reads, and whatever is not clear is proved=false.
+  proved:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    name: Erased keys leave Postgres ${{ matrix.postgres }} (make test-clean)
+    if: github.event_name == 'push' && needs.changes.outputs.code == 'true'
+    name: proved
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        postgres: ["17", "18"]
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    outputs:
+      proved: ${{ steps.proved.outputs.proved }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.work
-          cache-dependency-path: "**/go.sum"
-      # The daemon locks its keys in memory and refuses to start where it cannot.
-      - run: |
-          sudo prlimit --pid $$ --memlock=unlimited:unlimited
-          make dr-up test-clean
+          persist-credentials: false
+      - id: proved
         env:
-          IMAGE: postgres:${{ matrix.postgres }}-alpine
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          names=()
+          for group in $(deploy/testenv/clean.sh groups); do
+            for postgres in 17 18; do names+=("clean / Erased keys leave Postgres $postgres, $group"); done
+          done
+          ci/proved.sh "$GITHUB_SHA" "${names[@]}"
+
+  # What is left of erased keys goes from the files and the log of a pair (make test-clean). Not for a draft.
+  clean:
+    needs: [changes, proved]
+    if: ${{ !cancelled() && needs.changes.outputs.code == 'true' && needs.proved.outputs.proved != 'true' && !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
+    uses: ./.github/workflows/clean.yml
 
   # The same daemon test with each cloud's KMS, simulated on the runner
   # (kms/kmstest/cloudfake). No cloud is asked, and none is proved by it.
@@ -310,9 +323,11 @@ jobs:
   # security-scan checks of security.yml). It fails unless changes
   # succeeded and every other job succeeded, or was skipped because the
   # change was Markdown alone (code=false). Cancelled or failed always fails.
+  # clean may also be skipped after a merge, when proved says that the pull
+  # request ran it on the same files. proved itself runs only after a merge.
   ci-required:
     name: ci-required
-    needs: [changes, check, govulncheck, dr, clouds, cloud-switch, clean]
+    needs: [changes, check, govulncheck, dr, clouds, cloud-switch, proved, clean]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -320,12 +335,17 @@ jobs:
       - name: Every job passed, or skipped for a Markdown-only change
         env:
           NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           set -euo pipefail
           printf '%s\n' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          [ "$DRAFT" != true ] || echo "A draft: the clean test runs once it is marked ready, and this check fails until then."
           printf '%s\n' "$NEEDS" | jq -e '
             (.changes.outputs.code // "") as $code
+            | (env.EVENT == "push" and .proved.result == "success" and .proved.outputs.proved == "true") as $proved
             | (.changes.result == "success")
               and ($code == "true" or $code == "false")
-              and ([to_entries[] | select(.key != "changes") | .value.result
-                    | . == "success" or (. == "skipped" and $code == "false")] | all)'
+              and ([to_entries[] | select(.key != "changes") | .key as $job | .value.result
+                    | . == "success" or (. == "skipped" and ($code == "false"
+                        or ($job == "clean" and $proved) or ($job == "proved" and env.EVENT != "push")))] | all)'
