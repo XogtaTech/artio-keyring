@@ -25,7 +25,7 @@ func TestAnErasureStandsWhateverCannotBeRead(t *testing.T) {
 	quiet(`DROP OWNED BY ` + login + ` CASCADE`)
 	quiet(`DROP ROLE ` + login)
 	do(t, admin, `CREATE ROLE `+login+` LOGIN PASSWORD 'plain'`)
-	do(t, admin, `CREATE SCHEMA `+login+` AUTHORIZATION `+login)
+	do(t, admin, `CREATE SCHEMA `+login+` AUTHORIZATION `+login, `GRANT CREATE ON DATABASE `+database+` TO `+login)
 	do(t, admin, `REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC`)
 	t.Cleanup(func() {
 		quiet(`GRANT EXECUTE ON FUNCTION pg_control_system() TO PUBLIC`)

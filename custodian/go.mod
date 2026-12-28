@@ -2,4 +2,4 @@ module github.com/xogtatech/artio-keyring/custodian
 
 go 1.26
 
-require github.com/xogtatech/artio-keyring/core v1.8.0
+require github.com/xogtatech/artio-keyring/core v1.8.1

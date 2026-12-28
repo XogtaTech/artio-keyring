@@ -560,8 +560,21 @@ case_failover() {
   [ $rc != 0 ] || die "evidence, across a failover"; waits 800; [ "$(r "SELECT live_store_gone_at IS NULL FROM erasure_event WHERE subject_id = '$(id 800)'")" = t ] || die "evidence on the new primary"
   echo "   no evidence: $(why | cut -c1-150)"
 
+  say "the old primary does not know it, and writes nothing by itself"
+  # One commit there, and it is ahead of the new primary and cannot follow it again. As after a loss of power: the programs
+  # start, are left alone, are called as each night, and stop.
+  local at; docker exec "$PRIMARY" psql -U postgres -qAt -c "ALTER SYSTEM SET autovacuum = off" -c "SELECT pg_reload_conf()" >/dev/null; sleep 2; at=$(q "SELECT pg_current_wal_insert_lsn()")
+  sleep 3; stop; mkdir -p "$W/back"; start -kek-version $KEK_VERSION -index "$W/back/new.idx"; sleep 12; grep -q "no standby is in sync, so nothing is written" "$W/daemon.log" || die "the daemon does not say it: $(tail -n 3 "$W/daemon.log")"
+  "$W/artio-keyringd" -dev-allow-unprotected-memory -kek-version $KEK_VERSION -index "$W/back/other.idx" -build-index >"$W/b.log" 2>&1 && die "an index file that nobody knows of"; grep -q "is a new one" "$W/b.log" || die "building: $(tail -n 1 "$W/b.log")"
+  "$W/artio-keyringd" -dev-allow-unprotected-memory -kek-version $KEK_VERSION -index "$W/back/other.idx" -build-index -when-it-pays >"$W/b.log" 2>&1 || die "each night: $(tail -n 1 "$W/b.log")"
+  rc=0; side "$PRIMARY" >"$W/primary.log" 2>&1 || rc=$?; [ $rc = 3 ] || die "clean: exit $rc, $(why)"; echo "   clean says: $(why | cut -c1-150)"; stop
+  docker exec "$PRIMARY" psql -U postgres -qAtc "SELECT pg_switch_wal()" >/dev/null; docker exec -u postgres "$PRIMARY" sh -c "pg_waldump -p $DATA/pg_wal -s $at 2>/dev/null | grep 'rmgr: Transaction' | grep COMMIT" >"$W/commits" || true
+  [ ! -s "$W/commits" ] || die "it wrote something: $(cat "$W/commits")"
+  local_commit psql -U postgres -c "SELECT pg_logical_emit_message(true, 'test', 'x')"; docker exec "$PRIMARY" psql -U postgres -qAtc "SELECT pg_switch_wal()" >/dev/null
+  docker exec -u postgres "$PRIMARY" sh -c "pg_waldump -p $DATA/pg_wal -s $at 2>/dev/null | grep 'rmgr: Transaction' | grep -c COMMIT" | grep -qx 1 || die "a commit is not seen: this shows nothing"; echo "   no commit since $at"
+
   say "after it: the standby is the primary, with a new standby, and the old primary is away"
-  stop; docker stop "$PRIMARY" >/dev/null; PRIMARY=$STANDBY STANDBY=$OTHER
+  docker stop "$PRIMARY" >/dev/null; PRIMARY=$STANDBY STANDBY=$OTHER
   docker exec "$PRIMARY" sh -c "grep -q 'host replication all all' $DATA/pg_hba.conf || echo 'host replication all all scram-sha-256' >>$DATA/pg_hba.conf"
   docker exec "$PRIMARY" psql -U postgres -qAt -c "ALTER SYSTEM SET synchronous_standby_names = 'other'" -c "SELECT pg_reload_conf()" >/dev/null; docker exec "$PRIMARY" rm -f $CONF
   new_standby; answers_at "$PRIMARY"; server "$PRIMARY"; server "$STANDBY"

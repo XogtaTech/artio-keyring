@@ -105,6 +105,22 @@ artio-keyringd -migrate
 artio-keyringd -addr :18090 -tls-cert … -tls-key … [-client-ca …]
 ```
 
+`-migrate` looks at the vault's database first, and stops at what is not the vault's. It compares each column,
+constraint, index, trigger and rule of its tables with this release's own schema, and names whatever else the vault's
+login made: a table, a view, a function, a schema, an extension. Whoever had that login can have left it. It runs with
+the vault's rights, or keeps the keys of people who are erased, and a new password does not take it away. Each is named,
+with the statement that removes it where that destroys no data. Nothing is changed, and a vault that is running goes on.
+Find out whose it is first.
+
+- The database is the vault's alone. A view for a report belongs to another login, which gets the right to read what it
+  needs, and it is in a schema of that login's: in the vault's own schema nothing may be another's, as the vault could
+  run a function there in the place of one of Postgres's. `-migrate` names the logins that have a right on the vault's
+  tables. An index of your own on the vault's tables has no place.
+- What a superuser made, an extension for example, is not looked at, but on the vault's own tables.
+- The vault's login needs `CREATE` on its database, for the schema that it is compared with. As the database's owner it
+  has that. The schema is made in a transaction and taken back.
+- What was set for the login or the database (`ALTER ROLE … SET`) is not looked at; Artio's installer sees to that.
+
 **The plain variables** (`ARTIO_KEYRING_KEK`, `ARTIO_KEYRING_API_TOKEN`, …)
 are refused by default. A variable is readable by anything that can read the
 process environment: `/proc/<pid>/environ`, `docker inspect`, a crash reporter,
@@ -365,7 +381,7 @@ Operational flags worth knowing:
         -primary-dsn-file /etc/keyring/clean-dsn
 
   It runs as the account that Postgres runs as. It exits 0 when nothing waits, and 3 when something does;
-  `clean_run.why` and its log say what. It needs:
+  its log says what, and `clean_run.why`, but for a run while no standby is in sync: that one writes nothing at all. It needs:
   - in `postgresql.conf` on each host, behind every other line that sets `wal_keep_size` or
     `wal_recycle`: `include_if_exists = '/run/artio-keyring-clean/postgresql.conf'`, and that
     directory, writable for that account. Neither setting may be made with `ALTER SYSTEM`.
