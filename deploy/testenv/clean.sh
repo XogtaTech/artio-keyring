@@ -262,7 +262,7 @@ case_slots() {
   remember subject "$(some 310 311 312)"; erase 310 311 312; sees; pends "a slot that feeds an archive" "belongs to no standby.*: archive"; waits 310 311 312
   # As while a standby is made on that slot: then nothing is to be done to it.
   docker exec "$PRIMARY" pkill pg_receivewal; sleep 1; docker exec -d -u postgres -e PGAPPNAME=pg_basebackup "$PRIMARY" pg_receivewal -U postgres -D /tmp/archive -S archive; sleep 2
-  pends "a standby that is being made" "is being copied"; ! why | grep -qi "drop\|has to go" || die "it says to take the slot away: $(why)"
+  pends "a standby that is being made" "is being copied: pg_basebackup from this host since .* a copy that still has what was erased"; ! why | grep -qi "drop\|has to go" || die "it says to take the slot away: $(why)"
   docker exec "$PRIMARY" pkill pg_receivewal; sleep 1; q "SELECT pg_drop_replication_slot('archive')" >/dev/null
   new_standby; pends "a second standby" "looks after one standby, and here are 2 replication slots: other; standby1"
   docker stop "$OTHER" >/dev/null; pends "a second one that is away" "looks after one standby"; docker rm -fv "$OTHER" >/dev/null; q "SELECT pg_drop_replication_slot('other')" >/dev/null

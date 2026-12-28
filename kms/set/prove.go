@@ -250,7 +250,7 @@ func spare(ctx context.Context, log *slog.Logger, dir string, inUse *Active, key
 				return fmt.Errorf("it does not open, and does not say where its KMS is: %w", errors.Join(err, serr))
 			}
 			if here {
-				return fmt.Errorf("it does not open, though its KMS is the one in use, %s, which answers: %w. A file of it is damaged, or its login has ended. See with status and check that the set in use has every key that this one has, keep a copy of the directory, and then remove it by hand", s.KMS, err)
+				return fmt.Errorf("it does not open, though its KMS is the one in use, %s, which answers: %w. If its login has ended, renew that and run this again. Else a file of it is damaged: see with artio-keyringd -check-keks that the set in use opens the vault's rows, keep a copy of the directory, and then remove it by hand", s.KMS, err)
 			}
 			if !lost {
 				return fmt.Errorf("it does not open with its KMS, %s, so its keys were not compared: %w. If that KMS is lost for good, the operator can state that to this command with -kms-lost %s", s.KMS, err, filepath.Base(dir))
