@@ -36,10 +36,9 @@ func TestTheProgramMakesAVaultAndErases(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = admin.Close(context.Background()) }()
-	const name = "the_program"
-	drop := func() { _, _ = admin.Exec(context.Background(), `DROP DATABASE IF EXISTS `+name+` WITH (FORCE)`) }
+	drop := func() { _, _ = admin.Exec(context.Background(), `DROP DATABASE IF EXISTS the_program WITH (FORCE)`) }
 	drop()
-	if _, err := admin.Exec(ctx, `CREATE DATABASE `+name); err != nil {
+	if _, err := admin.Exec(ctx, `CREATE DATABASE the_program`); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(drop)
@@ -47,7 +46,7 @@ func TestTheProgramMakesAVaultAndErases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	at.Path = "/" + name
+	at.Path = "/the_program"
 	db, err := pgx.Connect(ctx, at.String())
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +65,8 @@ func TestTheProgramMakesAVaultAndErases(t *testing.T) {
 		}
 		env = append(env, v+"_FILE="+file)
 	}
-	run := exec.CommandContext(ctx, program, "-migrate") // #nosec G204 -- the program under test
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- test only: the program under test, which ci/standalone.sh names
+	run := exec.CommandContext(ctx, program, "-migrate") // #nosec G204 -- the program under test, which ci/standalone.sh names
 	run.Env = env
 	if out, err := run.CombinedOutput(); err != nil {
 		t.Fatalf("-migrate: %v\n%s", err, out)
@@ -83,7 +83,8 @@ func TestTheProgramMakesAVaultAndErases(t *testing.T) {
 		args = append(args, "-dev-allow-unprotected-memory")
 	}
 	var said bytes.Buffer
-	daemon := exec.CommandContext(ctx, program, args...) // #nosec G204 -- as above
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- test only: the program under test, which ci/standalone.sh names
+	daemon := exec.CommandContext(ctx, program, args...) // #nosec G204 -- the program under test, which ci/standalone.sh names
 	daemon.Env, daemon.Stdout, daemon.Stderr = env, &said, &said
 	if err := daemon.Start(); err != nil {
 		t.Fatal(err)
@@ -148,11 +149,13 @@ func TestTheProgramMakesAVaultAndErases(t *testing.T) {
 	}
 	for _, n := range names {
 		var there bool
+		// nosemgrep: go.lang.security.audit.sqli.pgx-sqli.pgx-sqli -- test only: a table's name, which Postgres has quoted
 		if err := db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+n+` r WHERE strpos(r::text, $1) > 0)`, hex.EncodeToString(key)).Scan(&there); err != nil || there {
 			t.Errorf("the key is in %s: %v, %v", n, there, err)
 		}
 	}
 	for _, n := range []string{"clean_run", "erased_note", "vault_dump", "dump_word"} {
+		// nosemgrep: go.lang.security.audit.sqli.pgx-sqli.pgx-sqli -- test only: one of the four names above
 		if _, err := db.Exec(ctx, `SELECT 1 FROM `+n); err != nil {
 			t.Errorf("the program was built with an older schema: %v", err)
 		}
