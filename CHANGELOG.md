@@ -21,6 +21,8 @@ To see that a vault is well now, run `key-set check`, and `artio-keyringd -check
   previous KMS answers. `activate` also sees to it that a move keeps its way back.
 - A KMS that does not answer: `activate` changes nothing and `tidy` keeps what it cannot compare. If the KMS is lost for
   good, state that with `-kms-lost` and the name of the set. `back` works without it, as before.
+- The functions in the vault's database have a `search_path` of their own. Until now they took the caller's, in which something
+  of the same name as a table of the vault or a function of Postgres could come first.
 
 ## v1.8.0
 

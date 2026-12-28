@@ -67,7 +67,7 @@ func (i identity) allowed(what, key string) bool {
 }
 
 func newWorld(t *testing.T) *world {
-	w := &world{t: t, kms: map[string]*kmstest.Memory{}, dir: t.TempDir()}
+	w := &world{t: t, kms: map[string]*kmstest.Memory{}, dir: tempDir(t)}
 	w.base = filepath.Join(w.dir, "vault")
 	if err := os.Mkdir(w.base, 0o700); err != nil {
 		t.Fatal(err)
