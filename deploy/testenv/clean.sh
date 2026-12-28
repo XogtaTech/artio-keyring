@@ -701,10 +701,12 @@ case_mixed() {
   # The file and its place are the old release's own.
   "$W/was/here" -dev-allow-unprotected-memory -index "$W/mix/a.idx" -build-index >"$W/b.log" 2>&1 || die "$(tail -n 1 "$W/b.log")"; old=$(place index mix/a.idx)
   local n=480; for d in "$W/was/here" "$W/artio-keyringd"; do daemon "$d"; for c in "now now" "now before" "before now" "before before"; do
-    ${c% *} "$PRIMARY"; ${c#* } "$STANDBY"; remember subject "$(some $n)"; erase $n; cleans "daemon ${d##*/}, clean $c"; clear_of "daemon ${d##*/}, clean $c"; gone "daemon ${d##*/}, clean $c"; n=$((n + 1)); done; done
+    ${c% *} "$PRIMARY"; ${c#* } "$STANDBY"; remember subject "$(some $n)"; erase $n
+    if [ "$c" = "now before" ]; then pends "the standby is of the release before" "of an earlier release, which does not know the second look"; waits $n; now "$STANDBY"; fi # a primary of that release does not ask for it
+    cleans "daemon ${d##*/}, clean $c"; clear_of "daemon ${d##*/}, clean $c"; gone "daemon ${d##*/}, clean $c"; n=$((n + 1)); done; done
   [ "$(place index mix/a.idx)" = "$old" ] || die "the file has another name after the upgrade: $(place index mix/a.idx)"
   # And with the daemon away none of them says that the key is gone.
-  stop; start; for c in "now now" "now before" "before now"; do ${c% *} "$PRIMARY"; ${c#* } "$STANDBY"; erase $n; pends "the daemon away, clean $c" "index file of a daemon can still"; waits $n; n=$((n + 1)); done
+  stop; start; for c in "now now" "before now" "before before"; do ${c% *} "$PRIMARY"; ${c#* } "$STANDBY"; erase $n; pends "the daemon away, clean $c" "index file of a daemon can still"; waits $n; n=$((n + 1)); done
   now "$PRIMARY"; now "$STANDBY"; daemon "$W/artio-keyringd"; cleans "with it back"; gone "with it back"
   stop; "$W/artio-keyringd" -index "$W/mix/a.idx" -delete-index >"$W/b.log" 2>&1 || die "$(tail -n 1 "$W/b.log")"; forget "$old"; rm -r "$W/mix"; start; }
 

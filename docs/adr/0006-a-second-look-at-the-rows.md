@@ -101,6 +101,9 @@ never good.
   The wait has an end: 30 minutes for all the rounds of a run together, as Artio's installer waits two
   hours at most for the whole run. And what is said names who reads.
 
+- **Two releases, during an upgrade.** A standby's side of an earlier release does not know this look. The run asks for that at
+  its beginning and is pending until both hosts have the same release. A primary of an earlier release does not ask for it.
+
 ### Whose word it is
 
 The answer comes with the rights of the tables' owner, as all that is asked of these tables (ADR 0005, "Whose

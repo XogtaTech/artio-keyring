@@ -46,6 +46,9 @@ func (r *run) gather(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if !there.Looks {
+		return pending("artio-keyringd on the host of the standby is of an earlier release, which does not know the second look at the rows. Bring both hosts to the same release: the next run gives the evidence")
+	}
 	if len(there.Feeds) > 0 {
 		return pending("the standby has standbys of its own, which cannot be asked from here: %s", some(there.Feeds))
 	}

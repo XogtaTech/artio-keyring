@@ -698,6 +698,8 @@ type Findings struct {
 	Feeds []string `json:"feeds,omitempty"`
 	// Server is that side's own name.
 	Server string `json:"server,omitempty"`
+	// Looks is that this side knows the second look (second.go). A release before it does not.
+	Looks bool `json:"looks,omitempty"`
 	// Why is what keeps that side from an answer.
 	Why string `json:"why,omitempty"`
 }
