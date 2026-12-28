@@ -405,8 +405,20 @@ Operational flags worth knowing:
   that was made anew.** Delete an index file with `-delete-index`. When the server is lost for good, or its old directory or
   the file deleted, say so on the primary's host: `clean -owner-dsn-file ... -forget server:<name> -by <who>`, or `-forget index:<name>`; `why` has
   the names. The evidence says that it relied on that, and on whom.
-  After an index file was moved, or a host was put back from an image, let its daemon run once with the standby in sync
-  before the next run of `clean`: from then on the vault knows of that file.
+  **An index file that the vault does not know of,** copied to where it is or from an image of a host: its daemon makes it
+  known at its start. While no standby is in sync it cannot, nor when it serves a standby, and leaves a note on its host,
+  for which whoever installs the host makes `/var/lib/artio-keyring-notes` (`-index-notes` for both): root's, with
+  `daemon` in it, which is the daemon's account's, and `clean`, which is Postgres's, all of mode 0755. `clean` gives no
+  evidence while there is such a note and its daemon does not answer. `-delete-index` takes the note away with the file.
+  Without that place, or with the database on another host, the daemon removes such a file and reads everything from the
+  database. **A file that no daemon has opened yet is known to nobody.** Nor does `clean` see
+  one on a disk that is not mounted: it looks as if it were gone, so mount the disk before the next run, or start its daemon.
+  **When a host is cloned or put back from an image,** before anything of Artio runs on it: give it another name than the
+  first one, and run `artio-keyringd -index <file> -delete-index` there and remove `<file>.name`. Then start its daemon, and
+  build its index with `-build-index`. Two hosts with one name and the index file at one path are told apart only while both
+  daemons are connected to the same server; with one on each server they are not, and one's word then counts for both.
+  **When a host gets another name** its index file counts as another one. `clean` then waits for the one with the old name
+  and says which `-forget` ends that, once no disk is left that has it.
   **At the upgrade** build each index file anew with `-build-index`, or delete it with `-delete-index`: nobody knows of one that
   an earlier release left and no daemon opens. A vault restored from a dump asks for the servers that
   the dump is from.

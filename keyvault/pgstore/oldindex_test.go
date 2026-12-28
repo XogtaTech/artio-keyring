@@ -224,14 +224,14 @@ func TestAnIndexFileThatCannotBeCleaned(t *testing.T) {
 	}
 
 	// And to be rid of all of it.
-	if _, err := DeleteIndex(ctx, path); !errors.Is(err, shardidx.ErrInUse) {
+	if _, err := DeleteIndex(ctx, path, ""); !errors.Is(err, shardidx.ErrInUse) {
 		t.Errorf("deleting the file of a daemon that is up: %v", err)
 	}
 	if err := daemon.index.mapped.Load().Close(); err != nil {
 		t.Fatal(err)
 	}
 	zeros := zeroed(t)
-	name, err := DeleteIndex(ctx, path)
+	name, err := DeleteIndex(ctx, path, "")
 	left, _ := os.ReadDir(filepath.Dir(path))
 	if err != nil || name != indexName(path) || len(left) != 1 || !strings.HasSuffix(left[0].Name(), ".name") || !zeros(path) {
 		t.Errorf("deleted: %q, %v; left are %v", name, err, left)

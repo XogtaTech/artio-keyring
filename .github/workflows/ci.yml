@@ -16,45 +16,62 @@
 
 name: ci
 
-# A change to Markdown alone runs no check (none reads it): the changes job
+# A change to Markdown, or to comments in a workflow, alone runs no check (none reads it): the changes job
 # finds that and the other jobs skip. ci-required needs every job of this
 # workflow: it passes only when each job succeeded, or was skipped because the
-# change was Markdown alone. Branch protection on main requires it and, beside
+# change was one of these alone. Branch protection on main requires it and, beside
 # it, the six security-scan checks of security.yml (semgrep; gosec,
 # govulncheck; bandit, pip-audit; trivy, osv-scanner; checkov, hadolint,
 # shellcheck, actionlint; gitleaks). A branch is checked by its pull request,
-# so a push runs CI only on main, and there not the
-# long clean test when the merged pull request ran it on the same files. For a draft that test does not
-# run either, and ci-required fails: it runs once the draft is marked ready, and on each push from then on.
+# so a push runs CI only on main, and there no check when the merged pull
+# request was green on the very same files (ci/proved.sh); whatever is not
+# clear runs all of them. Once a week, and by hand, all run on main whatever
+# was proved: a case that fails now and then is seen there. The long clean
+# test does not run for a draft, and ci-required fails for it: it runs once
+# the draft is marked ready, and on each push from then on.
 on:
   push:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "17 3 * * 6"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to a pull request ends the run before it. Each run on main is a group of its own: in one group a
+# third push would end the waiting run of the second, whose files were then never tested.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   # Which files changed: code=false only when every changed file is one the
-  # old workflow-level paths filter left out (Markdown). Anything else,
-  # including a push with no usable base, gives code=true.
+  # old workflow-level paths filter left out (Markdown), or a workflow that
+  # differs in its comments alone, or when a merge was proved by its pull
+  # request. Anything else, including a push with no usable base, gives
+  # code=true. long is code, but false for a draft.
   changes:
     name: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
-      code: ${{ steps.filter.outputs.code }}
+      code: ${{ steps.proved.outputs.proved == 'true' && 'false' || steps.filter.outputs.code }}
+      long: ${{ steps.proved.outputs.proved != 'true' && steps.filter.outputs.code == 'true' && github.event.pull_request.draft != true }}
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           filter: blob:none
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github
+            ci
           persist-credentials: false
 
       - name: Classify the changed files
@@ -67,15 +84,20 @@ jobs:
           PUSH_AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
-          range=""
+          range="" from="" to=""
           case "$EVENT" in
-            pull_request) range="$PR_BASE...$PR_HEAD" ;;
+            pull_request) range="$PR_BASE...$PR_HEAD" to=$PR_HEAD; from=$(git merge-base "$PR_BASE" "$PR_HEAD") || from="" ;;
             push)
               if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]; then
-                range="$PUSH_BEFORE..$PUSH_AFTER"
+                range="$PUSH_BEFORE..$PUSH_AFTER" from=$PUSH_BEFORE to=$PUSH_AFTER
               fi
               ;;
           esac
+          # The same to a YAML parser before and after: only comments differ. A comment inside "run:" is part of its text.
+          comments_only() {
+            local before after
+            before=$(git show "$from:$1" | yq -o=json) && after=$(git show "$to:$1" | yq -o=json) && [ -n "$before" ] && [ "$before" = "$after" ]
+          }
           code=true
           list="$RUNNER_TEMP/changed"
           if [ -n "$range" ] && git diff --name-only --no-renames -z "$range" > "$list" && [ -s "$list" ]; then
@@ -84,6 +106,7 @@ jobs:
               printf '%s\n' "$f"
               case "$f" in
                 *.md) ;;
+                .github/workflows/*.yml) comments_only "$f" || code=true ;;
                 *) code=true ;;
               esac
             done < "$list"
@@ -92,6 +115,13 @@ jobs:
           fi
           echo "code=$code"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      - name: Whether the merged pull request was green on these very files
+        id: proved
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/proved.sh "$GITHUB_SHA" ci-required || echo "it ended with $?, so every job runs"
 
   check:
     needs: changes
@@ -227,39 +257,10 @@ jobs:
           docker logs --tail 80 artio-keyring-pg-primary || true
           docker logs --tail 80 artio-keyring-pg-standby || true
 
-  # After a merge: whether the pull request already ran the test below on the same files (ci/proved.sh). It
-  # only reads, and whatever is not clear is proved=false.
-  proved:
-    needs: changes
-    if: github.event_name == 'push' && needs.changes.outputs.code == 'true'
-    name: proved
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      checks: read
-      pull-requests: read
-    outputs:
-      proved: ${{ steps.proved.outputs.proved }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: proved
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          names=()
-          for group in $(deploy/testenv/clean.sh groups); do
-            for postgres in 17 18; do names+=("clean / Erased keys leave Postgres $postgres, $group"); done
-          done
-          ci/proved.sh "$GITHUB_SHA" "${names[@]}"
-
   # What is left of erased keys goes from the files and the log of a pair (make test-clean). Not for a draft.
   clean:
-    needs: [changes, proved]
-    if: ${{ !cancelled() && needs.changes.outputs.code == 'true' && needs.proved.outputs.proved != 'true' && !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
+    needs: changes
+    if: needs.changes.outputs.long == 'true'
     uses: ./.github/workflows/clean.yml
 
   # The same daemon test with each cloud's KMS, simulated on the runner
@@ -322,30 +323,29 @@ jobs:
   # This workflow's required check (branch protection also requires the six
   # security-scan checks of security.yml). It fails unless changes
   # succeeded and every other job succeeded, or was skipped because the
-  # change was Markdown alone (code=false). Cancelled or failed always fails.
-  # clean may also be skipped after a merge, when proved says that the pull
-  # request ran it on the same files. proved itself runs only after a merge.
+  # change was Markdown or comments alone or was proved by its pull request (code=false).
+  # Cancelled or failed always fails, and so does a draft, whose clean test
+  # does not run, and a run started by hand on another branch than main.
   ci-required:
     name: ci-required
-    needs: [changes, check, govulncheck, dr, clouds, cloud-switch, proved, clean]
+    needs: [changes, check, govulncheck, dr, clouds, cloud-switch, clean]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Every job passed, or skipped for a Markdown-only change
+      - name: Every job passed, or none had anything to test
         env:
           NEEDS: ${{ toJSON(needs) }}
-          EVENT: ${{ github.event_name }}
           DRAFT: ${{ github.event.pull_request.draft }}
+          BY_HAND_ON: ${{ github.event_name == 'workflow_dispatch' && github.ref || '' }}
         run: |
           set -euo pipefail
           printf '%s\n' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           [ "$DRAFT" != true ] || echo "A draft: the clean test runs once it is marked ready, and this check fails until then."
+          case $BY_HAND_ON in "" | refs/heads/main) ;; *) echo "::error::Started by hand on a branch: this check fails here whatever the jobs said, as only the pull request's own run says whether the branch can be merged."; exit 1 ;; esac
           printf '%s\n' "$NEEDS" | jq -e '
             (.changes.outputs.code // "") as $code
-            | (env.EVENT == "push" and .proved.result == "success" and .proved.outputs.proved == "true") as $proved
             | (.changes.result == "success")
               and ($code == "true" or $code == "false")
-              and ([to_entries[] | select(.key != "changes") | .key as $job | .value.result
-                    | . == "success" or (. == "skipped" and ($code == "false"
-                        or ($job == "clean" and $proved) or ($job == "proved" and env.EVENT != "push")))] | all)'
+              and ([to_entries[] | select(.key != "changes") | .value.result
+                    | . == "success" or (. == "skipped" and $code == "false")] | all)'

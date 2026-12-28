@@ -28,18 +28,8 @@ const serverName = "pgsql_tmp.artio-keyring-name"
 
 // OwnName reads the name that is kept in a file, or makes one.
 func OwnName(file string) (string, error) {
-	raw, err := readPlain(file)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return "", fmt.Errorf("remains: reading the name of what is there: %w", err)
-	}
-	if name, on, ok := strings.Cut(strings.TrimSpace(string(raw)), " "); ok && len(name) == 16 {
-		at, err := os.Stat(file)
-		if err != nil {
-			return "", err
-		}
-		if on == inode(at) {
-			return name, nil
-		}
+	if name, err := NameThere(file); err != nil || name != "" {
+		return name, err
 	}
 	id := make([]byte, 8)
 	if _, err := rand.Read(id); err != nil {
@@ -73,6 +63,29 @@ func OwnName(file string) (string, error) {
 		return "", fmt.Errorf("remains: keeping the name of what is there: %w", err)
 	}
 	return name, nil
+}
+
+// isName is whether that is a name as OwnName makes one. What another account can write goes into no path and no message before.
+func isName(name string) bool { return len(name) == 16 && strings.Trim(name, "0123456789abcdef") == "" }
+
+// NameThere is the name that is kept in a file, and none where there is no such file, or one that came from elsewhere.
+func NameThere(file string) (string, error) {
+	raw, err := readPlain(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", fmt.Errorf("remains: reading the name of what is there: %w", err)
+	}
+	if name, on, ok := strings.Cut(strings.TrimSpace(string(raw)), " "); ok && isName(name) {
+		at, err := os.Stat(file)
+		if err != nil {
+			return "", err
+		}
+		if on == inode(at) {
+			return name, nil
+		}
+	}
+	return "", nil
 }
 
 // readPlain reads a small file, and nothing else that may be under that name.

@@ -233,7 +233,9 @@ func (s *side) step(ctx context.Context, run int64, what string, arg []byte) (ou
 		}
 		out.Files, err = s.stillFiles(ctx, files)
 	case "index":
-		out.Indexes, err = s.indexFiles(ctx, run)
+		if out.Indexes, err = s.indexFiles(ctx, run); err == nil {
+			out.Noted, err = s.notes(ctx, out.Clean)
+		}
 	case "settings":
 		if err := s.conf.set(ctx); err != nil {
 			return out, err

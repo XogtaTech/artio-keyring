@@ -13,11 +13,11 @@ cd "$(dirname "$0")/../.."
 PRIMARY=${PRIMARY:-artio-keyring-pg-primary} STANDBY=${STANDBY:-artio-keyring-pg-standby} PORT=${PORT:-5456} API=${API:-18093}
 NET=${NET:-artio-keyring-dr} IMAGE=${IMAGE:-postgres:17-alpine} OTHER=${OTHER:-${PRIMARY%-primary}-other} PORT_STANDBY=${PORT_STANDBY:-5457}
 DATA=/var/lib/postgresql/data CONF=/run/artio-keyring-clean/postgresql.conf
-ALL="hold simple purge load linked late second slots pinned index early rolledback forged alone locked pending cuts unnoted beside kek answers hostile failover restored"
+ALL="hold simple purge load linked late second slots pinned index early rolledback forged alone locked pending cuts unnoted noted onstandby renamed mixed beside kek answers hostile failover restored"
 # Those that change the pair for the ones after them, failover and restored, come last.
 GROUPS_OF_CASES="rows: hold simple purge load linked pinned early rolledback unnoted
 log: late second slots cuts beside
-index: index
+index: index noted onstandby renamed mixed
 servers: forged alone locked pending kek answers hostile failover restored"
 # Every case that is written here is in one group and in the whole, once. Or CI would leave it out, and nobody would see that.
 sorted() { tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort; }
@@ -450,6 +450,86 @@ case_beside() {
   cleans "without it"; clear_of "without it"; gone "without it"; }
 
 in_postgres() { docker exec "$PRIMARY" psql -U postgres -qAtXc "$1"; }
+# A daemon had an index file that the vault does not know of, and could not say so there. It has left a note on the host.
+case_noted() {
+  say "an index file that only a note on the host knows of"
+  local P=/var/lib/artio-keyring-notes c vault; vault=$(q "SELECT vault_id FROM vault_state")
+  erase 460; cleans "without that place"; gone "without that place"
+  for c in "$PRIMARY" "$STANDBY"; do docker exec -u root "$c" sh -c "mkdir -p $P/clean $P/daemon /tmp/idx && chown postgres $P/clean && chmod 755 $P $P/clean $P/daemon && touch /tmp/idx/a.idx"; done
+  erase 461; cleans "a place without a note"; for c in "$PRIMARY" "$STANDBY"; do docker exec "$c" grep -q "$(q "SELECT system_identifier FROM pg_control_system()")" $P/clean/sign || die "clean leaves no sign on $c"; done
+  note() { docker exec -u root "$1" sh -c "echo '{\"name\":\"$2\",\"file\":\"/tmp/idx/a.idx\",\"host\":\"h\",\"vault\":\"$vault\",\"since\":\"2026-01-02T03:04:05Z\"}' >$P/daemon/$2.json"; }
+  erase 462; for c in "$PRIMARY" "$STANDBY"; do
+    note "$c" 00112233445566aa; pends "a note on ${c##*-}" "index file that the vault does not know of.*/tmp/idx/a.idx"; waits 462; docker exec -u root "$c" rm $P/daemon/00112233445566aa.json; done
+  # Neither account follows what the other one can put there.
+  docker exec -u root "$PRIMARY" sh -c "echo '{}' >/tmp/elsewhere; ln -s /tmp/elsewhere $P/daemon/00112233445566ab.json"; pends "a link as a note" "cannot be read as it should be"; waits 462; docker exec -u root "$PRIMARY" rm $P/daemon/00112233445566ab.json
+  docker exec -u root "$PRIMARY" chmod 777 $P/clean; pends "a place where anybody writes" "cannot be read as it should be"; docker exec -u root "$PRIMARY" chmod 755 $P/clean
+  # Known now, or gone: then it is no reason any more.
+  note "$PRIMARY" 00112233445566ac; docker exec -u root "$PRIMARY" rm /tmp/idx/a.idx; cleans "the file is gone"; gone "the file is gone"
+  # In a directory that is closed to clean, as the installer makes it, clean cannot see that. The one that deletes the file takes the note away.
+  erase 463; for c in "$PRIMARY" "$STANDBY"; do docker exec -u root "$c" sh -c "mkdir -p /srv/closed && : >/srv/closed/a.idx && chown -R nobody /srv/closed $P/daemon && chmod 700 /srv/closed"
+    docker exec -u root "$c" sh -c "echo '{\"name\":\"00112233445566ad\",\"file\":\"/srv/closed/a.idx\",\"host\":\"h\",\"vault\":\"$vault\",\"since\":\"2026-01-02T03:04:05Z\"}' >$P/daemon/00112233445566ad.json"
+    pends "a closed directory on ${c##*-}" "index file that the vault does not know of.*/srv/closed/a.idx.*-delete-index"; waits 463
+    docker exec -u nobody "$c" keyring-clean -index /srv/closed/a.idx -index-notes $P -delete-index >"$W/b.log" 2>&1 || die "deleting it: $(tail -n 1 "$W/b.log")"
+    docker exec "$c" test ! -e $P/daemon/00112233445566ad.json || die "the note is still there"; done
+  cleans "once it is deleted"; gone "once it is deleted"
+  for c in "$PRIMARY" "$STANDBY"; do docker exec -u root "$c" rm -r $P; done; }
+
+# A daemon that serves a standby can never tell the vault of its file. It says that the file is clean, and the primary writes the rest down.
+case_onstandby() {
+  say "a daemon that serves a standby, with an index file that the vault does not know of"
+  local P=/var/lib/artio-keyring-notes S=/srv/reads f; mkdir -p "$W/ro/s"
+  "$W/artio-keyringd" -dev-allow-unprotected-memory -kek-version $KEK_VERSION -index "$W/ro/a.idx" -build-index >"$W/b.log" 2>&1 || die "$(tail -n 1 "$W/b.log")"; forget "$(place index ro/a.idx)"
+  cp "$W/ro/a.idx" "$W/kek" "$W/token" "$W/capability" "$W/ro/s/"; echo "postgres://$VAULT:vault@127.0.0.1:5432/$DB?sslmode=disable&pool_max_conns=4" >"$W/ro/s/dsn"
+  docker exec -u root "$STANDBY" sh -c "mkdir -p $P/clean $P/daemon && chown postgres $P/clean && chown nobody $P/daemon && chmod 755 $P $P/clean $P/daemon"; erase 464; cleans "so that clean has been there"
+  docker cp -q "$W/ro/s" "$STANDBY:$S"; docker cp -q "$W/clean" "$STANDBY:/usr/local/bin/reads"; docker exec -u root "$STANDBY" sh -c "chown -R nobody $S && chmod 755 /usr/local/bin/reads && chmod 700 $S && chmod 600 $S/*"
+  reads() { docker exec -d -u nobody -e ARTIO_KEYRING_DSN_FILE=$S/dsn -e ARTIO_KEYRING_KEK_FILE=$S/kek -e ARTIO_KEYRING_API_TOKEN_FILE=$S/token -e ARTIO_KEYRING_RESTRICTED_CAPABILITY_FILE=$S/capability "$STANDBY" \
+      sh -c "exec /usr/local/bin/reads -addr 127.0.0.1:18200 -dev-allow-plaintext -dev-allow-unprotected-memory -kek-version $KEK_VERSION -index $S/a.idx -index-notes $P >$S/log 2>&1"
+    for _ in $(seq 80); do docker exec "$STANDBY" wget -qO- http://127.0.0.1:18200/readyz >/dev/null 2>&1 && return; sleep 0.5; done; die "the daemon on the standby: $(docker exec -u root "$STANDBY" cat $S/log)"; }
+  noted() { docker exec "$STANDBY" sh -c "ls $P/daemon"; }; inside() { docker exec -u root "$STANDBY" looks "$S" /tmp/keys; }
+  reads; f=$(noted); [ -n "$f" ] || die "no note: $(docker exec -u root "$STANDBY" tail -n 3 $S/log)"; docker exec -u root "$STANDBY" pkill reads; sleep 1
+  remember subject "$(some 465)"; docker cp -q "$W/keys" "$STANDBY:/tmp/keys"; [ "$(inside)" != "$NONE" ] || die "the key is not in the file: this shows nothing"
+  erase 465; pends "that daemon is away" "index file that the vault does not know of.*$S/a.idx"; waits 465
+  reads; cleans "it is back"; gone "it is back"; [ "$(inside)" = "$NONE" ] || die "the key is in the file of the daemon on the standby: $(inside)"
+  q "SELECT about FROM clean_place WHERE kind = 'index' AND name = '${f%.json}'" | grep -q "^$S/a.idx on " || die "the vault does not know where the file is: $(q "SELECT name, about FROM clean_place WHERE kind = 'index'")"
+  for _ in $(seq 20); do [ -z "$(noted)" ] && break; sleep 0.5; done; [ -z "$(noted)" ] || die "the note is still there"
+  # With the name of that one a note cannot tell the vault another place.
+  docker exec -u root "$STANDBY" sh -c "touch /tmp/other.idx; echo '{\"name\":\"${f%.json}\",\"file\":\"/tmp/other.idx\",\"host\":\"h\",\"vault\":\"$(q "SELECT vault_id FROM vault_state")\",\"since\":\"2026-01-02T03:04:05Z\"}' >$P/daemon/$f"
+  erase 467; pends "a note with the name of another file" "/tmp/other.idx on h, and in the vault $S/a.idx on "; waits 467; docker exec -u root "$STANDBY" rm $P/daemon/$f; cleans "without that note"
+  docker exec -u root "$STANDBY" pkill reads; sleep 1; erase 466; pends "away again, and known" "index file of a daemon can still.*$S/a.idx"; waits 466
+  docker exec -u nobody "$STANDBY" reads -index $S/a.idx -index-notes $P -delete-index >"$W/b.log" 2>&1 || die "$(tail -n 1 "$W/b.log")"; forget "index:${f%.json}"; cleans "deleted"; gone "deleted"
+  docker exec -u root "$STANDBY" sh -c "rm -r $P $S /usr/local/bin/reads /tmp/keys"; rm -r "$W/ro"; }
+
+# The daemon's host gets another name. Its file is another one then, and somebody has to say that the old one is no more.
+case_renamed() {
+  say "a host with an index file gets another name"
+  local old new; mkdir -p "$W/ren"; index() { "$W/artio-keyringd" -dev-allow-unprotected-memory -index "$W/ren/a.idx" "$@" >"$W/b.log" 2>&1 || { tail -n 3 "$W/b.log"; die "$*"; }; }
+  index -build-index; stop; start -index "$W/ren/a.idx"; erase 470; cleans "before"; gone "before"
+  old=$(place index ren/a.idx); stop; q "UPDATE clean_place SET about = regexp_replace(about, ' on [^ ]*\$', ' on the-old-name') WHERE kind || ':' || name = '$old'"
+  start -index "$W/ren/a.idx"; for _ in $(seq 50); do [ "$(q "SELECT count(*) FROM clean_place WHERE about LIKE '%ren/a.idx%'")" = 2 ] && break; sleep 0.2; done; grep -q "at another place" "$W/daemon.log" || die "the daemon says nothing of it"
+  remember subject "$(some 471)"; erase 471; pends "the old name" "on the-old-name.*may have been given another name.*-forget $old "; waits 471
+  forget "$old"; cleans "once somebody has said so"; gone "once somebody has said so"; relied 471 '"forgotten"' "the-old-name"
+  new=$(place index ren/a.idx); stop; index -delete-index; rm -r "$W/ren"; forget "$new"; start; }
+
+# Two hosts are not upgraded at the same moment, and a daemon and its index file can be from before. v1.8.1 knows no notes.
+case_mixed() {
+  say "the release before on one side or the other"
+  local c d old was=v1.8.1; mkdir -p "$W/was" "$W/mix"
+  (cd "$W/was" && export GOWORK=off GOFLAGS=-mod=mod && go mod init was >/dev/null 2>&1 && go get "github.com/xogtatech/artio-keyring/keyvault@$was" >/dev/null 2>&1 &&
+    go build -o here github.com/xogtatech/artio-keyring/keyvault/cmd/artio-keyringd && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o linux github.com/xogtatech/artio-keyring/keyvault/cmd/artio-keyringd) || die "building $was"
+  "$W/was/here" -h 2>&1 | grep -q index-notes && die "$was knows of the notes: this shows nothing"
+  now() { docker cp -q "$W/clean" "$1:/usr/local/bin/keyring-clean"; }; before() { docker cp -q "$W/was/linux" "$1:/usr/local/bin/keyring-clean"; }
+  daemon() { stop; "$1" -addr "127.0.0.1:$API" -dev-allow-plaintext -dev-allow-unprotected-memory -index "$W/mix/a.idx" >"$W/daemon.log" 2>&1 & PID=$!
+    for _ in $(seq 60); do curl -sf "http://127.0.0.1:$API/readyz" >/dev/null && return; sleep 0.5; done; die "the daemon: $(tail -n 2 "$W/daemon.log")"; }
+  # The file and its place are the old release's own.
+  "$W/was/here" -dev-allow-unprotected-memory -index "$W/mix/a.idx" -build-index >"$W/b.log" 2>&1 || die "$(tail -n 1 "$W/b.log")"; old=$(place index mix/a.idx)
+  local n=480; for d in "$W/was/here" "$W/artio-keyringd"; do daemon "$d"; for c in "now now" "now before" "before now" "before before"; do
+    ${c% *} "$PRIMARY"; ${c#* } "$STANDBY"; remember subject "$(some $n)"; erase $n; cleans "daemon ${d##*/}, clean $c"; clear_of "daemon ${d##*/}, clean $c"; gone "daemon ${d##*/}, clean $c"; n=$((n + 1)); done; done
+  [ "$(place index mix/a.idx)" = "$old" ] || die "the file has another name after the upgrade: $(place index mix/a.idx)"
+  # And with the daemon away none of them says that the key is gone.
+  stop; start; for c in "now now" "now before" "before now"; do ${c% *} "$PRIMARY"; ${c#* } "$STANDBY"; erase $n; pends "the daemon away, clean $c" "index file of a daemon can still"; waits $n; n=$((n + 1)); done
+  now "$PRIMARY"; now "$STANDBY"; daemon "$W/artio-keyringd"; cleans "with it back"; gone "with it back"
+  stop; "$W/artio-keyringd" -index "$W/mix/a.idx" -delete-index >"$W/b.log" 2>&1 || die "$(tail -n 1 "$W/b.log")"; forget "$old"; rm -r "$W/mix"; start; }
+
 case_kek() {
   say "a rotation, and what has the forms from before it: free space, old statistics, copies"
   local k a who n

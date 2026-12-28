@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -111,7 +112,10 @@ func (s *Store) buildIndex(ctx context.Context, path string, still func() error)
 	}
 	// Before there is anything of it: no run says of an erased key that it is gone until a
 	// daemon has looked into this file, or an operator says that it is deleted.
-	name, err := remains.OwnName(path + ".name")
+	if _, err := remains.OwnName(path + ".name"); err != nil {
+		return 0, err
+	}
+	name, err := s.nameOf(ctx, path, slog.Default())
 	if err != nil {
 		return 0, err
 	}
@@ -124,9 +128,21 @@ func (s *Store) buildIndex(ctx context.Context, path string, still func() error)
 		return 0, err
 	}
 	// A standby that has just connected takes a moment until it counts.
-	known := false
+	host, abs := whereIs(path)
+	known, err := remains.Known(ctx, s.pool, "index", name, abs+" on "+host)
+	if err != nil {
+		return 0, err
+	}
+	if known {
+		if err := s.noteUnlessKept(ctx, name, path); err != nil {
+			return 0, err
+		}
+	}
 	for try := 1; !known; try++ {
-		if known, err = s.enterIndex(ctx, name, path); err != nil {
+		if known, err = s.enterIndex(ctx, name, path); err == nil && known {
+			known, err = s.standbyHas(ctx) // or the vault could forget it again, in a failover
+		}
+		if err != nil {
 			return 0, err
 		} else if known || try == enterTries {
 			break
