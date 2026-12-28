@@ -297,12 +297,15 @@ case_tidied() {
 # A run that ended early, and the next one: that begins where this look was through the last time, on each side for itself.
 case_again() {
   say "the next run looks at what changed since the last look that was through"
-  local rc all w n=284000; people $n $((n + 2)); erase 18130; q "DELETE FROM clean_pass"; cleans "the first one"; all=$(left_in 1 pages); erase 18131; cleans "the second one"
+  local rc all w t n=284000; people $n $((n + 2)); erase 18129; cleans "so that VACUUM has been to every page"; erase 18130; q "DELETE FROM clean_pass"; cleans "the first one"; all=$(left_in 1 pages); erase 18131; cleans "the second one"
   echo "   pages asked about: $all, and in the run after it: $(left_in 1 pages)"; [ "$(left_in 1 pages)" -lt $((all / 4)) ] || die "it looked at everything again"
   [ "$(q "SELECT count(*) FROM clean_pass WHERE of_table LIKE 'look at %'")" = 4 ] || die "not a record for each table and side: $(q "SELECT of_table FROM clean_pass")"
   for w in "first,place" "first"; do
     remember subject "$(some $n)"; pin $n; erase $n; q "DELETE FROM erased_note"; without "$w"; rc=0; clean || rc=$?; [ $rc = 3 ] || { unpin; die "VACUUM got it at once: this shows nothing"; }
-    rc=0; clean || rc=$?; unpin; level; echo "   without $w, the run after one that ended early: exit $rc, and on the primary: $(look "$PRIMARY"); $(why | cut -c1-120)"; rounds | head -1
+    # Without the place it goes on where the run before began, whatever that one saw. With checksums a reader can still change the
+    # page in that run, by noting there what became of a transaction. So the next one sees it once more, and one after that does not.
+    for t in 1 2 3 4 5; do rc=0; clean || rc=$?; [ $rc = 3 ] && [ "$w" != first ] || break; done
+    unpin; level; echo "   without $w, run $t after one that ended early: exit $rc, and on the primary: $(look "$PRIMARY"); $(why | cut -c1-120)"; rounds | head -1
     if [ "$w" = first ]; then [ $rc = 3 ] || die "the page was passed over"; else [ $rc = 0 ] || die "it was seen all the same: this shows nothing"; fi
     n=$((n + 1)); done
   without ""; q "DELETE FROM clean_pass"; erase 18135; cleans "at the end"; clear_of "at the end"; gone "at the end"; }
