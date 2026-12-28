@@ -125,16 +125,31 @@ vault's own identity and compares it. `activate` is where a change happens.
 | `request-switch`, `request-retire` | a target | the set in use, which has to open | it only writes a question |
 | `approve` | a request | the approver named in it | it runs where the approver's key is, after a yes |
 | `switch` | a target, a custodian, an approval | the approval against the pin in the keys, the open request, the expiry, the set in use, and every part of the target; the custodian's place against the target's | anything not in the approval is a refusal |
-| `retire` | an approval | the pin of the previous KMS in the keys, the vault and the move | another vault's or an earlier move's names something else |
+| `retire` | an approval | the pin of the previous KMS in the keys, the vault and the move; and, if that KMS answers, that its set has the same keys | another vault's or an earlier move's names something else |
 | `back` | nothing | the previous set against the pin in the keys in use, and that nobody retired it | it goes only where the vault was; the move it undoes is then in the set's history, so its approval is of a vault that is no more |
 | `add`, `rewrap` | a custodian, and the previous KMS's | their places against the ones in the keys | they wrap where the vault is already |
 | `remove` | versions | the database: no row is under one. The newest stays | it wraps nothing |
 | `identity` | a credential, for either KMS | its place against the one in the keys; it has to open them | the same KMS, by another credential |
-| `activate` | a prepared directory | that it was made from the state there is now; and again the approval, its expiry and the open request, or that the previous KMS is not retired | a directory kept from before, or from a copy, is of another state |
-| `tidy` | nothing | that no earlier set in use has a version the vault lacks; for one that was removed, that the database says once more that no row needs it | it removes files only. A vault that was not restarted since `remove` goes on writing rows under that version, so restart it first |
+| `activate` | a prepared directory | that it opens, with every key that the set in use has and the same ones, and so for the previous set; that it was made from the state there is now; and again the approval, its expiry and the open request, or that the previous KMS is not retired | a directory kept from before, or from a copy, is of another state |
+| `tidy` | nothing | that the set in use opens, and that each key of an earlier one is in it, compared and not by name; for one that was removed, that the database says once more that no row needs it | it removes files only. A vault that was not restarted since `remove` goes on writing rows under that version, so restart it first |
 | `check`, `status`, `digest` | nothing | | they change nothing |
 
 There is no command from a KMS to hex files.
+
+### A set that cannot be compared
+
+A key that is stored byte for byte as in the other set needs no second opening. Every other one does, and the KMS of
+that set has to answer. When it does not, `activate` changes nothing and `tidy` keeps the earlier set and says why. **That
+a KMS is silent is no reason to delete anything.**
+
+- `back` needs no word: the way back is compared with the previous set, as the KMS in use may be what is lost.
+- A KMS that is lost for good: a person states that with `-kms-lost` and the name of the directory, to `activate` for the
+  set in use and to `tidy` for an earlier one. Nothing can check it, so it counts for that one set. It does not help a set
+  that opens to another key, a prepared set or a set in use that does not open, or an earlier set whose KMS is the one in
+  use: that has just answered.
+- A set in use that turns out damaged: the vault does not start on it, and `tidy` deletes nothing. If an earlier directory
+  is there, stop the vault, let the link `active` name that one again, see with `check` that it
+  opens, and with `artio-keyringd -check-keks` that it has every version that rows are under: one may have been added since.
 
 ### A vault whose database keeps a record of its key versions
 

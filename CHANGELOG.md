@@ -2,6 +2,26 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.8.1
+
+**For every vault whose KEKs are in a KMS (`key-set`), of v1.7.0 to v1.8.0.** A vault with hex KEK files is not affected.
+Nobody can use this fault from outside. It takes a key file that is damaged on the disk, or a set that was copied in part,
+and then the vault's keys can be lost.
+
+### Before you upgrade
+Until each vault has this version: activate a set right after it was prepared, and not long after. Keep a copy of the key
+directory until the vault has restarted on the new set and `key-set check` opens every key. Give `key-set tidy` only then.
+To see that a vault is well now, run `key-set check`, and `artio-keyringd -check-keks` against the rows.
+
+### Fixed
+- **A key set goes live only when it opens to the vault's keys, and an earlier one is deleted only when the set in use
+  has the same keys.** `key-set activate` compared names. A prepared set that was damaged on the disk before it was
+  activated went live, and the vault did not start again. `key-set tidy` compared names as well, and could then delete the
+  earlier set, which was the last good one. Both now open the sets and compare each key. `retire` does too, when the
+  previous KMS answers. `activate` also sees to it that a move keeps its way back.
+- A KMS that does not answer: `activate` changes nothing and `tidy` keeps what it cannot compare. If the KMS is lost for
+  good, state that with `-kms-lost` and the name of the set. `back` works without it, as before.
+
 ## v1.8.0
 
 When a person is erased, their key can leave the files of the vault's hosts too, and not only its tables. A run of
