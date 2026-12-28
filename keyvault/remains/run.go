@@ -459,7 +459,7 @@ func (r *run) indexes(ctx context.Context) error {
 		return err
 	}
 	if len(missing) > 0 {
-		return pending("the index file of a daemon can still have an erased key: %s. A daemon that serves from it says so when it is clean; if that one is only stopped, as in a repair, start it again. Where there is none any more, run on that host: artio-keyringd -index <file> -delete-index, and then: artio-keyringd clean -forget index:<name> -by <who>", some(missing))
+		return pending("the index file of a daemon can still have an erased key: %s. Its daemon says so when it is clean: if that is only stopped, start it. Where there is none any more, run on that host: artio-keyringd -index <file> -delete-index, and then: artio-keyringd clean -forget index:<name> -by <who>", some(missing))
 	}
 	r.log.Info("every index file is clean", "run", r.id, "files", len(clean))
 	return nil
