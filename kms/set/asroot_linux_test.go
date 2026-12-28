@@ -65,13 +65,7 @@ func rootWorld(t *testing.T) *world {
 	if os.Geteuid() != 0 {
 		t.Skip("only for root")
 	}
-	w := newWorld(t)
-	for d := w.dir; d != "/tmp" && d != "/"; d = filepath.Dir(d) {
-		if err := os.Chmod(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return w
+	return newWorld(t)
 }
 
 // Root's commands in a directory of root's, which the service reads by its group: it can use every set

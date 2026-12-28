@@ -60,6 +60,12 @@ if [ "$(uname)" = Linux ] && { [ "$(id -u)" = 0 ] || [ "${CI:-}" = true ]; }; th
 	(cd kms && CGO_ENABLED=0 go test -c -o "$bins/set" ./set)
 	(cd kms && CGO_ENABLED=0 go test -c -o "$bins/kms" .)
 	(cd core && CGO_ENABLED=0 go test -c -o "$bins/secretenv" ./secretenv)
+	# Once with a TMPDIR that a group writes, as on a build host: the tests have to find another place, and
+	# may not change that one.
+	shared=$(mktemp -d); $as chgrp 1 "$shared"; $as chmod 775 "$shared"
+	out=$(cd "$bins" && $as env TMPDIR="$shared" ./set 2>&1) || { echo "$out" >&2; exit 1; }
+	[ "$($as stat -c %a "$shared")" = 775 ] || { echo "the tests changed the mode of TMPDIR" >&2; exit 1; }
+	$as rm -r "$shared"
 	for t in "set TestAsRootForAService" "set TestAsRootInOneThatWasTheServices" "set TestAsRootInADirectoryOfTheServices" "kms TestALoginOfRoots" "secretenv TestASecretOfRoots"; do
 		out=$(cd "$bins" && $as "./${t% *}" -test.v -test.run "^${t#* }\$" 2>&1) || { echo "$out" >&2; exit 1; }
 		echo "$out" | grep -- "^--- PASS: ${t#* } " || { echo "$out" >&2; echo "${t#* } did not run" >&2; exit 1; }

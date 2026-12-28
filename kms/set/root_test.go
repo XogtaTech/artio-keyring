@@ -11,6 +11,41 @@ import (
 	"github.com/xogtatech/artio-keyring/kms/open"
 )
 
+// tempDir is t.TempDir, and for root one below directories that nobody else can change, as it works in no other. TMPDIR can be
+// where a group writes, as on a build host.
+func tempDir(t *testing.T) string {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		return t.TempDir()
+	}
+	usable := func(dir string) bool { // the service, in a test, has to get there as well
+		for d := dir; ; d = filepath.Dir(d) {
+			if fi, err := os.Stat(d); err != nil || fi.Mode().Perm()&0o001 == 0 {
+				return false
+			}
+			if d == filepath.Dir(d) {
+				return fixed(dir) == nil
+			}
+		}
+	}
+	for _, in := range []string{os.TempDir(), "/var/tmp", "/tmp"} {
+		if !filepath.IsAbs(in) || !usable(in) {
+			continue
+		}
+		dir, err := os.MkdirTemp(in, "set-test-")
+		if err != nil {
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		if err := errors.Join(os.Chmod(dir, 0o755), os.Mkdir(filepath.Join(dir, "001"), 0o755)); err != nil { // #nosec G302 -- see usable
+			t.Fatal(err)
+		}
+		return filepath.Join(dir, "001")
+	}
+	t.Fatal("root works only below directories that nobody else can change, and neither TMPDIR nor /var/tmp nor /tmp is one")
+	return ""
+}
+
 // asIfRoot has everything here belong to root, but for what belongs says. The files are the test's own.
 func asIfRoot(t *testing.T, belongs map[string]int) {
 	t.Helper()
@@ -22,7 +57,7 @@ func asIfRoot(t *testing.T, belongs map[string]int) {
 
 // Root gives its commands only where nobody else can change anything.
 func TestRootWorksOnlyWhereNobodyElseCanChangeAnything(t *testing.T) {
-	theirs := filepath.Join(t.TempDir(), "theirs")
+	theirs := filepath.Join(tempDir(t), "theirs")
 	if err := os.MkdirAll(filepath.Join(theirs, "set-0123456789abcdef"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +169,7 @@ func snapshotOf(t *testing.T, dir string) (s string) {
 // What an identity names outside its own directory has to be something that the service may read itself:
 // root would read it for the service, and send it to the address that the identity names.
 func TestAnIdentityNamesNoFileThatTheServiceMayNotRead(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDir(t)
 	id := filepath.Join(dir, "id")
 	if err := os.Mkdir(id, 0o700); err != nil {
 		t.Fatal(err)
@@ -210,7 +245,7 @@ func TestAnIdentityNamesNoFileThatTheServiceMayNotRead(t *testing.T) {
 // A credential of Google's can name a file to be read. For root's command that is root's to say, and for a
 // daemon, whoever it runs as, it is as whoever mounted it wants it.
 func TestWhoMayNameAFileInACredential(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "google.json")
+	file := filepath.Join(tempDir(t), "google.json")
 	if err := os.WriteFile(file, []byte(`{"type":"external_account","audience":"a","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"https://sts.googleapis.com/v1/token","credential_source":{"file":"/root/x"}}`), 0o400); err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +270,7 @@ func TestWhoMayNameAFileInACredential(t *testing.T) {
 	}
 	// And a command of root's is one from its first look at the directory.
 	rootsCommand.Store(false)
-	_ = forRoot(t.TempDir())
+	_ = forRoot(tempDir(t))
 	if !rootsCommand.Load() {
 		t.Error("root's command is taken for a daemon")
 	}
