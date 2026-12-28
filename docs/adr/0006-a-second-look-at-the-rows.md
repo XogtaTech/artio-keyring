@@ -99,7 +99,8 @@ never good.
 - With somebody who reads there for long, the replay waits, for ever if that setting is -1. With
   `hot_standby_feedback` on, the old rows stay on the primary as well. Then pages do not get good, or no answer comes.
   The wait has an end: 30 minutes for all the rounds of a run together, as Artio's installer waits two
-  hours at most for the whole run. And what is said names who reads.
+  hours at most for the whole run. Every other question comes with the log too: when the standby has not gone on with that
+  for 30 minutes, the run is pending. What is said points to whoever reads there.
 
 - **Two releases, during an upgrade.** A standby's side of an earlier release does not know this look. The run asks for that at
   its beginning and is pending until both hosts have the same release. A primary of an earlier release does not ask for it.

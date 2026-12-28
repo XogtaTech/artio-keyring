@@ -347,7 +347,7 @@ case_behind() {
   # And one that has the erasure, but not what VACUUM did.
   n=$((n + 1)); remember subject "$(some $n)"; erase $n; q "DELETE FROM clean_pass"; without "long wait,wait"; held; there "SELECT pg_wal_replay_pause()" >/dev/null; let_go; until [ -n "$(why)" ] || ! kill -0 "$HERE" 2>/dev/null; do sleep 0.2; done
   echo "   held after the erasure, with 5 seconds to answer: $(why | cut -c1-230)"; there "SELECT pg_wal_replay_resume()" >/dev/null; ended || rc=$?
-  [ $rc = 3 ] && why | grep -q "has not looked at its tables" || die "exit $rc, $(why)"; waits $n; without ""; cleans "when it goes on"; clear_of "when it goes on"; gone "when it goes on"; }
+  [ $rc = 3 ] && why | grep -q "has not looked at its tables\|has not gone on with its log" || die "exit $rc, $(why)"; waits $n; without ""; cleans "when it goes on"; clear_of "when it goes on"; gone "when it goes on"; }
 held() { # begins a run whose first VACUUM has to wait until let_go
   psql_in >/dev/null 2>&1 <<Q & KEEPER=$!
 BEGIN; LOCK TABLE subject IN SHARE UPDATE EXCLUSIVE MODE; SELECT pg_advisory_lock(4713); SELECT pg_sleep(600);
@@ -360,8 +360,9 @@ let_go() { q "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'a
 # Somebody reads on the standby, with a view from before the erasure.
 reads_there() { # reads_there <delay> <feedback>
   there "ALTER SYSTEM SET max_standby_streaming_delay = '$1'"; there "ALTER SYSTEM SET hot_standby_feedback = $2"; there "SELECT pg_reload_conf()" >/dev/null; sleep 1
-  docker exec -d -u postgres -e PGAPPNAME=a-report "$STANDBY" psql -U postgres -d "$DB" -c "BEGIN ISOLATION LEVEL REPEATABLE READ" -c "SELECT count(*) FROM subject" -c "SELECT pg_sleep(600)"; sleep 2; [ "$(there "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'a-report'")" = 1 ] || die "nobody reads there: this shows nothing"; }
-read_out() { there "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'a-report'" >/dev/null; sleep 1; }
+  docker exec -d -u postgres -e PGAPPNAME=a-report "$STANDBY" psql -U postgres -d "$DB" -c "BEGIN ISOLATION LEVEL REPEATABLE READ" -c "SELECT count(*) FROM subject" -c "SELECT pg_sleep(600)"; sleep 2; REPORT=$(there "SELECT pid FROM pg_stat_activity WHERE application_name = 'a-report'"); [ -n "$REPORT" ] || die "nobody reads there: this shows nothing"; }
+# By its number: while the replay waits for them it can have locked the catalog, and then nobody new gets into this database.
+read_out() { docker exec -u root "$STANDBY" kill -TERM "$REPORT" 2>/dev/null || true; sleep 1; }
 case_readers() {
   say "somebody who reads on the standby"
   local rc n=286000; people $n $((n + 4)); level

@@ -134,17 +134,21 @@ func (r *run) stillThere(ctx context.Context) error {
 // atWork is that the program on the standby's host is connected, to answer. It stays so from
 // its beginning to its end, so there is no waiting for one that has gone.
 func (r *run) atWork(ctx context.Context) error {
-	look := func() (there bool, behind string, err error) { // behind is how far the standby has replayed, if there is more
-		err = r.super.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_replication_slots s ON s.slot_name = $2
-		  JOIN pg_stat_replication p ON p.pid = s.active_pid
-		 WHERE a.application_name = $1 AND a.client_addr IS NOT DISTINCT FROM p.client_addr),
-		 coalesce((SELECT p.replay_lsn::text FROM pg_stat_replication p JOIN pg_replication_slots s ON s.active_pid = p.pid AND s.slot_name = $2 WHERE p.replay_lsn < p.flush_lsn), '')`,
-			answering, r.standby).Scan(&there, &behind)
-		return there, behind, err
+	var there bool
+	look := func() (behind string, err error) {
+		if err := r.super.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN pg_replication_slots s ON s.slot_name = $2
+			  JOIN pg_stat_replication p ON p.pid = s.active_pid
+			 WHERE a.application_name = $1 AND a.client_addr IS NOT DISTINCT FROM p.client_addr)`, answering, r.standby).Scan(&there); err != nil {
+			return "", err
+		}
+		return r.behind(ctx)
 	}
-	there, behind, err := look()
-	if err != nil || there {
+	behind, err := look()
+	if err != nil {
 		return err
+	}
+	if there {
+		return r.replays(behind)
 	}
 	// It ends too when its answer does not come back with the log. Beside steady work a standby is always a little behind, so
 	// only one that stands still is a sign of that.
@@ -152,8 +156,8 @@ func (r *run) atWork(ctx context.Context) error {
 		if err := pause(ctx, time.Second); err != nil {
 			return err
 		}
-		still := ""
-		if there, still, err = look(); err != nil || there {
+		still, err := look()
+		if err != nil || there {
 			return err
 		}
 		if still == behind {
@@ -161,6 +165,30 @@ func (r *run) atWork(ctx context.Context) error {
 		}
 	}
 	return pending("artio-keyringd clean is not at work on the host of the standby, which has to look for itself")
+}
+
+// behind is how far the standby has replayed, if there is more on its disk.
+func (r *run) behind(ctx context.Context) (at string, err error) {
+	err = r.super.QueryRow(ctx, `SELECT coalesce((SELECT p.replay_lsn::text FROM pg_stat_replication p JOIN pg_replication_slots s ON s.active_pid = p.pid AND s.slot_name = $1
+		 WHERE p.replay_lsn < p.flush_lsn), '')`, r.standby).Scan(&at)
+	return at, err
+}
+
+// replays is that the standby gets on with its log. The questions come with that, so a side whose replay stands still sees none
+// and waits, and without an end here both would, for as long as somebody reads there.
+func (r *run) replays(behind string) error {
+	if behind == "" || behind != r.stands {
+		r.stands, r.since = behind, time.Now()
+		return nil
+	}
+	limit := lookWait
+	if leftOut("long wait") {
+		limit = 5 * time.Second
+	}
+	if time.Since(r.since) < limit {
+		return nil
+	}
+	return pending("the standby has not gone on with its log for %s, and so does not see what it is asked. Somebody who reads there can keep it from that (pg_stat_activity on that host, max_standby_streaming_delay), or its replay is paused", limit)
 }
 
 func (r *run) seen(ctx context.Context, kind, name, about string) error {

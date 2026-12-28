@@ -140,6 +140,8 @@ type run struct {
 	servers  []string          // both by their own names, sorted
 	own      string            // this one's
 	other    string            // and the standby's
+	stands   string            // where the standby's replay was last, if it had more to do
+	since    time.Time         // and since when it was there
 	looked   map[string]string // the files that the second look was at, by table
 	fillers  []*filler
 	place    string // in the log, before xid
