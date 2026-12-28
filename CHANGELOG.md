@@ -35,6 +35,9 @@ vault's login needs `CREATE` on its database, which the database's owner has.
   old primary ahead of the new one, and then it has to be made anew. A vault that has had a standby writes nothing any more
   that nobody asked for while none is in sync. The daemon says so in its log. `clean` says why it is pending and does not
   record that run, and `-build-index` refuses a file that the vault does not know of yet.
+- **What `clean` advises does no harm in the middle of a repair.** It said to drop another database on the server, which after
+  a restore can be the vault as it was before and the only good copy, and to drop a slot that a new standby may just be using.
+  It says now what to be sure of first, also before a server is forgotten or an index file is deleted.
 - The functions in the vault's database have a `search_path` of their own. Until now they took the caller's, in which something
   of the same name as a table of the vault or a function of Postgres could come first.
 
