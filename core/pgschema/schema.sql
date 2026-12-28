@@ -352,13 +352,6 @@ CREATE TABLE IF NOT EXISTS vault_state (
         CHECK (has_ever_enforced = (first_enforced_at IS NOT NULL))
 );
 
--- ON CONFLICT DO NOTHING, and the reason matters more than the idempotency: a
--- re-applied schema must not mint a new vault_id. That identifier is what tells
--- a running process its database has been replaced underneath it, and reseeding
--- it on every upgrade would make an upgrade indistinguishable from a restore
--- from someone else's backup.
-INSERT INTO vault_state (only_row) VALUES (true) ON CONFLICT DO NOTHING;
-
 CREATE OR REPLACE FUNCTION vault_state_ratchet() RETURNS trigger AS $$
 BEGIN
     IF OLD.has_ever_enforced AND NOT NEW.has_ever_enforced THEN
@@ -373,6 +366,14 @@ END $$ LANGUAGE plpgsql;
 CREATE OR REPLACE TRIGGER vault_state_ratchet_trg
     BEFORE UPDATE ON vault_state
     FOR EACH ROW EXECUTE FUNCTION vault_state_ratchet();
+
+-- After the function and its trigger, so that nothing that was there before runs with it.
+-- ON CONFLICT DO NOTHING, and the reason matters more than the idempotency: a
+-- re-applied schema must not mint a new vault_id. That identifier is what tells
+-- a running process its database has been replaced underneath it, and reseeding
+-- it on every upgrade would make an upgrade indistinguishable from a restore
+-- from someone else's backup.
+INSERT INTO vault_state (only_row) VALUES (true) ON CONFLICT DO NOTHING;
 
 -- Reveal grant counters (Artio's reveal policy). A grant's ceilings are only
 -- ceilings if every replica, and the process after a restart, reads and
