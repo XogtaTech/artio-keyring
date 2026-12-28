@@ -745,3 +745,12 @@ CREATE OR REPLACE TRIGGER vault_dump_is_evidence_trg
 CREATE OR REPLACE TRIGGER vault_dump_is_not_emptied_trg
     BEFORE TRUNCATE ON vault_dump
     FOR EACH STATEMENT EXECUTE FUNCTION vault_dump_is_evidence();
+
+-- Each function above finds the vault's tables and Postgres's own functions wherever it is called from. Without this it
+-- took the caller's search_path, in which something of the same name can come first. Last, as making a function anew
+-- takes its settings away. clean_answered has its own, as it runs with the owner's rights.
+DO $do$ DECLARE f text; BEGIN
+    FOREACH f IN ARRAY ARRAY['subject_no_resurrection()', 'vault_state_ratchet()', 'vault_database_here()', 'dump_targets()', 'dumps_are_evidence()', 'vault_dump_is_evidence()'] LOOP
+        EXECUTE format('ALTER FUNCTION %1$I.%2$s SET search_path = pg_catalog, %1$I, pg_temp', current_schema(), f);
+    END LOOP;
+END $do$;
