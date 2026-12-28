@@ -6,12 +6,26 @@
 #
 #   make dr-up test-clean            IMAGE=postgres:18-alpine for the other version
 #   CASES="late second" make ...     some of the cases alone, in this order
+#   GROUP=log make ...               the cases of one group; CI gives each group a pair of its own
+#   deploy/testenv/clean.sh groups   the names of the groups
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 PRIMARY=${PRIMARY:-artio-keyring-pg-primary} STANDBY=${STANDBY:-artio-keyring-pg-standby} PORT=${PORT:-5456} API=${API:-18093}
 NET=${NET:-artio-keyring-dr} IMAGE=${IMAGE:-postgres:17-alpine} OTHER=${OTHER:-${PRIMARY%-primary}-other} PORT_STANDBY=${PORT_STANDBY:-5457}
 DATA=/var/lib/postgresql/data CONF=/run/artio-keyring-clean/postgresql.conf
 ALL="hold simple purge load linked late second slots pinned index early rolledback forged alone locked pending cuts unnoted beside kek answers hostile failover restored"
+# Those that change the pair for the ones after them, failover and restored, come last.
+GROUPS_OF_CASES="rows: hold simple purge load linked pinned early rolledback unnoted
+log: late second slots cuts beside
+index: index
+servers: forged alone locked pending kek answers hostile failover restored"
+# Every case that is written here is in one group and in the whole, once. Or CI would leave it out, and nobody would see that.
+sorted() { tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort; }
+WRITTEN=$(sed -n 's/^case_\([a-z]*\)() .*/\1/p' "deploy/testenv/clean.sh" | sorted)
+for list in "$ALL" "$(sed 's/^[a-z]*://' <<<"$GROUPS_OF_CASES")"; do
+  [ "$(sorted <<<"$list")" = "$WRITTEN" ] || { echo "FAIL not every case is there once: $(diff <(echo "$WRITTEN") <(sorted <<<"$list") | grep '^[<>]' | tr '\n' ' ')" >&2; exit 1; }; done
+[ "${1:-}" != groups ] || { cut -d: -f1 <<<"$GROUPS_OF_CASES"; exit 0; }
+if [ -n "${GROUP:-}" ]; then CASES=$(sed -n "s/^$GROUP: //p" <<<"$GROUPS_OF_CASES"); [ -n "$CASES" ] || { echo "FAIL there is no group $GROUP" >&2; exit 1; }; fi
 PRIMARY_FIRST=$PRIMARY STANDBY_FIRST=$STANDBY KEK_VERSION=1
 W=$(mktemp -d); PID="" FIRST=""
 local_commit() { docker exec -e PGOPTIONS="-c synchronous_commit=local" "$PRIMARY" "$@" >/dev/null 2>&1 || true; }
@@ -232,10 +246,11 @@ Q
   docker cp -q "$W/$1.sql" "$PRIMARY:/tmp/$1.sql"; done
   docker exec "$PRIMARY" sh -c 'rm -f /tmp/*.write /tmp/*.written /tmp/*.note /tmp/*.noted /tmp/*.commit'
   for t in A B; do docker exec "$PRIMARY" psql -U postgres -d "$DB" -qf /tmp/$t.sql >"$W/$t.log" 2>&1 & done
-  go() { docker exec "$PRIMARY" sh -c "touch /tmp/$1; [ -z '${2:-}' ] || while [ ! -e /tmp/${2:-} ]; do sleep 0.02; done"; }
-  go B.write B.written; go A.write A.written; go A.note A.noted; go B.note B.noted; go B.commit; sleep 0.5
+  # Not "go": a shell keeps its functions, and one of that name would be called in the place of the compiler from here on.
+  proceed() { docker exec "$PRIMARY" sh -c "touch /tmp/$1; [ -z '${2:-}' ] || while [ ! -e /tmp/${2:-} ]; do sleep 0.02; done"; }
+  proceed B.write B.written; proceed A.write A.written; proceed A.note A.noted; proceed B.note B.noted; proceed B.commit; sleep 0.5
   sees; pends "one of them open all the while" "is still open, and can see what was erased or leave something behind" -wait-readers 2s; waits 100 101
-  begin -wait-readers 30s; sleep 2; go A.commit; ended || die "it commits during the run: $(why)"
+  begin -wait-readers 30s; sleep 2; proceed A.commit; ended || die "it commits during the run: $(why)"
   waits 100; [ "$(q "SELECT count(*) FROM erased_note")" = 1 ] || die "the note that came during the run was not left alone"
   cleans "and the next run"; clear_of "after the next"; gone "after the next"; }
 
@@ -306,7 +321,7 @@ case_index() {
   start -index "$W/idx/resolve.idx"; cleans "with it back"; [ "$(sees_index)" = "$NONE" ] || die "the key is in the index file"
   # Nor does the login that answers speak for the file.
   stop; remember subject "$(some 215)"; start; erase 215; stop
-  local f run; f=$(q "SELECT name FROM clean_place WHERE kind = 'index'"); run=$(q "SELECT max(id) + 1 FROM clean_run")
+  local f run; f=$(q "SELECT name FROM clean_place WHERE kind = 'index'"); run=$(q "SELECT coalesce(max(id), 0) + 1 FROM clean_run")
   { echo "SELECT pg_advisory_lock_shared($((0x41524b49)), $run);"; sleep 60; } | docker exec -i -e PGPASSWORD=answers "$PRIMARY" psql "host=$PRIMARY user=$DB dbname=$DB application_name='artio-keyringd index $f'" >"$W/speaks.log" 2>&1 & sleep 1
   q "SELECT application_name FROM pg_stat_activity a JOIN pg_locks l USING (pid) WHERE usename = '$DB' AND locktype = 'advisory'" | grep -q "index $f" || die "the login does not speak for the file: $(cat "$W/speaks.log")"
   pends "another login speaks for the file" "index file of a daemon"; waits 215; docker exec "$PRIMARY" psql -U postgres -qAtc "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '$DB'" >/dev/null
@@ -329,7 +344,7 @@ case_rolledback() {
 case_forged() {
   say "the login that answers, with tables of its own"
   q "GRANT TEMPORARY ON DATABASE $DB TO $DB"; remember subject "$(some 220)"; erase 220
-  local got run; run=$(q "SELECT max(id) + 1 FROM clean_run")
+  local got run; run=$(q "SELECT coalesce(max(id), 0) + 1 FROM clean_run")
   got=$(docker exec -e PGPASSWORD=answers "$PRIMARY" psql "host=$PRIMARY user=$DB dbname=$DB" -qAtX \
     -c "CREATE TEMP TABLE clean_run (id bigint, started_at timestamptz, ended_at timestamptz, system_id text, timeline text, outcome text, why text); INSERT INTO clean_run VALUES ($run, now(), NULL, 's', 't', NULL, '')" \
     -c "CREATE TEMP TABLE clean_ask (run bigint, step int, what text, arg jsonb, after pg_lsn); INSERT INTO clean_ask VALUES ($run, 1, 'search', '{}', '0/1')" \
@@ -616,6 +631,6 @@ case_restored() { # the last one: it makes a new pair
   # Nothing between this and the form: a run that ends pending has had VACUUM touch the page.
   cleans "after a restore"; clear_of "after a restore"; gone "after a restore"; relied 22250 '"forgotten"'; }
 
-for c in ${CASES:-$ALL}; do "case_$c"; done
+for c in ${CASES:-$ALL}; do BEGUN=$SECONDS; "case_$c"; echo "   ($c: $((SECONDS - BEGUN)) s)"; done
 stop
 echo; echo "passed: $(q "SELECT count(*) || ' runs, ' || count(*) FILTER (WHERE outcome = 'clean') || ' clean' FROM clean_run")"
