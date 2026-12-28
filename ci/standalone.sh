@@ -21,13 +21,13 @@ rc=0
 for m in $(find . -name go.mod -not -path '*/vendor/*' -not -path '*/.claude/*' -exec dirname {} \; | sort); do
 	echo "== $m"
 	if grep -n '^replace\|^	*.* => ' "$m/go.mod"; then echo "$m/go.mod has a replace, which counts for nobody else" >&2; exit 1; fi
-	# Does it name the modules as they are here? If not, the code here may need one that is not tagged yet: then its tests
-	# would be of an older one.
+	# Does it name the modules as they are here? Without the programs, which no other module takes. If not, the code
+	# here may need one that is not tagged yet: then its tests would be of an older one.
 	behind=""
 	for p in $(go -C "$m" list -deps -test -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}}{{end}}{{end}}' ./... | sort -u | grep "^$own/" || true); do
 		n=${p%@*}; n=${n#"$own/"}
 		d=$(go -C "$m" mod download -json "${p}" | sed -n 's/^	"Dir": "\(.*\)",*$/\1/p')
-		diff -rq --exclude='*_test.go' --exclude=testenv --exclude=LICENSE --exclude='go.*' "$d" "$n" >"$w/diff" || behind="$behind ${p#"$own/"}"
+		diff -rq --exclude='*_test.go' --exclude=testenv --exclude=LICENSE --exclude='go.*' --exclude=cmd "$d" "$n" >"$w/diff" || behind="$behind ${p#"$own/"}"
 	done
 	to=; ! go -C "$m" list -f '{{if eq .Name "main"}}x{{end}}' ./... | grep -q x || to="-o $w/"
 	# shellcheck disable=SC2086 # two words, or none
