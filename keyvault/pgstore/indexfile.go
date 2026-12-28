@@ -185,9 +185,15 @@ func zeroRecords(path string, subjects []string) error {
 // none that a daemon still has open is overwritten.
 const oldIndex = ".old-"
 
+// isOld is whether a file's name is the one that installIndex gives, with the time in it, and not only like it.
+func isOld(name, base string) bool {
+	when, ok := strings.CutPrefix(name, base+oldIndex)
+	return ok && len(when) == 19 && strings.Trim(when, "0123456789") == ""
+}
+
 // installIndex gives a file that was built the name, and the one that had it another.
 func installIndex(built, path string) error {
-	old := fmt.Sprintf("%s%s%d", path, oldIndex, time.Now().UnixNano())
+	old := fmt.Sprintf("%s%s%019d", path, oldIndex, time.Now().UnixNano())
 	if err := plainIndex(path); err != nil {
 		return err
 	}
@@ -212,8 +218,9 @@ func installIndex(built, path string) error {
 	return nil
 }
 
-// plainIndex is that the name of the index file is free, or that of a file. A link is not followed,
-// wherever it leads: who made it may be another account than the one that builds.
+// plainIndex is that the name of the index file is free, or that of an index file, which may be replaced or removed. A link is
+// not followed, wherever it leads: who made it may be another account than the one that builds. Any other file is
+// refused, and stays as it is.
 func plainIndex(path string) error {
 	at, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -223,6 +230,36 @@ func plainIndex(path string) error {
 	}
 	if !at.Mode().IsRegular() {
 		return fmt.Errorf("pgstore: %s is no file, but %s: -index has to name the file itself", path, at.Mode().Type())
+	}
+	return replaceable(path, path)
+}
+
+// replaceable is that a file, the index file itself or one beside it, may be overwritten and removed.
+func replaceable(file, index string) error {
+	if err := shardidx.Replaceable(file); errors.Is(err, shardidx.ErrNoIndex) {
+		return fmt.Errorf("pgstore: %s is no index file and stays as it is: is the path that -index gives the right one? If this was an index file that is damaged, "+
+			"it can still have wrapped keys in it: overwrite and remove it, on Linux with `shred -u %s`", file, file)
+	} else if err != nil {
+		return whose(file, index, fmt.Errorf("pgstore: the index file: %w", err))
+	}
+	return nil
+}
+
+// made is that a file beside the index file is one that a build has made, by its beginning too. That can be zeros, with something
+// after them: earlier releases began there when they overwrote a file, and can have been cut off.
+func made(file, index string) error {
+	err := replaceable(file, index)
+	if err == nil {
+		return nil
+	}
+	f, at, e := shardidx.OpenPlain(file, os.O_RDONLY)
+	if e != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	first := make([]byte, 4096)
+	if _, e := f.ReadAt(first, 0); e != nil || at.Size() <= int64(len(first)) || strings.Trim(string(first), "\x00") != "" {
+		return err
 	}
 	return nil
 }
@@ -306,7 +343,7 @@ func besideIndex(path string) (olds, others []string, err error) {
 	}
 	for _, e := range all {
 		switch name := e.Name(); {
-		case strings.HasPrefix(name, base+oldIndex):
+		case isOld(name, base):
 			olds = append(olds, filepath.Join(dir, name))
 		case strings.HasPrefix(name, ".shardidx-"), name == base+".building":
 			others = append(others, filepath.Join(dir, name))
@@ -324,11 +361,20 @@ func sweepIndex(ctx context.Context, path string, erased []string, marks []int64
 		return err
 	}
 	for _, f := range others {
+		// The parts have a name of their own, which says what they are, and have no beginning like an index's.
+		if !strings.HasPrefix(filepath.Base(f), ".shardidx-") {
+			if err := made(f, path); err != nil {
+				return err
+			}
+		}
 		if err := shardidx.Remove(f); err != nil {
 			return fmt.Errorf("pgstore: what a build that was killed has left: %w: %s", whose(f, path, err), f)
 		}
 	}
 	for _, f := range olds {
+		if err := made(f, path); err != nil {
+			return err
+		}
 		if same, err := sameFile(f, path); err != nil {
 			return err
 		} else if same { // a build was killed between the two names

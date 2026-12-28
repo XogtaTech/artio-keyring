@@ -128,12 +128,12 @@ func TestABuildThatWasKilled(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Between the two names.
-	if err := os.Link(path, path+".old-1"); err != nil {
+	if err := os.Link(path, path+".old-1766900000000000001"); err != nil {
 		t.Fatal(err)
 	}
 	zeros := zeroed(t)
 	var made []string
-	for _, name := range []string{path + ".building", path + ".old-2", filepath.Join(filepath.Dir(path), ".shardidx-keyed-7"), filepath.Join(filepath.Dir(path), ".shardidx-blob-7")} {
+	for _, name := range []string{path + ".building", path + ".old-1766900000000000002", filepath.Join(filepath.Dir(path), ".shardidx-keyed-7"), filepath.Join(filepath.Dir(path), ".shardidx-blob-7")} {
 		if err := os.WriteFile(name, whole, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -158,7 +158,7 @@ func TestABuildThatWasKilled(t *testing.T) {
 		}
 	}
 	// Killed there, and nobody builds again: the same name twice is not a file from before.
-	if err := os.Link(path, path+".old-3"); err != nil {
+	if err := os.Link(path, path+".old-1766900000000000003"); err != nil {
 		t.Fatal(err)
 	}
 	if err := sweep(t, path, nil, nil); err != nil || OldIndexFiles(path) != 0 || zeros(path) {
@@ -247,7 +247,7 @@ func TestABuildFollowsNoLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	theirs := filepath.Join(t.TempDir(), "theirs")
-	for _, name := range []string{"resolve.idx.building", ".shardidx-1", ".shardidx-keyed-1", "resolve.idx.old-1", "resolve.idx", "resolve.idx.name"} {
+	for _, name := range []string{"resolve.idx.building", ".shardidx-1", ".shardidx-keyed-1", "resolve.idx.old-1766900000000000001", "resolve.idx", "resolve.idx.name"} {
 		for i, link := range []func(a, b string) error{os.Symlink, os.Link} {
 			soft := i == 0
 			if err := os.WriteFile(theirs, []byte("their own"), 0o600); err != nil {

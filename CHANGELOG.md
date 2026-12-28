@@ -2,6 +2,12 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## Unreleased
+
+### Changed
+- `-build-index` and `-delete-index` take an index file alone. They refuse any other file, name it, and leave it as it is.
+  Beside it they and the daemon remove only what a build has made.
+
 ## v1.8.1
 
 **For every vault whose KEKs are in a KMS (`key-set`), of v1.7.0 to v1.8.0.** A vault with hex KEK files is not affected.
@@ -42,9 +48,10 @@ vault's login needs `CREATE` on its database, which the database's owner has.
   of the same name as a table of the vault or a function of Postgres could come first.
 
 ### Known
-- A reveal under a grant is charged in the vault's database also while no standby is in sync. If somebody still asks an old
-  primary for one after it came back, that is such a commit, and the grant's ceiling counts on both servers by itself. Keep
-  an old primary from its callers until it follows the new one. Artio's installer cuts it off when it rejoins.
+- Two requests are written in the vault's database also while no standby is in sync: a reveal under a grant, which is
+  charged, and a load of people whom the vault knows with a dataset that is new for them. If somebody still asks an old
+  primary for one of these after it came back, that is such a commit, and a grant's ceiling counts on both servers by
+  itself. Keep an old primary from its callers until it follows the new one. Artio's installer cuts it off when it rejoins.
 
 ## v1.8.0
 

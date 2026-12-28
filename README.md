@@ -405,6 +405,8 @@ Operational flags worth knowing:
   that was made anew.** Delete an index file with `-delete-index`. When the server is lost for good, or its old directory or
   the file deleted, say so on the primary's host: `clean -owner-dsn-file ... -forget server:<name> -by <who>`, or `-forget index:<name>`; `why` has
   the names. The evidence says that it relied on that, and on whom.
+  After an index file was moved, or a host was put back from an image, let its daemon run once with the standby in sync
+  before the next run of `clean`: from then on the vault knows of that file.
   **At the upgrade** build each index file anew with `-build-index`, or delete it with `-delete-index`: nobody knows of one that
   an earlier release left and no daemon opens. A vault restored from a dump asks for the servers that
   the dump is from.

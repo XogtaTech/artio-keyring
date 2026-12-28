@@ -1,8 +1,10 @@
 package shardidx
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -37,6 +39,36 @@ func OpenPlain(path string, flag int) (*os.File, os.FileInfo, error) {
 	return f, fi, nil
 }
 
+// ErrNoIndex is that a file has something in it, and is no index.
+var ErrNoIndex = errors.New("is no index file")
+
+// Replaceable is that nothing but an index is lost with what is at path: it begins as an index of any version does, or has
+// nothing in it, or is not there. Whoever is about to overwrite a file because somebody has given its name asks this first,
+// as that name can be a wrong one. A file of zeros has nothing in it: Remove was cut off between the zeros and its end.
+func Replaceable(path string) error {
+	f, _, err := OpenPlain(path, os.O_RDONLY)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	defer f.Close()
+	b := make([]byte, 1<<20)
+	for first := true; ; first = false {
+		n, err := io.ReadFull(f, b)
+		switch {
+		case first && bytes.HasPrefix(b[:n], magicPrefix[:]):
+			return nil
+		case len(bytes.Trim(b[:n], "\x00")) > 0:
+			return fmt.Errorf("shardidx: %s %w", path, ErrNoIndex)
+		case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
+			return nil
+		case err != nil:
+			return fmt.Errorf("shardidx: %w", err)
+		}
+	}
+}
+
 // Overwritten, when a test sets it, is given each file between the zeros and its end.
 var Overwritten func(path string, f *os.File)
 
@@ -45,6 +77,9 @@ var Overwritten func(path string, f *os.File)
 // only removed leaves its blocks as they are. One that somebody has open stays as it is, with
 // ErrInUse. One that is not there is none. Of a symbolic link the link alone is removed. A file with
 // another name besides is refused: it would be overwritten under that too, whatever it is there.
+//
+// Its beginning goes last, in one piece that a disk writes at once, when the rest is zeros on the disk. So a file whose removal
+// was cut off still looks like what it was, or has nothing in it any more (Replaceable).
 //
 // What the disk makes of it is its own affair: an SSD, or a file system that copies on write, puts
 // the zeros elsewhere and keeps the old blocks until it needs them.
@@ -68,10 +103,17 @@ func Remove(path string) error {
 		return err
 	}
 	zeros := make([]byte, 1<<20)
-	for at := int64(0); at < fi.Size(); at += int64(len(zeros)) {
+	const first = 4096
+	for at := int64(first); at < fi.Size(); at += int64(len(zeros)) {
 		if _, err := f.WriteAt(zeros[:min(int64(len(zeros)), fi.Size()-at)], at); err != nil {
 			return fmt.Errorf("shardidx: overwriting %s: %w", path, err)
 		}
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("shardidx: overwriting %s: %w", path, err)
+	}
+	if _, err := f.WriteAt(zeros[:min(first, fi.Size())], 0); err != nil {
+		return fmt.Errorf("shardidx: overwriting %s: %w", path, err)
 	}
 	if err := f.Sync(); err != nil {
 		return fmt.Errorf("shardidx: overwriting %s: %w", path, err)
