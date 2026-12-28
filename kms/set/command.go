@@ -78,13 +78,18 @@ On the vault host, with -base:
   rewrap            prepare every key wrapped again, by the KMS keys' current versions
   remove            prepare the sets without each -key, <kind>.<version>, that no row needs
   identity          prepare a renewed -identity, for the previous KMS with -previous
-  activate          put -prepared in use
+  activate          put -prepared in use, once it opens to the same keys as the set in use
   forgotten         record that the keys' other copy, outside any KMS, was destroyed, with every
                     backup of it. You state that: no command can see it
-  tidy              remove what changes left behind; after the vault was restarted
+  tidy              remove what changes left behind; after the vault was restarted. A set that was
+                    in use goes only when all its keys are in the present one
   check             open every key, or those of each -kind, through the previous KMS as well
   status            what there is, without asking a KMS
   digest            one line that changes with any file of the active sets
+
+A set whose KMS does not answer cannot be compared: activate then changes nothing, and tidy keeps
+it, and both name it. If its KMS is lost for good, state that with -kms-lost and that name. It counts
+for that one set, and nothing can check it.
 
 What prepares prints a directory. The vault uses it after activate and a restart.
 `
@@ -107,6 +112,7 @@ func (c Command) Run(ctx context.Context, args []string) error {
 		previousCust = fs.String("previous-custodian", "", "the previous KMS's identity that may wrap, a directory")
 		valid        = fs.Duration("valid", 24*time.Hour, "how long an approval may be used")
 		ofPrevious   = fs.Bool("previous", false, "with identity: the one for the previous KMS")
+		lost         = fs.String("kms-lost", "", "with activate or tidy, the directory of a key set that does not open, set-...: you state that its KMS is gone for good")
 		kinds        []string
 		remove       []Key
 	)
@@ -236,9 +242,14 @@ func (c Command) Run(ctx context.Context, args []string) error {
 	case "identity":
 		return prepare(PrepareIdentity(ctx, c.Log, *base, to.Identity, *ofPrevious))
 	case "activate":
-		return activate(ctx, c.Log, *base, *prepared, c.Activating)
+		return activate(ctx, c.Log, *base, *prepared, c.Activating, *lost)
 	case "tidy":
-		return Tidy(ctx, c.Log, *base, c.Needed)
+		unlock, err := lock(*base)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		return tidy(ctx, c.Log, *base, c.Needed, *lost)
 	case "check":
 		return Check(ctx, c.Log, *base, c.Stdout, kinds...)
 	case "status":

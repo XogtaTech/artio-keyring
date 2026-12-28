@@ -682,6 +682,15 @@ func PrepareRetire(ctx context.Context, log *slog.Logger, base, approval string)
 	if _, err := s.allowed(approval, Retire, s.pins.Previous, Target{}, log); err != nil {
 		return "", err
 	}
+	// Whether it answers is not asked: it may be gone, and its approver has decided. But with other keys in it one of the
+	// two is wrong, and the one that is given up may be the right one.
+	if s.Previous != nil {
+		if err := s.Previous.agrees(ctx, log, s.keys); errors.Is(err, errOther) {
+			return "", fmt.Errorf("the previous KMS was not given up: its set opens, and has another key than the one in use: %w", err)
+		} else if err != nil {
+			log.Warn("the previous KMS does not open its set, which was not compared before it is given up", "reason", err.Error())
+		}
+	}
 	d, err := s.Current.with(ctx, log, nil, nil, "", wrapped.Pins{})
 	if err != nil {
 		return "", err
@@ -757,12 +766,16 @@ func PrepareIdentity(ctx context.Context, log *slog.Logger, base, identity strin
 // It may be long after, and other commands may have run. So it takes only what was made
 // from the state the vault is in now, and asks again what allowed it: an approval that
 // is still good, of the request that is open, or a previous KMS that nobody retired.
+//
+// The files can be other ones by then as well. So it opens the set, and compares it with
+// the one in use (mayFollow), before anything changes.
 func Activate(base, dir string) error {
-	return activate(context.Background(), slog.Default(), base, dir, nil)
+	return activate(context.Background(), slog.Default(), base, dir, nil, "")
 }
 
-// activate is Activate. told is Command.Activating.
-func activate(ctx context.Context, log *slog.Logger, base, dir string, told func(context.Context, string, Keys, []Key) error) error {
+// activate is Activate. told is Command.Activating, and lost names the set in use
+// if a person says that its KMS is gone for good.
+func activate(ctx context.Context, log *slog.Logger, base, dir string, told func(context.Context, string, Keys, []Key) error, lost string) error {
 	unlock, err := lock(base)
 	if err != nil {
 		return err
@@ -781,8 +794,9 @@ func activate(ctx context.Context, log *slog.Logger, base, dir string, told func
 	}
 	state, closes := nothingYet, true
 	var had []Key
+	var now *Active
 	if _, err := os.Lstat(filepath.Join(base, link)); err == nil {
-		now, err := LoadActive(base)
+		now, err = LoadActive(base)
 		if err != nil {
 			return err
 		}
@@ -801,8 +815,18 @@ func activate(ctx context.Context, log *slog.Logger, base, dir string, told func
 	if strings.TrimSpace(string(from)) != state {
 		return errors.New("the vault's keys have changed since this was prepared. Prepare it again")
 	}
+	keys, _, err := next.Open(ctx, log)
+	if err != nil {
+		return fmt.Errorf("nothing has changed: the prepared set does not open with its KMS, %s: %w", next.KMS, err)
+	}
+	defer keys.Clear()
+	if now != nil {
+		if err := mayFollow(ctx, log, now, dir, next, keys, lost); err != nil {
+			return fmt.Errorf("nothing has changed: %w", err)
+		}
+	}
 	if told != nil {
-		if err := next.tell(ctx, log, had, told); err != nil {
+		if err := next.tell(ctx, keys, had, told); err != nil {
 			return fmt.Errorf("nothing has changed: %w", err)
 		}
 	}
@@ -825,31 +849,22 @@ func activate(ctx context.Context, log *slog.Logger, base, dir string, told func
 	return nil
 }
 
-// tell calls told with what is new in s and what is not in it any more, if anything is.
-func (s *Set) tell(ctx context.Context, log *slog.Logger, had []Key, told func(context.Context, string, Keys, []Key) error) error {
-	has, err := s.Names()
-	if err != nil {
-		return err
-	}
+// tell calls told with which of a set's keys are new and what is not in it any more, if anything is.
+func (s *Set) tell(ctx context.Context, keys Keys, had []Key, told func(context.Context, string, Keys, []Key) error) error {
 	var removed []Key
 	for _, n := range had {
-		if !slices.Contains(has, n) {
+		if keys[n] == nil {
 			removed = append(removed, n)
 		}
 	}
-	if len(removed) == 0 && !slices.ContainsFunc(has, func(n Key) bool { return !slices.Contains(had, n) }) {
-		return nil
-	}
-	keys, _, err := s.Open(ctx, log)
-	if err != nil {
-		return err
-	}
-	defer keys.Clear()
 	added := Keys{}
 	for n, k := range keys {
 		if !slices.Contains(had, n) {
 			added[n] = k
 		}
+	}
+	if len(removed)+len(added) == 0 {
+		return nil
 	}
 	return told(ctx, s.Vault, added, removed)
 }
@@ -946,7 +961,8 @@ func Forgotten(base string) error {
 // which it does not keep.
 type Needed func(ctx context.Context, n Key, key []byte) (bool, error)
 
-// Tidy removes what changes left behind that were stopped or are done. The last copy of a
+// Tidy removes what changes left behind that were stopped or are done. An earlier set goes only
+// when each of its keys is in the set in use, compared and not by name. The last copy of a
 // version that was removed goes only when the database says once more that no row needs it:
 // a vault that was not restarted since goes on writing rows under it.
 func Tidy(ctx context.Context, log *slog.Logger, base string, needed Needed) error {
@@ -955,5 +971,5 @@ func Tidy(ctx context.Context, log *slog.Logger, base string, needed Needed) err
 		return err
 	}
 	defer unlock()
-	return tidy(ctx, log, base, needed)
+	return tidy(ctx, log, base, needed, "")
 }

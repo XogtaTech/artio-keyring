@@ -564,96 +564,64 @@ func flip(base, dir string) error {
 	return syncDir(base)
 }
 
-// tidy removes the directories the link does not name: what a change that broke off
-// left, and what one that finished replaced. One that was in use and has a version that
-// the vault has no more stays: rows can be under it.
-func tidy(ctx context.Context, log *slog.Logger, base string, needed Needed) error {
+// tidy removes the directories the link does not name: what a change that broke off left, and what one that finished
+// replaced. It opens the set in use first, and one that was in use before goes only when all its keys are in that one (spare). lost
+// names one whose KMS a person says is gone for good.
+func tidy(ctx context.Context, log *slog.Logger, base string, needed Needed, lost string) error {
 	inUse, err := os.Readlink(filepath.Join(base, link))
 	if err != nil {
 		return err
 	}
-	cur, err := Load(Current(base))
-	if err != nil {
-		return err
-	}
-	names, err := cur.Names()
-	if err != nil {
-		return err
-	}
-	removed, err := cur.lines(removedFile)
-	if err != nil {
-		return err
-	}
-	known := stringsOf(names)
 	entries, err := os.ReadDir(base)
 	if err != nil {
 		return err
 	}
+	var dirs []string
 	for _, e := range entries {
-		dir := filepath.Join(base, e.Name())
-		if !e.IsDir() || e.Name() == inUse || !(strings.HasPrefix(e.Name(), "set-") || strings.HasPrefix(e.Name(), staging)) {
-			continue
+		if e.IsDir() && e.Name() != inUse && (strings.HasPrefix(e.Name(), "set-") || strings.HasPrefix(e.Name(), staging)) {
+			dirs = append(dirs, filepath.Join(base, e.Name()))
 		}
+	}
+	if lost != "" && !slices.Contains(dirs, filepath.Join(base, filepath.Base(filepath.Clean(lost)))) {
+		return fmt.Errorf("nothing was removed: -kms-lost names %s, which is no earlier key set here", lost)
+	}
+	if len(dirs) == 0 {
+		return nil
+	}
+	a, err := LoadActive(base)
+	if a == nil || a.Current == nil {
+		return err
+	}
+	if err != nil {
+		log.Warn("the previous set cannot be read", "error", err.Error())
+		a.Previous = nil
+	}
+	keys, _, err := a.Current.Open(ctx, log)
+	if err != nil {
+		return fmt.Errorf("nothing was removed: the set in use does not open with its KMS, %s, so an earlier one may be the last with the vault's keys: %w", a.Current.KMS, err)
+	}
+	defer keys.Clear()
+	removed, err := a.Current.lines(removedFile)
+	if err != nil {
+		return err
+	}
+	var refused error
+	for _, dir := range dirs {
 		if _, err := os.Stat(filepath.Join(dir, usedFile)); err == nil {
-			only := onlyIn(dir, known)
-			for only != "" && slices.Contains(removed, only) {
-				if err := unneeded(ctx, log, dir, only, needed); err != nil {
-					log.Warn("an earlier key set has the last copy of a version that was removed, and stays", "directory", dir, "version", only, "reason", err)
-					break
+			named := lost != "" && filepath.Base(filepath.Clean(lost)) == filepath.Base(dir)
+			if err := spare(ctx, log, dir, a, keys, removed, needed, named); err != nil {
+				log.Warn("an earlier key set stays", "directory", dir, "reason", err.Error())
+				if named { // somebody waits for an answer about this one
+					refused = fmt.Errorf("%s stays: %w", dir, err)
 				}
-				known = append(known, only)
-				only = onlyIn(dir, known)
-			}
-			if only != "" {
-				log.Warn("this earlier key set has a version that the vault's set does not, and stays", "directory", dir, "version", only)
 				continue
 			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
 		if err := os.RemoveAll(dir); err != nil {
 			return err
 		}
 	}
-	return nil
-}
-
-// unneeded is nil when the database says that no row needs that key of an earlier set.
-func unneeded(ctx context.Context, log *slog.Logger, dir, name string, needed Needed) error {
-	if needed == nil {
-		return errors.New("nobody can ask the vault's database")
-	}
-	for _, side := range []string{"current", "previous"} {
-		s, err := Load(filepath.Join(dir, side))
-		if err != nil {
-			continue
-		}
-		keys, _, err := s.Open(ctx, log)
-		if err != nil {
-			continue
-		}
-		defer keys.Clear()
-		for n, key := range keys {
-			if n.String() != name {
-				continue
-			}
-			in, err := needed(ctx, n, key)
-			if err == nil && in {
-				err = errors.New("rows of the vault are under it. Restart the vault if it was not since the version was removed; the rows need that version back")
-			}
-			return err
-		}
-	}
-	return errors.New("its KMS does not open it, so the vault's database cannot be asked")
-}
-
-// onlyIn names a key of an earlier set that is not among known.
-func onlyIn(dir string, known []string) string {
-	for _, side := range []string{"current", "previous"} {
-		entries, _ := os.ReadDir(filepath.Join(dir, side))
-		for _, e := range entries {
-			if keyFile.MatchString(e.Name()) && !slices.Contains(known, e.Name()) {
-				return e.Name()
-			}
-		}
-	}
-	return ""
+	return refused
 }
