@@ -2,22 +2,50 @@
 
 Earlier releases are described on the GitHub releases page.
 
-## Unreleased
+## v1.9.0
 
-**During the upgrade `clean` waits for both hosts.** While the primary has this release and the standby an earlier one, a run gives
-no evidence and says so. Nothing is lost by that: the next run with this release on both hosts gives it.
+`artio-keyringd clean` now looks in a second way whether anything of an erased key is left in the vault's tables, before it says
+that the key is gone. And a wrong path in `-index` can no longer cost a file. The schema of the vault does not change.
+
+### Before you upgrade
+- **Until each vault has this version, check that `-index` names the vault's own index file and nothing else,** in the unit of the
+  daemon and in every job that builds or deletes the index. The reason is under Security. Artio's installer passes only its own file.
+- **Bring both hosts to this release on the same day.** While the primary has it and the standby an earlier one, `clean` gives no
+  evidence and says so. Nothing is lost by that: the next run with this release on both hosts gives it.
+
+### Security
+- **A wrong path in `-index` no longer costs the files that are there.** `-build-index` took whatever was at that path for the
+  index from before and put the new one in its place, and `-delete-index` removed it. So a path that names a key file by mistake
+  lost that key file. `-build-index` did so in v1.0.0 to v1.8.1; from v1.8.0 on the file was overwritten as well.
+  `-build-index -when-it-pays` and `-delete-index` did so in v1.8.0 and v1.8.1, the releases that have them. In those two, both
+  commands and the start of the daemon also overwrote and removed what lies beside that path and is called `<path>.old-...` or
+  `<path>.building`, a copy of a key file for one. Up to v1.7.1 `-build-index` alone wrote over `<path>.building`.
+  It takes a wrong path that the operator gives, and nobody gets in through it. Now only a file goes that begins as an index does,
+  or that has nothing in it, and beside it only what a build has made. Any other is named and stays as it is.
 
 ### Added
-- **`clean` looks at the rows a second time, in another way** (ADR 0006). It asks Postgres which rows people see, on both servers,
-  and does not go by the numbers of transactions alone. Beside steady work it looks again for up to 30 minutes at the pages that
-  are being changed, and a run can wait as long for the standby. Somebody who
-  reads on the standby for a long time can hold it up: then the run is pending and says so.
-- An index file that the vault does not know of is noted on its host before a daemon uses it, and `clean` reads that
-  (`-index-notes`, ADR 0005).
+- **`clean` looks at the rows a second time, in another way** (ADR 0006). It asks Postgres, on both servers, which rows people see.
+  Any other row in a table's file is one that was left, or is only just being changed. Until now that was judged by the numbers
+  of the transactions alone. Beside steady work it looks again for up to 30 minutes at the pages that are being changed. A
+  transaction or a reader that holds an old row for longer than a minute ends the run as pending, and `clean` names the page.
+- **An index file that the vault does not know of is noted on its host** before the daemon uses it, for example one from an image of
+  a disk, met while no standby is in sync. `clean` gives no evidence while there is such a note and its daemon does not
+  answer. The place is `/var/lib/artio-keyring-notes` (`-index-notes`; README says whose it is). Artio's installer makes it, in
+  the platform release that brings this one. Without it the daemon removes such a file and reads everything from the database (ADR 0005).
 
 ### Changed
-- `-build-index` and `-delete-index` take an index file alone. They refuse any other file, name it, and leave it as it is.
-  Beside it they and the daemon remove only what a build has made.
+- `-build-index` waits up to 15 seconds for a standby that has just connected.
+- `clean` names who copies the primary, from where and since when, and says when two daemons answer for one index file.
+- `key-set tidy` says what to do with an earlier set that does not open: renew an ended login, or see that the set in use opens
+  the vault's rows, keep a copy, and remove the damaged one by hand.
+
+### Fixed
+- `clean` could wait for as long as `-wait-run` says, two hours, when somebody who reads on the standby held up its log. Now it
+  ends as pending after 30 minutes without progress, and says where to look.
+
+### Known
+- A standby with `recovery_min_apply_delay` above 30 minutes ends each run of `clean` as pending.
+- Two requests are written in the vault's database also while no standby is in sync: see v1.8.1.
 
 ## v1.8.1
 

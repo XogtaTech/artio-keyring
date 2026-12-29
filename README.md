@@ -391,7 +391,8 @@ Operational flags worth knowing:
     Every table is read and written with its rights, so it must be no superuser. Over the socket it needs no
     password: a line `local keyring <login> peer map=<map>` in `pg_hba.conf`, and `<map> postgres <login>` in
     `pg_ident.conf`;
-  - one synchronous standby with a replication slot, and no other slot;
+  - one synchronous standby with a replication slot, and no other slot. It has to go on with its log: after 30 minutes
+    without that, as with somebody who reads there for long or a `recovery_min_apply_delay` above it, a run ends as pending;
   - a server that is the vault's alone: another database, or a table of anybody else's in it or in
     `postgres`, keeps every erasure waiting until it is dropped. After a restore that is the database set aside,
     which can be the only good copy: drop it only once the vault is right and nobody needs that one any more;
