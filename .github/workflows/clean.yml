@@ -12,7 +12,8 @@ on:
 permissions:
   contents: read
 
-# A transfer of git's that stands still for a minute is ended, and actions/checkout then tries again, up to three times in all.
+# git ends a transfer that stands still for a minute, by the two settings here. That is not enough: with them one "git fetch" of a checkout stood still for half an
+# hour, and why is not known. So each checkout has three minutes, and when it does not work out there is a second.
 env:
   GIT_HTTP_LOW_SPEED_LIMIT: 1000
   GIT_HTTP_LOW_SPEED_TIME: 60
@@ -21,11 +22,21 @@ jobs:
   groups:
     name: groups
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       groups: ${{ steps.groups.outputs.groups }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        id: checkout
+        timeout-minutes: 3
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &checkout-again
+        if: steps.checkout.outcome != 'success'
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: groups
@@ -45,9 +56,8 @@ jobs:
         postgres: ["17", "18"]
         group: ${{ fromJSON(needs.groups.outputs.groups) }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
+      - *checkout-again
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
