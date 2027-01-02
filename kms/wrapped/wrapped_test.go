@@ -32,7 +32,7 @@ var (
 
 func pin(b byte) string { return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32)) }
 
-func keeper(t *testing.T) (*Keeper, *kmstest.Memory, *bytes.Buffer) {
+func keeper(t testing.TB) (*Keeper, *kmstest.Memory, *bytes.Buffer) {
 	t.Helper()
 	was, wasTry := waits, try
 	waits = make([]time.Duration, len(was))
