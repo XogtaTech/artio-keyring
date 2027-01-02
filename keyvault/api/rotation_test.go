@@ -3,12 +3,16 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/xogtatech/artio-keyring/core/rotation"
 	"github.com/xogtatech/artio-keyring/core/subjectkey"
+	"github.com/xogtatech/artio-keyring/keyvault/pgstore"
 )
 
 // Both endpoints are restricted. Reading which versions the estate sits under
@@ -143,5 +147,32 @@ func TestACallOfARotationLooksAtAllThatItMay(t *testing.T) {
 	code, body := call(t, h, "POST", "/v1/rotate", string(payload), "test-cap")
 	if code != http.StatusOK || body["rewrapped"] != float64(5) || body["remaining"] != float64(0) || body["place"] != nil {
 		t.Errorf("with a max of 2 it is %d, %v", code, body)
+	}
+}
+
+// Somebody who reads what is left keeps a KEK for it, or not. A row that did not open can be erased before the rotation is through.
+func TestWhatARotationLeft(t *testing.T) {
+	for want, c := range map[string][2]int{
+		"3 keys do not open under version 1 and were left under it. The vault's log names them. Every other one was moved":                                                                            {3, 3},
+		"3 keys do not open under version 1 and were left under it. The vault's log names them. 2 more are left for another reason, such as a write that held them: run the rotation again for those": {3, 5},
+		"3 keys do not open under version 1 and were left under it. The vault's log names them. Only 1 of them are there still: the others were erased or purged meanwhile":                           {3, 1},
+	} {
+		if got := leftWords("keys", 1, c[0], c[1]); got != want {
+			t.Errorf("%v: %s", c, got)
+		}
+	}
+}
+
+// A request that could not get hold of a person's identifiers has done nothing, and says so and when to try again.
+func TestIdentifiersThatMoveAreNoFault(t *testing.T) {
+	w := httptest.NewRecorder()
+	if !(&server{}).writeMoved(w, fmt.Errorf("erasing: %w", pgstore.ErrIdentityMoved), "nothing was destroyed") {
+		t.Fatal("it was not answered")
+	}
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("retry-after") == "" || !strings.Contains(w.Body.String(), "nothing was destroyed") {
+		t.Errorf("%d, %v, %s", w.Code, w.Header(), w.Body)
+	}
+	if (&server{}).writeMoved(httptest.NewRecorder(), errors.New("another"), "x") {
+		t.Error("another error was answered with it")
 	}
 }

@@ -28,6 +28,10 @@ import (
 // thirty second timeout, which is not margin, it is luck.
 const maxRowsPerCall = pgstore.MaxRowsPerCall
 
+// minBatch is the fewest rows of one transaction. Each commit waits for the standby, so with a few rows in each a request
+// would take longer than its caller waits; and it cannot end before its rows are through (rotateRequest.Max).
+const minBatch = 100
+
 type coverageResponse struct {
 	Current   int            `json:"current_version"`
 	Versions  []int          `json:"unwrappable_versions"`
@@ -142,6 +146,18 @@ type rotateResponse struct {
 	Elapsed string `json:"elapsed"`
 }
 
+// leftWords says what a rotation that is through has left under the version, where some did not open.
+func leftWords(what string, from, unopened, remaining int) string {
+	said := itoa(unopened) + " " + what + " do not open under version " + itoa(from) + " and were left under it. The vault's log names them"
+	switch others := remaining - unopened; {
+	case others > 0:
+		return said + ". " + itoa(others) + " more are left for another reason, such as a write that held them: run the rotation again for those"
+	case others < 0:
+		return said + ". Only " + itoa(remaining) + " of them are there still: the others were erased or purged meanwhile"
+	}
+	return said + ". Every other one was moved"
+}
+
 // rotate re-wraps keys off one version onto the current one.
 //
 // The authorization travels in the request rather than being fetched here, so
@@ -166,7 +182,9 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 	if req.Kind == "" {
 		req.Kind = pgstore.KindOperational
 	}
-	req.Batch = min(req.Batch, maxRowsPerCall)
+	if req.Batch > 0 { // without one it is the store's own
+		req.Batch = min(max(req.Batch, minBatch), maxRowsPerCall)
+	}
 	var at place
 	if req.Place != "" {
 		var known bool
@@ -225,16 +243,10 @@ func (s *server) rotate(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "what this call moved is moved; ask again")
 			return
 		}
-	case out.Unopened > 0:
+	case out.Unopened > 0 && out.Remaining > 0: // with none that remains, those were erased or purged meanwhile, and it is done
 		// Not a refusal, and not done either.
 		code = http.StatusUnprocessableEntity
-		out.Error = itoa(out.Unopened) + " " + what + " do not open under version " + itoa(progress.From) +
-			" and were left under it. The vault's log names them"
-		if others := out.Remaining - out.Unopened; others > 0 {
-			out.Error += ". " + itoa(others) + " more are left for another reason, such as a write that held them: run the rotation again for those"
-		} else {
-			out.Error += ". Every other one was moved"
-		}
+		out.Error = leftWords(what, progress.From, out.Unopened, out.Remaining)
 	}
 	writeJSON(w, code, out)
 }

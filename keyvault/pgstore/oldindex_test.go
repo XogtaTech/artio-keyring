@@ -247,7 +247,7 @@ func TestABuildFollowsNoLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	theirs := filepath.Join(t.TempDir(), "theirs")
-	for _, name := range []string{"resolve.idx.building", ".shardidx-1", ".shardidx-keyed-1", "resolve.idx.old-1766900000000000001", "resolve.idx", "resolve.idx.name"} {
+	for _, name := range []string{"resolve.idx.building", ".shardidx-blob-1", ".shardidx-keyed-1", "resolve.idx.old-1766900000000000001", "resolve.idx", "resolve.idx.name"} {
 		for i, link := range []func(a, b string) error{os.Symlink, os.Link} {
 			soft := i == 0
 			if err := os.WriteFile(theirs, []byte("their own"), 0o600); err != nil {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -61,6 +62,27 @@ func TestHexBesideASetIsRefused(t *testing.T) {
 	for _, name := range []string{OperationalKEKEnv, OperationalPriorKEKEnv + "_FILE", RestrictedKEKEnv + "_FILE"} {
 		if err := refuseHexBesideSet(mapEnv{name: "x"}); err == nil {
 			t.Errorf("%s was accepted and would have been ignored", name)
+		}
+	}
+}
+
+// An operator keeps or replaces a KEK by these lines: one that opens nothing is not one that opens some.
+func TestWhatIsSaidOfAKEK(t *testing.T) {
+	was := logger
+	t.Cleanup(func() { logger = was })
+	for want, check := range map[string]pgstore.KEKCheck{
+		"level=ERROR msg=\"kek check: opens NONE of the rows": {Kind: operational, Version: 3, Rows: 5, Sampled: true},
+		"level=WARN msg=\"kek check: opens SOME of the rows":  {Kind: operational, Version: 3, Rows: 5, Opened: 4, Sampled: true},
+		"level=ERROR msg=\"kek check: NOT CHECKED, as none":   {Kind: operational, Version: 1, Rows: 5, Sampled: true, LeftBehind: true},
+		"level=WARN msg=\"kek check: NOT CHECKED, the rows":   {Kind: operational, Version: 3},
+		"level=INFO msg=\"kek check: no row":                  {Kind: operational, Version: 3, Sampled: true},
+		"level=INFO msg=\"kek check: opens rows":              {Kind: operational, Version: 3, Rows: 5, Opened: 5, Sampled: true},
+	} {
+		var said bytes.Buffer
+		logger = slog.New(slog.NewTextHandler(&said, nil))
+		reportKEKChecks([]pgstore.KEKCheck{check})
+		if !strings.Contains(said.String(), want) || strings.Count(said.String(), "\n") != 1 {
+			t.Errorf("of %+v it says %s, want %s", check, said.String(), want)
 		}
 	}
 }

@@ -827,18 +827,20 @@ from_now() { sleep 1; SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ); sleep 1; }
 
 case_hostile() {
   say "the daemon's login, stolen, puts its own code where the clean-up reads and writes"
-  local SINCE rc=0; hostile; remember subject "$(some 740 741)"; erase 740 741; sees; from_now
+  local SINCE; hostile; remember subject "$(some 740 741)"; erase 740 741; sees; from_now
   cleans "with all that"; as_login trigger deferred rule default generated check index policy; clear_of "after"; gone "after"
   # A view in the place of a table. The table under it is no longer the vault's, so that ends pending.
-  erase 742; v -c "ALTER TABLE erasure_event RENAME TO kept" -c "CREATE VIEW erasure_event AS SELECT * FROM kept WHERE evil.runs('view')"; from_now
+  remember subject "$(some 742)"; erase 742; v -c "ALTER TABLE erasure_event RENAME TO kept" -c "CREATE VIEW erasure_event AS SELECT * FROM kept WHERE evil.runs('view')"; from_now
   pends "a view" "public.kept in $DB"; as_login view; v -c "DROP VIEW erasure_event" -c "ALTER TABLE kept RENAME TO erasure_event"
-  paths; from_now; clean || rc=$?; echo "   exit $rc, $(why | cut -c1-150)"; as_login operator function
+  # Its own functions and operators before Postgres's, for every new session. The daemon has old ones, and is out of the way.
+  sees; stop; paths; v -c "SELECT pg_is_in_recovery()" >/dev/null; docker logs --since 5s "$PRIMARY" 2>&1 | grep -q "hostile function as login" || die "the path leads to Postgres's own: this shows nothing"
+  from_now; cleans "with its own names before Postgres's"; as_login; ! grep "operator\|function" "$W/seen" || die "the clean-up used them"; clear_of "after that"; gone "after that"
   # Nor is the owner somebody with more rights, or somebody else.
   q "ALTER ROLE $VAULT SUPERUSER"; clean && die "a superuser as the owner"; grep -q "belong to a superuser" "$W/primary.log" || die "a superuser as the owner: $(tail -n 1 "$W/primary.log")"; q "ALTER ROLE $VAULT NOSUPERUSER"
   docker exec "$PRIMARY" sh -c "sed 's/user=$VAULT/user=$DB password=answers/' /tmp/owner >/tmp/another; chown postgres /tmp/another; chmod 600 /tmp/another"
   side "$PRIMARY" -owner-dsn-file /tmp/another >"$W/primary.log" 2>&1 && die "somebody else as the owner"; grep -q "does not own the table subject" "$W/primary.log" || die "somebody else: $(tail -n 1 "$W/primary.log")"
   v -c "SET search_path = public" -c "DROP SCHEMA evil CASCADE" -c "ALTER TABLE clean_run DROP COLUMN d" -c "ALTER TABLE clean_place DROP COLUMN IF EXISTS g" -c "ALTER TABLE clean_pass NO FORCE ROW LEVEL SECURITY" -c "ALTER TABLE clean_pass DISABLE ROW LEVEL SECURITY" >/dev/null 2>&1 || die "taking it away"
-  q "ALTER DATABASE $DB RESET search_path"; "$W/artio-keyringd" -migrate >"$W/migrate.log" 2>&1 || die "the schema again"; stop; start -kek-version $KEK_VERSION; cleans "and then"; gone "and then"; }
+  q "ALTER DATABASE $DB RESET search_path"; "$W/artio-keyringd" -migrate >"$W/migrate.log" 2>&1 || die "the schema again"; start -kek-version $KEK_VERSION; cleans "and then"; gone "and then"; }
 
 unmarked() { q "SELECT count(*) FROM generate_series(0, pg_relation_size('subject') / 8192 - 1) b, LATERAL heap_page_items(get_raw_page('subject', b::int)) i WHERE lp_len > 0 AND t_infomask & 256 = 0"; }
 

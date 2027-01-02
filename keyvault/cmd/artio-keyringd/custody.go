@@ -151,14 +151,8 @@ func unprovedKEKs(checks []pgstore.KEKCheck, unknown []string) error {
 // finishKEKChecks goes on with what the start could not find out in time.
 func finishKEKChecks(ctx context.Context, store *pgstore.Store, checks []pgstore.KEKCheck, unknown []string, onSet bool) {
 	store.FinishKEKChecks(ctx, checks, unknown, 10*time.Minute, time.Minute, func(c pgstore.KEKCheck) {
-		if !c.Wrong() {
-			reportKEKChecks([]pgstore.KEKCheck{c})
-			return
-		}
-		logger.Error("kek check: opens NONE of the rows sampled under this version, so it is not the KEK that wrapped them; "+
-			"those people cannot be served. Put the right KEK in its place and start the vault again",
-			"kind", c.Kind, "version", c.Version, "rows_tried", c.Rows, "rows_opened", c.Opened)
-		if c.Kind == operational && c.Version == store.CurrentKEKVersion() {
+		reportKEKChecks([]pgstore.KEKCheck{c})
+		if c.Wrong() && c.Kind == operational && c.Version == store.CurrentKEKVersion() {
 			fatalf("the operational KEK version %d is the one in use, and nobody else may be put under it", c.Version)
 		}
 	}, func(missing []pgstore.MissingKEK) {
@@ -218,6 +212,9 @@ func reportKEKChecks(checks []pgstore.KEKCheck) {
 			// NOT CHECKED is what key-custody looks for in the journal.
 			logger.Error("kek check: NOT CHECKED, as none of the rows that are left under this version opens. A rotation left them there, "+
 				"because they did not open: they are damaged, or this is not the KEK that it was. Those people cannot be served. Keep any other copy of this KEK", args...)
+		case c.Wrong():
+			logger.Error("kek check: opens NONE of the rows sampled under this version, so it is not the KEK that wrapped them; "+
+				"those people cannot be served. Put the right KEK in its place and start the vault again", args...)
 		case c.Opened < c.Rows:
 			logger.Warn("kek check: opens SOME of the rows sampled under this version and not all of them; "+
 				"the others are damaged or under another KEK of the same number: keep any other copy of this KEK", args...)

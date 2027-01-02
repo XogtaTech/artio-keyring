@@ -248,6 +248,19 @@ func (s *server) writeKeyError(w http.ResponseWriter, err error) {
 	writeErr(w, http.StatusInternalServerError, "key request failed")
 }
 
+// writeMoved answers 503 with retry-after when a person's identifiers kept being linked while the request waited for
+// them, and reports whether it did. It says what was not done, so that nobody takes it for a fault.
+func (s *server) writeMoved(w http.ResponseWriter, err error, note string) bool {
+	if !errors.Is(err, pgstore.ErrIdentityMoved) {
+		return false
+	}
+	w.Header().Set("retry-after", "1")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"error": "this person's identifiers are being linked just now; try again", "note": note,
+	})
+	return true
+}
+
 // writeReplicationPaused answers 503 with retry-after when err is the
 // replication gate's refusal: no synchronous standby, or a time-boxed skip
 // that has lapsed. It reports whether it answered. 503 because the request

@@ -33,6 +33,13 @@ func Forget(ctx context.Context, owner, place, by string) error {
 		return fmt.Errorf("remains: this host's database, as the vault's login: %w", err)
 	}
 	defer func() { _ = db.Close(context.WithoutCancel(ctx)) }()
+	var schema string
+	if err := db.QueryRow(ctx, `SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = 'clean_word'::regclass`).Scan(&schema); err != nil {
+		return fmt.Errorf("remains: where the vault's tables are: %w", err)
+	}
+	if err := only(ctx, db, schema); err != nil {
+		return err
+	}
 	kind, name, _ := strings.Cut(place, ":")
 	tag, err := db.Exec(ctx, `
 		WITH gone AS (DELETE FROM clean_place WHERE kind = $1 AND name = $2 RETURNING kind, name, about, system_id)

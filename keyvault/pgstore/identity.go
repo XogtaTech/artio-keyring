@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2" // nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used -- a pause, and no secret
 	"slices"
 	"time"
 
@@ -22,8 +23,9 @@ type identities struct {
 	erased    map[string]time.Time
 }
 
-// errIdentityMoved means the groups kept changing while they were being locked.
-var errIdentityMoved = errors.New("pgstore: identities kept changing while they were being locked; try again")
+// ErrIdentityMoved means the groups kept changing while they were being locked. Nothing was changed, and the same request
+// goes through once it is quieter.
+var ErrIdentityMoved = errors.New("pgstore: identities kept changing while they were being locked; try again")
 
 // lockIdentities locks the groups of subjects FOR UPDATE and returns them.
 //
@@ -34,9 +36,10 @@ var errIdentityMoved = errors.New("pgstore: identities kept changing while they 
 //
 // The groups can change while this waits for a lock, so they are read again
 // once it holds them; if they are not what was locked, the locks are given up
-// (taking more would break the order) and it starts over.
+// (taking more would break the order) and it starts over, after a moment: two of these at work on the same people
+// would otherwise meet again in each round.
 func lockIdentities(ctx context.Context, tx pgx.Tx, subjects ...string) (identities, error) {
-	for range 20 {
+	for round := range 20 {
 		sp, err := tx.Begin(ctx)
 		if err != nil {
 			return identities{}, fmt.Errorf("pgstore: locking identities: %w", err)
@@ -63,8 +66,16 @@ func lockIdentities(ctx context.Context, tx pgx.Tx, subjects ...string) (identit
 		if err := sp.Rollback(ctx); err != nil {
 			return identities{}, fmt.Errorf("pgstore: locking identities: %w", err)
 		}
+		if err := pauseFor(ctx, untilNextRound(round)); err != nil {
+			return identities{}, err
+		}
 	}
-	return identities{}, errIdentityMoved
+	return identities{}, ErrIdentityMoved
+}
+
+// untilNextRound is some time up to 10 ms, and up to 160 later on.
+func untilNextRound(round int) time.Duration {
+	return time.Duration(rand.Int64N(int64(10 * time.Millisecond << min(round, 4)))) // #nosec G404 -- a pause, and no secret
 }
 
 // reachable reads the rows of subjects and of everyone who is the same person.

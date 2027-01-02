@@ -18,6 +18,9 @@ import (
 //
 //   - db is logged in as the owner of the tables, and is the only one that names one in a query.
 //     Not by SET ROLE: the code could take that back, and a deferred trigger runs after it.
+//     Once it is known where the tables are, it looks for a name there and in pg_catalog alone (only):
+//     with another path, set for the login or the database, a run could read another table of the same
+//     name, or count by a function or an operator that is not Postgres's, and say that a key is gone.
 //   - super is Postgres's own superuser, for the checkpoints, the settings, the log, the places of
 //     the files and the catalogs. It looks for every name in pg_catalog alone: the login owns the
 //     database too, and could have set another path for it.
@@ -94,11 +97,24 @@ func connectOwner(ctx context.Context, super *pgx.Conn, dsn string) (db *pgx.Con
 			err = errors.New("remains: the vault's tables belong to a superuser of Postgres. They have to belong to a login of the vault's own, or what is put on them would run with every right")
 		}
 	}
+	if err == nil {
+		err = only(ctx, db, schema)
+	}
 	if err != nil {
 		_ = db.Close(context.WithoutCancel(ctx))
 		return nil, "", err
 	}
 	return db, schema, nil
+}
+
+// only has a session look for names in pg_catalog and then in the vault's schema, and nowhere else: pg_catalog comes first
+// because it is not named, and a temporary table last because it is. current_schema() stays the vault's, which -migrate
+// makes its lock of. The functions are named in full, as the path that is replaced can lead to another one.
+func only(ctx context.Context, db *pgx.Conn, schema string) error {
+	if _, err := db.Exec(ctx, `SELECT pg_catalog.set_config('search_path', pg_catalog.format('%I, pg_temp', $1::pg_catalog.text), false)`, schema); err != nil {
+		return fmt.Errorf("remains: where the vault's tables are looked for: %w", err)
+	}
+	return nil
 }
 
 // table is the vault's table of that name, for super.

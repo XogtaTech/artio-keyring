@@ -1,10 +1,13 @@
 package remains
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 func notesPlace(t *testing.T) HostNotes {
@@ -101,5 +104,33 @@ func TestANameLeadsNowhereElse(t *testing.T) {
 		if all, err := os.ReadDir(d); err != nil || len(all) > 1 || len(all) == 1 && all[0].Name() != filepath.Base(string(h)) {
 			t.Errorf("in %s: %v, %v", d, all, err)
 		}
+	}
+}
+
+// A file's name in the daemon's directory can be made of anything by whoever has that account, and an operator is told of it.
+func TestAnOddNameIsNotShown(t *testing.T) {
+	h := notesPlace(t)
+	const file = "/srv/a.idx"
+	if err := h.Write(Note{Name: "00112233445566aa", File: file, Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	good, err := os.ReadFile(filepath.Join(h.daemons(), "00112233445566aa.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	odd := "\x1b[2J\u202e.json"
+	for _, name := range []string{odd, "00112233445566ab", "00112233445566AA.json", ".json"} {
+		if err := os.WriteFile(filepath.Join(h.daemons(), name), good, 0o644); err != nil { // #nosec G306 -- as the daemon writes them
+			t.Fatal(err)
+		}
+	}
+	if got := h.Where(file); got != filepath.Join(h.daemons(), "00112233445566aa.json") {
+		t.Errorf("an operator is told of %q", got)
+	}
+	s := &side{Options: Options{Notes: HostNotes(filepath.Join(t.TempDir(), "none"))}, unsigned: errors.Join(&os.PathError{Op: "open", Path: odd, Err: os.ErrPermission}, errors.New("and more"))}
+	_, err = s.notes(t.Context(), nil)
+	var said *Pending
+	if !errors.As(err, &said) || strings.ContainsFunc(said.Why, func(r rune) bool { return !unicode.IsPrint(r) }) || !strings.Contains(said.Why, "permission denied; and more") {
+		t.Errorf("a run says %q", err)
 	}
 }

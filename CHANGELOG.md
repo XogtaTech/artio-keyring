@@ -2,6 +2,37 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## Unreleased
+
+### Changed
+- **`-migrate` leaves the vault's tables alone for five seconds between its tries to lock one,** and no longer for one. Beside a
+  long read, such as a `pg_dump`, the vault's requests stood still for two thirds of the time. It tries for three and a half
+  minutes in all, and until now it was one and a half. It also says how to find the transaction that it waits for, one that somebody
+  forgot for example. README: run it straight against Postgres, and not through a proxy that pools transactions.
+- A link or an erasure that meets other links of the same person again and again answers 503 with `retry-after`, and that
+  nothing was done. It was 500, "erase failed". It also waits for a moment between its tries.
+- A rotation puts at least 100 keys into a transaction, whatever `-batch` says. With a few in each a request took longer than its
+  caller waits.
+
+### Fixed
+- **The start said of a KEK that opened none of the rows it was tried on that it "opens SOME of the rows".** It ended with the
+  right reason all the same. The line says now that it opens none.
+- **A file beside the index whose name only begins as a build's own do is left alone.** A build, `-delete-index` and the start of the daemon
+  overwrote and removed every file called `.shardidx-...` in the index's directory. They take only the two names with a number that a build gives.
+- **`clean` looks for names in the vault's schema and in Postgres's own alone.** It took the path that was set for the vault's login or its
+  database (`ALTER ROLE ... SET search_path`). With another schema first in that, it could have counted in a table of the same name there.
+- A rotation during which a key that did not open was erased said that it was left. Now it says how many are left, and
+  ends as done when none is.
+- A file in the place for the daemons' notes whose name no daemon gives is not shown to an operator as it is.
+
+### Known
+- The evidence of `clean` does not see these, and README has what to do about each ("Erased keys in Postgres's files"):
+  - **a cloned host** with the same name, and the index file at the same path, when each of the two daemons is connected to another server: one's word
+    counts for both. Give a clone another name, and delete its index file, before anything of Artio runs on it;
+  - **an index file on a disk that is not mounted:** it looks as if it were gone. Mount the disk before the next run;
+  - **after going back** to a release before v1.9.0 on a host: its `clean` reads no notes of index files. Look at the notes that are
+    there by hand, and remove `clean/sign` in the place for the notes, so that no daemon of a later release relies on it (ADR 0005).
+
 ## v1.9.1
 
 `artio-keyringd` alone has changed. No table and no setting changes.

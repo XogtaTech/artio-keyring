@@ -120,6 +120,11 @@ Find out whose it is first.
 - The vault's login needs `CREATE` on its database, for the schema that it is compared with. As the database's owner it
   has that. The schema is made in a transaction and taken back.
 - What was set for the login or the database (`ALTER ROLE … SET`) is not looked at; Artio's installer sees to that.
+- Run it straight against Postgres, and not through a proxy that pools transactions (PgBouncer in that mode): it has a
+  lock and a setting for its whole session.
+- It waits for transactions that are open, and a forgotten one can hold it up for as long as it is there. This shows
+  them, the oldest first: `SELECT pid, usename, application_name, xact_start, left(query, 80) FROM pg_stat_activity
+  WHERE xact_start IS NOT NULL ORDER BY xact_start;`
 
 **The plain variables** (`ARTIO_KEYRING_KEK`, `ARTIO_KEYRING_API_TOKEN`, …)
 are refused by default. A variable is readable by anything that can read the
