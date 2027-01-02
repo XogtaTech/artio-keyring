@@ -123,6 +123,21 @@ func TestAFileBesideTheIndexStays(t *testing.T) {
 				t.Errorf("%s: %s is not as it was, %v", name, beside, err)
 			}
 		}
+		// Nor is a file a part of a build because its name begins like one.
+		for _, part := range []string{".shardidx-", ".shardidx-kek", ".shardidx-7", ".shardidx-keyed-", ".shardidx-blob-7.bak", ".shardidx-keyed-kek", ".shardidx-notes-7"} {
+			path := filepath.Join(t.TempDir(), "resolve.idx")
+			other := filepath.Join(filepath.Dir(path), part)
+			has := []byte(strings.Repeat("0f", 32) + "\n")
+			if err := os.WriteFile(other, has, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(path); err != nil {
+				t.Errorf("%s with %s beside it: %v", name, part, err)
+			}
+			if is, err := os.ReadFile(other); err != nil || !bytes.Equal(is, has) {
+				t.Errorf("%s: %s is not as it was, %v", name, part, err)
+			}
+		}
 	}
 }
 

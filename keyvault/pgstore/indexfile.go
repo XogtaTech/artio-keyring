@@ -204,6 +204,17 @@ func isOld(name, base string) bool {
 	return ok && len(when) == 19 && strings.Trim(when, "0123456789") == ""
 }
 
+// isPart is whether a file's name is one that core/shardidx gives what it writes on the way to an index, a number at its end,
+// and not only like it. No release has given them another.
+func isPart(name string) bool {
+	for _, of := range []string{".shardidx-blob-", ".shardidx-keyed-"} {
+		if number, ok := strings.CutPrefix(name, of); ok && number != "" && strings.Trim(number, "0123456789") == "" {
+			return true
+		}
+	}
+	return false
+}
+
 // installIndex gives a file that was built the name, and the one that had it another.
 func installIndex(built, path string) error {
 	old := fmt.Sprintf("%s%s%019d", path, oldIndex, time.Now().UnixNano())
@@ -358,7 +369,7 @@ func besideIndex(path string) (olds, others []string, err error) {
 		switch name := e.Name(); {
 		case isOld(name, base):
 			olds = append(olds, filepath.Join(dir, name))
-		case strings.HasPrefix(name, ".shardidx-"), name == base+".building":
+		case isPart(name), name == base+".building":
 			others = append(others, filepath.Join(dir, name))
 		}
 	}
@@ -375,7 +386,7 @@ func sweepIndex(ctx context.Context, path string, erased []string, marks []int64
 	}
 	for _, f := range others {
 		// The parts have a name of their own, which says what they are, and have no beginning like an index's.
-		if !strings.HasPrefix(filepath.Base(f), ".shardidx-") {
+		if !isPart(filepath.Base(f)) {
 			if err := made(f, path); err != nil {
 				return err
 			}
