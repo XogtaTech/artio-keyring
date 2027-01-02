@@ -1,6 +1,6 @@
 # 5. An erased key leaves Postgres itself
 
-Proposed, 2026-12-25. Implemented by `artio-keyringd clean`.
+In use since v1.8.0, as `artio-keyringd clean`. Proposed 2026-12-25.
 
 ## Context
 
