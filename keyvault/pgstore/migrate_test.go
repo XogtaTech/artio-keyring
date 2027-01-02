@@ -134,7 +134,7 @@ func TestAMigrationGivesWayToALongReader(t *testing.T) {
 	if _, err := reader.Exec(ctx, `SELECT count(*) FROM subject`); err != nil {
 		t.Fatal(err)
 	}
-	if err := Migrate(ctx, pool, quietly); err == nil || !strings.Contains(err.Error(), "pg_dump") {
+	if err := Migrate(ctx, pool, quietly); err == nil || !strings.Contains(err.Error(), "pg_dump") || !strings.Contains(err.Error(), whoIsOpen) {
 		t.Errorf("with a reader in the way: %v", err)
 	}
 	if after := definitions(t, pool); after != before {

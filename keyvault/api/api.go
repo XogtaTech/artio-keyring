@@ -450,6 +450,10 @@ func (s *server) link(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
+		if s.writeMoved(w, err, "nothing was linked") {
+			s.log.WarnContext(r.Context(), "link not done", "subject", req.Subject, "error", err)
+			return
+		}
 		if s.writeReplicationPaused(w, err, "linking is",
 			"nothing was linked; retry once a standby is in sync", nil) {
 			s.log.WarnContext(r.Context(), "link refused", "subject", req.Subject, "error", err)
@@ -501,6 +505,10 @@ func (s *server) erase(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.Contains(err.Error(), "reason is required") {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if s.writeMoved(w, err, "nothing was destroyed and no attestation was issued") {
+			s.log.WarnContext(r.Context(), "erase not done", "subject", req.Subject, "error", err)
 			return
 		}
 		if s.writeReplicationPaused(w, err, "erasure is",

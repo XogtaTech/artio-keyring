@@ -123,11 +123,13 @@ func alone(ctx context.Context, c *pgx.Conn, say func(string)) error {
 	}
 }
 
-func pause(ctx context.Context) error {
+func pause(ctx context.Context) error { return pauseFor(ctx, time.Second) }
+
+func pauseFor(ctx context.Context, d time.Duration) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(time.Second):
+	case <-time.After(d):
 		return nil
 	}
 }
@@ -206,12 +208,20 @@ func sameType(ctx context.Context, c *pgx.Conn, table string) error {
 		`ALTER TABLE subject ADD CONSTRAINT `+erasedConstraint+` NOT VALID`)
 }
 
-// lockTries is how often change tries, a second apart. A variable for the tests.
-var lockTries = 30
+// lockTries is how often change tries, and lockPause how long it leaves the table to the others in between. Variables for the
+// tests.
+var (
+	lockTries = 30
+	lockPause = 5 * time.Second
+)
+
+// whoIsOpen is for an operator: what a change of a table, or an index that is built beside the work, may be waiting for.
+const whoIsOpen = `SELECT pid, usename, application_name, xact_start, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start`
 
 // change runs statements that lock a table, in one transaction. While it waits for the lock
 // everybody who comes after it waits as well, so it gives up soon and tries again. Two
-// seconds, as an autovacuum gives way after one (deadlock_timeout).
+// seconds, as an autovacuum gives way after one (deadlock_timeout), and longer than that in between: with
+// a second, the vault's requests stood still for two thirds of a long pg_dump.
 func change(ctx context.Context, c *pgx.Conn, statements ...string) error {
 	return changeBy(ctx, c, func(tx pgx.Tx) error {
 		for _, q := range statements {
@@ -237,9 +247,9 @@ func changeBy(ctx context.Context, c *pgx.Conn, do func(pgx.Tx) error) error {
 		}
 		if try >= lockTries {
 			return fmt.Errorf("something has held the table all the while, such as a long read or a pg_dump. "+
-				"Nothing was changed by this step: run -migrate again when that has ended (%w)", err)
+				"Nothing was changed by this step: run -migrate again when that has ended. What is open, the oldest first: %s; (%w)", whoIsOpen, err)
 		}
-		if err := pause(ctx); err != nil {
+		if err := pauseFor(ctx, lockPause); err != nil {
 			return err
 		}
 	}
@@ -272,7 +282,8 @@ func haveRotationIndex(ctx context.Context, c *pgx.Conn, say func(string)) error
 	if valid {
 		return nil
 	}
-	say("building subject_rotation_idx beside the vault's work. It waits for every transaction that is open now, a pg_dump for example")
+	say("building subject_rotation_idx beside the vault's work. It waits for every transaction that is open now, a pg_dump for example, or one that somebody forgot. " +
+		"If it takes long, this shows them, the oldest first: " + whoIsOpen + ";")
 	if there {
 		if _, err := c.Exec(ctx, `DROP INDEX CONCURRENTLY subject_rotation_idx`); err != nil {
 			return fmt.Errorf("pgstore: dropping a half-built subject_rotation_idx: %w", err)
