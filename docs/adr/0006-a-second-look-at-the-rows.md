@@ -1,6 +1,6 @@
 # 6. A second look at the rows, that needs no transaction's age
 
-Proposed, 2026-12-27. Built, and in v1.9.0.
+In use since v1.9.0. Proposed 2026-12-27.
 
 What was built and reviewed is tested with PostgreSQL 17 and 18 in each pull request: when a page is good, the
 rounds, the record of the last look, and the standby's part ("How it is tested"). How long it takes on a large vault is

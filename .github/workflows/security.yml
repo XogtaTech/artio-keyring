@@ -24,4 +24,4 @@ concurrency:
 
 jobs:
   security-scan:
-    uses: XogtaTech/artio/.github/workflows/security-scan.yml@8b9db1e4b409de9a9e18db0529470675a7a9b8f8 # main, 2027-01-01
+    uses: XogtaTech/artio/.github/workflows/security-scan.yml@71edf3c9f95d3655f42b287bff93e8aca2a17008 # main, 2027-01-01

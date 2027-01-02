@@ -638,6 +638,7 @@ ERROR:  subject MC:70400 was erased at 2026-08-30 22:46:51+00; erasure is not re
 ```sh
 make test-db && make test   # Postgres on :5455, then every module
 ci/check.sh                 # gofmt, vet, build, go test -race over every module
+FUZZTIME=5m ci/fuzz.sh      # each fuzz test for five minutes; CI gives each ten seconds
 ```
 
 `ci/check.sh` needs network access to the Go module proxy (the modules

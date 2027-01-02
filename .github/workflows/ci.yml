@@ -227,6 +227,26 @@ jobs:
           if echo "$out" | grep '^govulncheck:' >/dev/null; then echo "::error::govulncheck could not run"; exit 1; fi
           if echo "$out" | grep '^Vulnerability #' >/dev/null; then echo "::error::reachable vulnerabilities (listed above)"; exit 1; fi
 
+  # Each fuzz test for ten seconds: what reads a stored key, a value, an export, an index file, a request for an
+  # approval and a page of a table, from wrong inputs. A longer run is by hand (ci/fuzz.sh).
+  fuzz:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: Fuzz tests, ten seconds each
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *checkout-again
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: "**/go.sum"
+
+      - name: ci/fuzz.sh
+        run: ci/fuzz.sh
+
   # The writes a failover must not lose, against a primary and a real
   # synchronous standby: refused without one, through once it is back. The tests stop and
   # start the standby by name, so the pair is plain docker on the runner
@@ -359,7 +379,7 @@ jobs:
   # does not run, and a run started by hand on another branch than main.
   ci-required:
     name: ci-required
-    needs: [changes, check, govulncheck, dr, clouds, cloud-switch, clean]
+    needs: [changes, check, govulncheck, fuzz, dr, clouds, cloud-switch, clean]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
