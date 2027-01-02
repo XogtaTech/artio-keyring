@@ -161,6 +161,10 @@ func (s *side) primary(ctx context.Context) (*pgx.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("remains: the primary's database, to answer: %w", err)
 	}
+	if err := only(ctx, conn, s.schema); err != nil {
+		_ = conn.Close(context.WithoutCancel(ctx))
+		return nil, err
+	}
 	return conn, nil
 }
 
