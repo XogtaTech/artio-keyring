@@ -99,6 +99,44 @@ func TestRevealExportApprovalIsPerGrant(t *testing.T) {
 	}
 }
 
+// A batch whose answer was lost is asked for again under its number: it is
+// charged once, and the run may still go to its ceiling. The number opens
+// nothing for other values or for another run.
+func TestRevealAskedAgainIsChargedOnce(t *testing.T) {
+	h, _ := testServiceSized(t, 0, func(o *Options) {
+		o.Reveal = dbPolicy(t, map[string]any{"bulk_above": 5}, kycGrant())
+	})
+	ask := func(run, number string, body map[string]any) int {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		r := httptest.NewRequest(http.MethodPost, "/v1/reveal/decrypt", bytes.NewReader(raw))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+workloadTokenForRun(t, "risk/kyc-review", run))
+		r.Header.Set(reveal.BatchHeader, number)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	body := encryptEmails(t, h, 4)
+	for try := range 3 {
+		if code := ask("run-a", "n-1", body); code != http.StatusOK {
+			t.Fatalf("try %d: %d", try, code)
+		}
+	}
+	if code := ask("run-b", "n-1", body); code != http.StatusForbidden {
+		t.Errorf("another run on that number: %d, want 403: the grant has 1 left of 5", code)
+	}
+	if code := ask("run-a", "n-1", slice(body, 2)); code != http.StatusForbidden {
+		t.Errorf("other values on that number: %d, want 403", code)
+	}
+	if code := ask("run-a", "n-2", slice(body, 1)); code != http.StatusOK {
+		t.Errorf("the one that is left: %d", code)
+	}
+	if code := ask("run-a", strings.Repeat("n", 129), slice(body, 1)); code != http.StatusBadRequest {
+		t.Errorf("a number that is none: %d", code)
+	}
+}
+
 // A reveal that fails after it was authorised (unknown subject, erased
 // subject, a value that does not open) reveals nothing and spends nothing:
 // bogus input cannot exhaust a grant's window. Failed values are bounded on

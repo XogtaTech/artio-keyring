@@ -2,6 +2,8 @@ package revealstate
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -161,6 +163,88 @@ var agreeCases = []struct {
 			{charge: agreeCharge(1, withWindow(reveal.MaxWindow)), want: "ok"},
 		},
 	},
+	{
+		// The client did not get the answer and asks again: charged once, in
+		// the window and toward the run, and the run may go to its ceiling.
+		name: "the same request again is not charged twice",
+		ops: []agreeOp{
+			{charge: agreeCharge(60, named("a", 70)), want: "ok"},
+			{charge: agreeCharge(60, named("a", 70)), want: "repeat"},
+			{charge: agreeCharge(60, named("a", 70)), want: "repeat"},
+			{used: true, window: time.Hour, want: "used=60"},
+			{charge: agreeCharge(10, named("b", 70)), want: "ok"},
+			{charge: agreeCharge(1, named("c", 70)), want: reveal.RefusedBulk},
+		},
+	},
+	{
+		// Another name is another request.
+		name: "another request is charged",
+		ops: []agreeOp{
+			{charge: agreeCharge(60, named("a", 1000)), want: "ok"},
+			{charge: agreeCharge(60, named("b", 1000)), want: reveal.RefusedVolume},
+			{charge: agreeCharge(40, named("b", 1000)), want: "ok"},
+		},
+	},
+	{
+		// A request that failed was given back, so its next try is charged.
+		name: "a refunded request is charged at its next try",
+		ops: []agreeOp{
+			{charge: agreeCharge(60, named("a", 1000)), want: "ok"},
+			{refund: 0, rows: 60, window: time.Hour, want: "ok"},
+			{used: true, window: time.Hour, want: "used=0"},
+			{charge: agreeCharge(60, named("a", 1000)), want: "ok"},
+			{used: true, window: time.Hour, want: "used=60"},
+		},
+	},
+	{
+		// The first try is still at work when the second is let through, and
+		// fails after it. The second revealed the values on the first one's
+		// charge, so that stays; what failed is counted all the same.
+		name: "a late refund does not take back what a repeat lives on",
+		ops: []agreeOp{
+			{charge: agreeCharge(60, named("a", 1000)), want: "ok"},
+			{charge: agreeCharge(60, named("a", 1000)), want: "repeat"},
+			{refund: 0, rows: 60, failed: 5, window: time.Hour, want: "ok"},
+			{used: true, window: time.Hour, want: "used=60"},
+			{charge: agreeCharge(1, nil), want: reveal.RefusedFailures},
+			{charge: agreeCharge(60, named("a", 1000)), want: reveal.RefusedFailures},
+		},
+	},
+	{
+		// It is known for RepeatFor and no longer.
+		name: "a request is forgotten after a while",
+		ops: []agreeOp{
+			{charge: agreeCharge(40, named("a", 1000)), want: "ok"},
+			{advance: reveal.RepeatFor - time.Second, charge: agreeCharge(40, named("a", 1000)), want: "repeat"},
+			{advance: time.Second, charge: agreeCharge(40, named("a", 1000)), want: "ok"},
+			{used: true, window: time.Hour, want: "used=80"},
+		},
+	},
+	{
+		// The rate bounds requests, also one that is sent again.
+		name: "a repeat takes from the rate",
+		ops: []agreeOp{
+			{charge: agreeCharge(6, func(c *reveal.Charge) { named("a", 1000)(c); c.Rate, c.Burst = 0.001, 10 }), want: "ok"},
+			{charge: agreeCharge(6, func(c *reveal.Charge) { named("a", 1000)(c); c.Rate, c.Burst = 0.001, 10 }), want: reveal.RefusedRate},
+		},
+	},
+	{
+		// A name is a hash, and an export has none.
+		name: "a repeat that is none is refused",
+		ops: []agreeOp{
+			{charge: agreeCharge(1, func(c *reveal.Charge) { c.Repeat = "again" }), want: "error"},
+			{charge: agreeCharge(1, func(c *reveal.Charge) { named("a", 1000)(c); c.Export, c.ExportApproved = true, true }), want: "error"},
+		},
+	},
+}
+
+// named is the request called name, of a run that may reveal bulk.
+func named(name string, bulk int64) func(*reveal.Charge) {
+	return func(c *reveal.Charge) {
+		sum := sha256.Sum256([]byte(name))
+		c.Repeat = hex.EncodeToString(sum[:])
+		c.Run, c.BulkAbove, c.RunExpires = "run", bulk, agreeStart.Add(24*time.Hour)
+	}
 }
 
 // runAgree runs ops on st, whose clock clk is, and returns each step's answer.
@@ -169,6 +253,8 @@ func runAgree(t *testing.T, st reveal.State, clk *testClock, ops []agreeOp) []st
 	ctx := t.Context()
 	got := make([]string, len(ops))
 	outs := make([]reveal.Outcome, len(ops))
+	names := make([]string, len(ops))
+	runs := make([]string, len(ops))
 	for i, op := range ops {
 		clk.set(clk.now().Add(op.advance))
 		now := clk.now()
@@ -178,8 +264,10 @@ func runAgree(t *testing.T, st reveal.State, clk *testClock, ops []agreeOp) []st
 			op.charge(&c)
 			c.Now = now
 			out, err := st.Charge(ctx, c)
-			outs[i] = out
-			got[i] = answer(out.Refused, err)
+			outs[i], names[i], runs[i] = out, c.Repeat, c.Run
+			if got[i] = answer(out.Refused, err); out.Repeat {
+				got[i] = "repeat"
+			}
 		case op.used:
 			n, err := st.Used(ctx, "g", op.window, now)
 			if err != nil {
@@ -190,7 +278,7 @@ func runAgree(t *testing.T, st reveal.State, clk *testClock, ops []agreeOp) []st
 		default:
 			of := outs[op.refund]
 			err := st.Refund(ctx, reveal.Refund{Grant: "g", Window: op.window, Slot: of.Slot, SlotLen: of.SlotLen,
-				Rows: op.rows, Failed: op.failed, Now: now})
+				Rows: op.rows, Failed: op.failed, Now: now, Run: runs[op.refund], Repeat: names[op.refund]})
 			got[i] = answer("", err)
 		}
 	}

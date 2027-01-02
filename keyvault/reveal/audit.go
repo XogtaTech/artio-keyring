@@ -43,6 +43,9 @@ type Event struct {
 	// recipient_name: a label, which no decision uses.
 	Recipient      string
 	RecipientLabel string
+	// Repeat says that the grant had been charged for this very request
+	// before, whose answer its client did not get.
+	Repeat bool
 }
 
 // maxAuditString bounds every string on an audit line. The routes refuse
@@ -84,5 +87,6 @@ func Record(ctx context.Context, log *slog.Logger, ev Event) {
 		slog.Duration("duration", ev.Duration),
 		slog.String("remote", clip(ev.Remote)),
 		slog.String("recipient", clip(ev.Recipient)),
-		slog.String("recipient_label", clip(ev.RecipientLabel)))
+		slog.String("recipient_label", clip(ev.RecipientLabel)),
+		slog.Bool("repeat", ev.Repeat))
 }

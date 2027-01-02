@@ -503,7 +503,20 @@ erasure waits for reveals in flight and no value is revealed after its
 subject's `erased_at`; a read-only vault, which cannot lock its standby's
 rows, sees the erasure as the standby replays it. `column` is printable text
 of up to 256 bytes and `query_id` and `recipient_name` up to 128 (400
-`malformed` otherwise); every string on the audit line is capped. Each request, allowed or refused, is one `"msg":"reveal"`
+`malformed` otherwise); every string on the audit line is capped.
+
+When an answer is lost on its way, the grant has been charged for it. So a client may
+number a request, `X-Reveal-Batch: <a random text of up to 128 bytes>`, and send the same
+number when it asks again. Within ten minutes of the charge the repeat takes nothing
+from the grant's window, its `bulk_above` or the run; the rate it does take from. It is the
+same request only if it has the same subjects and values in the same order, purpose, column and
+class, and comes from the same run under the same grant: the number opens nothing else.
+A request that was refunded is charged at its next try. Where a repeat was let through
+and the first try fails only then, nothing is given back: charged too much, never too
+little. The audit line of a repeat has `"repeat": true`. Artio ETL numbers its
+requests from v1.7.6 on. A sealed export is not numbered.
+
+Each request, allowed or refused, is one `"msg":"reveal"`
 line on the log with `op` (`decrypt`, `check` or `export`), the principal, purpose,
 column, class, grant, run and query ids and counts, and never a subject or a
 value.

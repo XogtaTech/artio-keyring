@@ -111,6 +111,12 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev.Purpose, ev.Column, ev.Class, ev.QueryID = req.Purpose, req.Column, req.Class, req.QueryID
+	number, ok := reveal.BatchNumber(r.Header)
+	if !ok {
+		done(http.StatusBadRequest, reveal.OutcomeRefused, reveal.ReasonMalformed)
+		fail(http.StatusBadRequest, reveal.ReasonMalformed, reveal.BatchHeaderMessage)
+		return
+	}
 	distinct := map[string]struct{}{}
 	for _, sub := range req.Subjects {
 		distinct[sub] = struct{}{}
@@ -119,15 +125,19 @@ func (s *server) revealDecrypt(w http.ResponseWriter, r *http.Request) {
 
 	// CountRun holds the run to the policy's bulk_above: beyond it, values
 	// leave only through the sealed export, as card numbers do in Custody.
-	spend, err := s.reveal.AuthorizeSpend(r.Context(), id, reveal.Request{
+	ask := reveal.Request{
 		Purpose: req.Purpose, Column: req.Column, Class: req.Class, Rows: len(req.Values),
 		CountRun: true,
-	})
+	}
+	if number != "" {
+		ask.Repeat = reveal.RepeatKey(number, req.Subjects, req.Values)
+	}
+	spend, err := s.reveal.AuthorizeSpend(r.Context(), id, ask)
 	if err != nil {
 		s.revealRefused(r, w, &ev, done, err)
 		return
 	}
-	ev.Grant = spend.Grant
+	ev.Grant, ev.Repeat = spend.Grant, spend.Repeat
 
 	if len(req.Values) == 0 {
 		done(http.StatusOK, reveal.OutcomeAllowed, "")

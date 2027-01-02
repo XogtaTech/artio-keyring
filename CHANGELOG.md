@@ -2,6 +2,16 @@
 
 Earlier releases are described on the GitHub releases page.
 
+## v1.9.1
+
+`artio-keyringd` alone has changed. No table and no setting changes.
+
+### Fixed
+- **A reveal whose answer was lost on its way was charged to its grant again when the client asked again.** So a run on a poor
+  network could be refused (`volume` or `bulk`) before it had revealed what its grant allows. It never revealed more than that. A
+  client can number a request now (`X-Reveal-Batch`), and one that is sent again within ten minutes is charged once (README,
+  "Authorised reads"). The audit line has a new field, `repeat`.
+
 ## v1.9.0
 
 `artio-keyringd clean` now looks in a second way whether anything of an erased key is left in the vault's tables, before it says

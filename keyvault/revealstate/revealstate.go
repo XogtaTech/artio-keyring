@@ -43,6 +43,7 @@ package revealstate
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -119,6 +120,7 @@ type Charge struct {
 	RunExpires     time.Time
 	BulkAbove      int64
 	Now            time.Time
+	Repeat         string
 }
 
 // Outcome mirrors the reveal package's Outcome.
@@ -127,6 +129,7 @@ type Outcome struct {
 	RetryAfter time.Duration
 	Slot       int64
 	SlotLen    int64
+	Repeat     bool
 }
 
 // Refund mirrors the reveal package's Refund.
@@ -140,6 +143,7 @@ type Refund struct {
 	Run     string
 	Failed  int64
 	Now     time.Time
+	Repeat  string
 }
 
 // The ceilings a Charge can be refused by, as the reveal package names them.
@@ -312,6 +316,33 @@ ON CONFLICT (run_key) DO UPDATE SET
 WHERE (CASE WHEN $2::timestamptz > r.expires THEN $3::bigint ELSE r.n + $3::bigint END) <= $5::bigint
 RETURNING n`
 
+// RepeatFor is how long a charged request is known by its name; it must equal
+// the reveal package's.
+const RepeatFor = 10 * time.Minute
+
+// A request that was charged is a row beside the runs' counts, under its name
+// with this before it, so an older schema has room for it and the same sweep
+// removes it. Its n is what was charged, and 0 once it was let through again.
+const paidPrefix = "paid:"
+
+const paidSQL = `
+INSERT INTO reveal_run_count AS r (run_key, n, expires) VALUES ($1, $2, $3)
+ON CONFLICT (run_key) DO UPDATE SET n = EXCLUDED.n, expires = EXCLUDED.expires`
+
+const paidReadSQL = `SELECT EXISTS (SELECT FROM reveal_run_count WHERE run_key = $1 AND expires > $2)`
+
+const paidAgainSQL = `UPDATE reveal_run_count SET n = 0 WHERE run_key = $1`
+
+const paidForgetSQL = `DELETE FROM reveal_run_count WHERE run_key = $1 AND n > 0`
+
+func validRepeat(s string) bool {
+	if s == "" {
+		return true
+	}
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == 32
+}
+
 // ValidCharge is the reveal package's ValidCharge: a ceiling of zero is never
 // "no ceiling".
 func ValidCharge(c Charge) error {
@@ -326,6 +357,8 @@ func ValidCharge(c Charge) error {
 		return errors.New("revealstate: a reveal names its grant's bulk_above")
 	case c.Export && !c.ExportApproved && c.ExportMax <= 0:
 		return errors.New("revealstate: an unapproved export names its grant's bulk_above")
+	case !validRepeat(c.Repeat) || (c.Export && c.Repeat != ""):
+		return errors.New("revealstate: a repeat is named by a hash, and is no export")
 	}
 	return nil
 }
@@ -340,6 +373,8 @@ func ValidRefund(r Refund) error {
 		return ErrWindowTooLong
 	case r.SlotLen <= 0 || r.SlotLen > slotLength(MaxWindow) || r.Slot < 0 || r.Slot >= math.MaxInt64/r.SlotLen:
 		return errors.New("revealstate: a refund names the slot its charge was made in")
+	case !validRepeat(r.Repeat):
+		return errors.New("revealstate: a repeat is named by a hash")
 	}
 	return nil
 }
@@ -406,7 +441,19 @@ func (s *Store) Charge(ctx context.Context, c Charge) (Outcome, error) {
 	if err := tx.QueryRow(ctx, windowSumSQL, c.Grant, start).Scan(&used, &clear, &exported, &failed); err != nil {
 		return Outcome{}, fmt.Errorf("revealstate: window: %w", err)
 	}
-	if refused := windowRefusal(c, used, clear, exported, failed); refused != "" {
+	// One that was charged before spends no more, so only a grant that
+	// failures have locked refuses it here.
+	var paid bool
+	if c.Repeat != "" {
+		if err := tx.QueryRow(ctx, paidReadSQL, paidPrefix+c.Repeat, now).Scan(&paid); err != nil {
+			return Outcome{}, fmt.Errorf("revealstate: repeat: %w", err)
+		}
+	}
+	if paid {
+		if failed >= c.MaxFailed {
+			return refuse(Outcome{Refused: RefusedFailures})
+		}
+	} else if refused := windowRefusal(c, used, clear, exported, failed); refused != "" {
 		return refuse(Outcome{Refused: refused})
 	}
 
@@ -435,7 +482,7 @@ func (s *Store) Charge(ctx context.Context, c Charge) (Outcome, error) {
 		}
 	}
 
-	if c.Run != "" {
+	if c.Run != "" && !paid {
 		var n int64
 		if c.Rows > c.BulkAbove {
 			err = pgx.ErrNoRows
@@ -454,6 +501,21 @@ func (s *Store) Charge(ctx context.Context, c Charge) (Outcome, error) {
 	}
 	if err := sp.Commit(ctx); err != nil {
 		return Outcome{}, fmt.Errorf("revealstate: %w", err)
+	}
+
+	if paid {
+		if _, err := tx.Exec(ctx, paidAgainSQL, paidPrefix+c.Repeat); err != nil {
+			return Outcome{}, fmt.Errorf("revealstate: repeat: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Outcome{}, fmt.Errorf("revealstate: commit: %w", err)
+		}
+		return Outcome{Repeat: true}, nil
+	}
+	if c.Repeat != "" {
+		if _, err := tx.Exec(ctx, paidSQL, paidPrefix+c.Repeat, c.Rows, now.Add(RepeatFor)); err != nil {
+			return Outcome{}, fmt.Errorf("revealstate: repeat: %w", err)
+		}
 	}
 
 	clearRows, exportRows := c.Rows, int64(0)
@@ -507,15 +569,27 @@ func (s *Store) Refund(ctx context.Context, r Refund) error {
 		return fmt.Errorf("revealstate: refund: %w", err)
 	}
 	k := now.UnixMicro() / sl
-	if _, err := tx.Exec(ctx, slotRefundSQL, r.Grant, r.SlotLen, r.Slot, r.Rows, r.Export, windowStart(k, sl)); err != nil {
-		return fmt.Errorf("revealstate: refund: %w", err)
+	// The request's name goes with its charge. Where it was let through again
+	// since, or is known no more, the charge stays: over-charged, never under.
+	giveBack := true
+	if r.Repeat != "" {
+		tag, err := tx.Exec(ctx, paidForgetSQL, paidPrefix+r.Repeat)
+		if err != nil {
+			return fmt.Errorf("revealstate: refund: %w", err)
+		}
+		giveBack = tag.RowsAffected() == 1
+	}
+	if giveBack {
+		if _, err := tx.Exec(ctx, slotRefundSQL, r.Grant, r.SlotLen, r.Slot, r.Rows, r.Export, windowStart(k, sl)); err != nil {
+			return fmt.Errorf("revealstate: refund: %w", err)
+		}
 	}
 	if r.Failed > 0 {
 		if _, err := tx.Exec(ctx, slotAddSQL, r.Grant, sl, k, 0, 0, 0, r.Failed); err != nil {
 			return fmt.Errorf("revealstate: refund: %w", err)
 		}
 	}
-	if r.Run != "" {
+	if r.Run != "" && giveBack {
 		if _, err := tx.Exec(ctx, runRefundSQL, r.Run, r.Rows); err != nil {
 			return fmt.Errorf("revealstate: refund: %w", err)
 		}

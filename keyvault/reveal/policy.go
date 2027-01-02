@@ -415,6 +415,9 @@ type Request struct {
 	Export bool
 	// RecipientKey is the export's recipient public key, as sent.
 	RecipientKey []byte
+	// Repeat names the request, by RepeatKey, when its client numbered it: the
+	// same one again is not charged twice.
+	Repeat string
 }
 
 // GrantInfo is what Check reports about the grant that matches.
@@ -507,6 +510,10 @@ type Spend struct {
 	export  bool
 	run     string
 	window  time.Duration
+	name    string
+	// Repeat is set when the request had been charged before and this time was
+	// not. There is nothing to refund then.
+	Repeat bool
 }
 
 // Authorize finds a grant for the identity and the request, and charges the
@@ -574,7 +581,7 @@ func (p *Policy) AuthorizeSpend(ctx context.Context, id Identity, r Request) (*S
 // passed) would otherwise cancel the refund too and leave the grant charged
 // for values it was never shown.
 func (p *Policy) Refund(ctx context.Context, s *Spend, n int, failed bool) error {
-	if s == nil || n <= 0 {
+	if s == nil || n <= 0 || s.Repeat {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), RefundTimeout)
@@ -586,7 +593,7 @@ func (p *Policy) Refund(ctx context.Context, s *Spend, n int, failed bool) error
 	}
 	if err := p.state.Refund(ctx, Refund{
 		Grant: s.Grant, Window: s.window, Slot: s.slot, SlotLen: s.slotLen, Rows: rows, Export: s.export,
-		Run: s.run, Failed: f, Now: p.now(),
+		Run: s.run, Failed: f, Now: p.now(), Repeat: s.name,
 	}); err != nil {
 		return fmt.Errorf("reveal: grant state: %w", err)
 	}
@@ -672,13 +679,18 @@ func (p *Policy) charge(ctx context.Context, g *Grant, id Identity, r Request, n
 			c.RunExpires = now.Add(DefaultWindow)
 		}
 	}
+	if r.Repeat != "" && !r.Export {
+		// Of this grant and this run, and for this use: a number taken from one
+		// request opens nothing for another.
+		c.Repeat = RepeatKey(r.Repeat, []string{g.ID, RunKeyHash(id), r.Purpose, r.Column, r.Class})
+	}
 	out, err := p.state.Charge(ctx, c)
 	if err != nil {
 		return 0, nil, nil, fmt.Errorf("reveal: grant state: %w", err)
 	}
 	switch out.Refused {
 	case "":
-		return 7, nil, &Spend{Grant: g.ID, rows: c.Rows, slot: out.Slot, slotLen: out.SlotLen, export: c.Export, run: c.Run, window: g.window}, nil
+		return 7, nil, &Spend{Grant: g.ID, rows: c.Rows, slot: out.Slot, slotLen: out.SlotLen, export: c.Export, run: c.Run, window: g.window, name: c.Repeat, Repeat: out.Repeat}, nil
 	case RefusedFailures:
 		return 5, &Refusal{Reason: ReasonFailures, Grant: g.ID, Detail: fmt.Sprintf(
 			"%d values that failed under this grant in its %s window reach its max_failed_rows", g.MaxFailedRows, g.window)}, nil, nil
