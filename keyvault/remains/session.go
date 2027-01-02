@@ -109,9 +109,9 @@ func connectOwner(ctx context.Context, super *pgx.Conn, dsn string) (db *pgx.Con
 
 // only has a session look for names in pg_catalog and then in the vault's schema, and nowhere else: pg_catalog comes first
 // because it is not named, and a temporary table last because it is. current_schema() stays the vault's, which -migrate
-// makes its lock of.
+// makes its lock of. The function is named in full, as the path that is replaced can lead to another one.
 func only(ctx context.Context, db *pgx.Conn, schema string) error {
-	if _, err := db.Exec(ctx, `SET search_path = `+pgx.Identifier{schema}.Sanitize()+`, pg_temp`); err != nil {
+	if _, err := db.Exec(ctx, `SELECT pg_catalog.set_config('search_path', $1, false)`, pgx.Identifier{schema}.Sanitize()+`, pg_temp`); err != nil {
 		return fmt.Errorf("remains: where the vault's tables are looked for: %w", err)
 	}
 	return nil
