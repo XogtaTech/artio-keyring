@@ -118,7 +118,7 @@ func TestAnOddNameIsNotShown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	odd := "\x1b[2J‮.json"
+	odd := "\x1b[2J\u202e.json"
 	for _, name := range []string{odd, "00112233445566ab", "00112233445566AA.json", ".json"} {
 		if err := os.WriteFile(filepath.Join(h.daemons(), name), good, 0o644); err != nil { // #nosec G306 -- as the daemon writes them
 			t.Fatal(err)
