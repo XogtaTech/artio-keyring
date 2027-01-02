@@ -3,10 +3,14 @@ package reveal
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -97,6 +101,64 @@ type Charge struct {
 	RunExpires time.Time
 	BulkAbove  int64
 	Now        time.Time
+	// Repeat, when set, names the request (RepeatKey): one that was charged
+	// under this name in the last RepeatFor is not charged again. Not for an
+	// export.
+	Repeat string
+}
+
+// RepeatFor is how long a request that was charged is known by its name. A
+// client gives up on a batch long before.
+const RepeatFor = 10 * time.Minute
+
+// RepeatKey names a request for Charge.Repeat: a hash of the number its client
+// gave it and of every value in it, in order, so that the same number with
+// other values is another request. The policy adds the grant, the run, the
+// purpose, the column and the class.
+func RepeatKey(number string, values ...[]string) string {
+	h := sha256.New()
+	part := func(s string) {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(s)))
+		h.Write(n[:])
+		io.WriteString(h, s) //nolint:errcheck // a hash does not fail
+	}
+	part(number)
+	for _, list := range values {
+		part(strconv.Itoa(len(list)))
+		for _, v := range list {
+			part(v)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// BatchHeader is where a client numbers a request: the same number, of its own
+// choosing and at random, each time that it sends the same request again.
+const BatchHeader = "X-Reveal-Batch"
+
+// BatchHeaderMessage is what a caller is told of one that is none.
+const BatchHeaderMessage = BatchHeader + " is one printable text of up to 128 bytes"
+
+// BatchNumber reads it: empty when there is none, and not ok when it is none.
+func BatchNumber(h http.Header) (string, bool) {
+	v := h.Values(BatchHeader)
+	if len(v) == 0 {
+		return "", true
+	}
+	if len(v) > 1 || !CallerText(v[0], 128) {
+		return "", false
+	}
+	return v[0], true
+}
+
+// validRepeat is a name that RepeatKey made, or none.
+func validRepeat(s string) bool {
+	if s == "" {
+		return true
+	}
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == sha256.Size
 }
 
 // Outcome is a Charge's answer: Refused is empty when everything was charged,
@@ -107,6 +169,9 @@ type Outcome struct {
 	RetryAfter time.Duration
 	Slot       int64
 	SlotLen    int64
+	// Repeat is set when the request had been charged before under its name,
+	// and this charge took nothing but from the rate bucket.
+	Repeat bool
 }
 
 // Refund gives back Rows of a charge made in Slot, of SlotLen: the window,
@@ -118,6 +183,11 @@ type Outcome struct {
 // Outcome named it, whatever the grant's window is now: a window lengthened
 // between the charge and the refund does not forfeit it. It credits nothing
 // once that slot has left the window, and never takes a count below zero.
+//
+// Repeat is the charge's: with the refund its name is forgotten, so the next
+// try is charged. If the request has been let through a second time under it,
+// that one lives on this charge, and nothing is given back: over-charged,
+// never under.
 type Refund struct {
 	Grant   string
 	Window  time.Duration
@@ -128,6 +198,7 @@ type Refund struct {
 	Run     string
 	Failed  int64
 	Now     time.Time
+	Repeat  string
 }
 
 // The ceilings a Charge can be refused by.
@@ -155,6 +226,8 @@ func ValidCharge(c Charge) error {
 		return errors.New("reveal state: a reveal names its grant's bulk_above")
 	case c.Export && !c.ExportApproved && c.ExportMax <= 0:
 		return errors.New("reveal state: an unapproved export names its grant's bulk_above")
+	case !validRepeat(c.Repeat) || (c.Export && c.Repeat != ""):
+		return errors.New("reveal state: a repeat is named by RepeatKey, and is no export")
 	}
 	return nil
 }
@@ -169,6 +242,8 @@ func ValidRefund(r Refund) error {
 		return ErrWindowTooLong
 	case r.SlotLen <= 0 || r.SlotLen > SlotLength(MaxWindow) || r.Slot < 0 || r.Slot >= math.MaxInt64/r.SlotLen:
 		return errors.New("reveal state: a refund names the slot its charge was made in")
+	case !validRepeat(r.Repeat):
+		return errors.New("reveal state: a repeat is named by RepeatKey")
 	}
 	return nil
 }
@@ -195,7 +270,15 @@ type MemoryState struct {
 	grants    map[string]*grantSlots
 	buckets   map[string]*bucket
 	runs      map[string]*runCount
+	paid      map[string]*paidRequest
 	lastSweep time.Time
+}
+
+// paidRequest is a request that was charged: until when it is known, and
+// whether it was let through again since.
+type paidRequest struct {
+	expires  time.Time
+	repeated bool
 }
 
 // grantSlots is a grant's slots, keyed by their length and index, and the
@@ -228,7 +311,7 @@ func NewMemoryStateOn(clock func() time.Time) *MemoryState {
 	if clock == nil {
 		clock = time.Now
 	}
-	return &MemoryState{clock: clock, grants: map[string]*grantSlots{}, buckets: map[string]*bucket{}, runs: map[string]*runCount{}}
+	return &MemoryState{clock: clock, grants: map[string]*grantSlots{}, buckets: map[string]*bucket{}, runs: map[string]*runCount{}, paid: map[string]*paidRequest{}}
 }
 
 // window returns the grant's slots, its slot length (the longest it has
@@ -290,7 +373,20 @@ func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 	now := m.clock()
 
 	g, sum, k, sl := m.window(c.Grant, c.Window, now, true)
-	if refused := windowRefusal(c, sum.used, sum.clear, sum.exported, sum.failed); refused != "" {
+	var paid *paidRequest
+	if c.Repeat != "" {
+		for key, p := range m.paid {
+			if !now.Before(p.expires) {
+				delete(m.paid, key)
+			}
+		}
+		paid = m.paid[c.Repeat]
+	}
+	if paid != nil {
+		if sum.failed >= c.MaxFailed {
+			return Outcome{Refused: RefusedFailures}, nil
+		}
+	} else if refused := windowRefusal(c, sum.used, sum.clear, sum.exported, sum.failed); refused != "" {
 		return Outcome{Refused: refused}, nil
 	}
 
@@ -308,7 +404,7 @@ func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 	// Run.
 	var rc *runCount
 	runN := int64(0)
-	if c.Run != "" {
+	if c.Run != "" && paid == nil {
 		if now.Sub(m.lastSweep) >= time.Minute {
 			for key, r := range m.runs {
 				if now.After(r.expires) {
@@ -328,18 +424,8 @@ func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 		}
 	}
 
-	// Everything allows the request: charge it all.
-	s := g.slots[slotKey{sl, k}]
-	if s == nil {
-		s = &slotCounts{}
-		g.slots[slotKey{sl, k}] = s
-	}
-	s.used += c.Rows
-	if c.Export {
-		s.exported += c.Rows
-	} else {
-		s.clear += c.Rows
-	}
+	// Everything allows the request: charge it all, or the rate alone when it
+	// was charged before.
 	if c.Rate > 0 {
 		b := m.buckets[c.Grant]
 		if b == nil {
@@ -350,6 +436,24 @@ func (m *MemoryState) Charge(_ context.Context, c Charge) (Outcome, error) {
 		if now.After(b.last) {
 			b.last = now
 		}
+	}
+	if paid != nil {
+		paid.repeated = true
+		return Outcome{Repeat: true}, nil
+	}
+	if c.Repeat != "" {
+		m.paid[c.Repeat] = &paidRequest{expires: now.Add(RepeatFor)}
+	}
+	s := g.slots[slotKey{sl, k}]
+	if s == nil {
+		s = &slotCounts{}
+		g.slots[slotKey{sl, k}] = s
+	}
+	s.used += c.Rows
+	if c.Export {
+		s.exported += c.Rows
+	} else {
+		s.clear += c.Rows
 	}
 	if c.Run != "" {
 		if rc == nil {
@@ -374,7 +478,14 @@ func (m *MemoryState) Refund(_ context.Context, r Refund) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	g, _, k, sl := m.window(r.Grant, r.Window, m.clock(), true)
-	if s := g.slots[slotKey{r.SlotLen, r.Slot}]; s != nil && (r.Slot+1)*r.SlotLen > (k-WindowSlots)*sl {
+	giveBack := true
+	if r.Repeat != "" {
+		p := m.paid[r.Repeat]
+		if giveBack = p != nil && !p.repeated; giveBack {
+			delete(m.paid, r.Repeat)
+		}
+	}
+	if s := g.slots[slotKey{r.SlotLen, r.Slot}]; giveBack && s != nil && (r.Slot+1)*r.SlotLen > (k-WindowSlots)*sl {
 		s.used = max(0, s.used-r.Rows)
 		if r.Export {
 			s.exported = max(0, s.exported-r.Rows)
@@ -390,7 +501,7 @@ func (m *MemoryState) Refund(_ context.Context, r Refund) error {
 		}
 		s.failed += r.Failed
 	}
-	if r.Run != "" {
+	if r.Run != "" && giveBack {
 		if rc := m.runs[r.Run]; rc != nil {
 			rc.n = max(0, rc.n-r.Rows)
 		}
