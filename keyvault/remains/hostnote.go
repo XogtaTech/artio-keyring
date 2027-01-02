@@ -213,6 +213,11 @@ func (h HostNotes) of(file string) (names []string, err error) {
 		return nil, nil
 	}
 	for _, e := range all {
+		// A name of another form is none that Write gives. The daemon's account can make it of anything, and it would be shown to whoever
+		// is told which notes to take away.
+		if name, ok := strings.CutSuffix(e.Name(), ".json"); !ok || !isName(name) {
+			continue
+		}
 		var n Note
 		if h.get(h.daemons(), e.Name(), &n) == nil && n.File == file {
 			names = append(names, e.Name())
@@ -288,7 +293,7 @@ func (s *side) notes(ctx context.Context, clean []string) (answered []Note, err 
 	err = errors.Join(s.unsigned, err)
 	switch {
 	case err != nil:
-		return nil, pending("the place where a daemon notes an index file that the vault does not know of cannot be read as it should be, %s: %v", s.Notes, err)
+		return nil, pending("the place where a daemon notes an index file that the vault does not know of cannot be read as it should be, %s: %s", s.Notes, strings.Map(plain, strings.ReplaceAll(err.Error(), "\n", "; ")))
 	case len(files) > 0:
 		return nil, pending("a daemon has used an index file that the vault does not know of, and that can still have an erased key: %s. Start that daemon: the next run asks it, and the vault knows of the file from then on. "+
 			"If it is not to run any more: artio-keyringd -index <file> -delete-index", some(files))
